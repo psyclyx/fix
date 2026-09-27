@@ -525,11 +525,14 @@ pub fn compileDeforestedCall(
         .catAttrs => {
             const inner = (try matchStaticCall(self, args[1])) orelse return false;
             if (inner.id == .map) {
-                // `name`, then `xs`, then `f` only when `xs` is non-empty.
+                // `name` (checked to be a string without context), then `xs`,
+                // then `f` only when `xs` is non-empty.
                 var order: EagerOrder = .{};
                 order.add(0, true);
-                order.add(1, try isPureCallable(self, inner.args[0]));
-                order.add(2, true);
+                if (builtin_strictness.isPlainStringLiteral(args[0], self.source)) {
+                    order.add(1, try isPureCallable(self, inner.args[0]));
+                    order.add(2, true);
+                }
                 try emitFusedCall(self, .catAttrsMap, &.{ args[0], inner.args[0], inner.args[1] }, order.slice(), op);
                 return true;
             }

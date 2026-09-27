@@ -162,10 +162,8 @@ pub fn info(id: BuiltinId) ?BuiltinStrictness {
         .elemAt,
         .removeAttrs,
         .intersectAttrs,
-        .catAttrs,
         .zipAttrsWith,
         .concatStringsSep,
-        .unsafeGetAttrPos,
         .add,
         .sub,
         .mul,
@@ -174,7 +172,6 @@ pub fn info(id: BuiltinId) ?BuiltinStrictness {
         .bitAnd,
         .bitOr,
         .bitXor,
-        .hashString,
         .compareVersions,
         .match,
         .split,
@@ -209,6 +206,18 @@ pub fn info(id: BuiltinId) ?BuiltinStrictness {
             .ordered_strict = .{ 1, 0, 0 },
             .ordered_len = 1,
             .may_strict_mask = 0b01,
+        },
+
+        // ---- 2-arg builtins that check arg0 is a string without context
+        // (Nix's `forceStringNoCtx`) before forcing arg1 ----
+        .catAttrs,
+        .unsafeGetAttrPos,
+        .hashString,
+        => .{
+            .arity = 2,
+            .ordered_strict = .{ 0, 0, 0 },
+            .ordered_len = 1,
+            .may_strict_mask = 0b10,
         },
 
         // ---- 2-arg arg0-checked / arg0-before-effect builtins ----
@@ -282,6 +291,9 @@ pub fn orderedStrictWithCallableFn(id: BuiltinId) ?[]const u8 {
 ///     so `xs` is also unconditionally forced.
 ///   - `substring <non-neg-int> <int> s`: valid literal bounds guarantee `s`
 ///     (arg 2) is unconditionally forced.
+///   - `catAttrs "name" xs` (and `unsafeGetAttrPos`, `hashString`): a plain
+///     string literal passes the no-context string check, so arg 1 is also
+///     unconditionally forced.
 pub fn effectiveOrderedStrict(
     id: BuiltinId,
     strict: BuiltinStrictness,
@@ -296,6 +308,13 @@ pub fn effectiveOrderedStrict(
                 @memcpy(buf[0..refined.len], refined);
                 return buf[0..refined.len];
             }
+        }
+    }
+    if ((id == .catAttrs or id == .unsafeGetAttrPos or id == .hashString) and args.len >= 2) {
+        if (isPlainStringLiteral(args[0], source)) {
+            buf[0] = 0;
+            buf[1] = 1;
+            return buf[0..2];
         }
     }
     if (id == .substring and args.len >= 3) {
@@ -468,6 +487,14 @@ pub fn decodeSimpleStaticSegment(source: []const u8, atom: Node.Atom) ?[]const u
     }
     if (text[0] == '\'') return null;
     return text;
+}
+
+/// A string literal without interpolation: a string with no context.
+pub fn isPlainStringLiteral(node_raw: *const Node, source: []const u8) bool {
+    const node = ast.unwrapParens(node_raw);
+    if (node.tag != .string) return false;
+    const atom = node.data.atom;
+    return std.mem.indexOf(u8, source[atom.offset .. atom.offset + atom.len], "${") == null;
 }
 
 pub fn isNonNegativeIntLiteral(node_raw: *const Node, source: []const u8) bool {

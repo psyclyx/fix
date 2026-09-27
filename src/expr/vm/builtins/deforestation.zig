@@ -1230,6 +1230,7 @@ fn appendListToAttrsItem(
     const raw_name = (try vm_access.lookupAttrOpt(self, item_id, name_id)) orelse return error.MissingAttribute;
     const name_value = try vm_force.forceValue(self, raw_name);
     if (!isPlainString(name_value)) return error.TypeError;
+    try vm_strings.rejectContext(self, name_value);
     const name_intern = try vm_strings.stringNameId(self, name_value);
     const gop = try entry_idx.getOrPut(self.allocator, entries.items, name_intern);
     if (gop.found_existing) return null;
@@ -1381,11 +1382,13 @@ pub fn builtinListToAttrsGenList(self: *VM, fn_arg: Value, count_arg: Value) !Va
 
 /// Fused `builtins.catAttrs name (builtins.map f xs)`.
 pub fn builtinCatAttrsMap(self: *VM, name_arg: Value, fn_arg: Value, list_arg: Value) !Value {
+    // `catAttrs` checks its name (a string without context) before forcing
+    // the list; `map` forces its list first and `f` only when non-empty.
     const name = try vm_force.forceValue(self, name_arg);
-    // `map` forces its list first and `f` only when non-empty.
+    if (!isPlainString(name)) return error.TypeError;
+    try vm_strings.rejectContext(self, name);
     const list = try vm_force.forceValue(self, list_arg);
     if (!list.isList()) return error.TypeError;
-    if (!isPlainString(name)) return error.TypeError;
 
     const list_id = list.asObjectId();
     const items = try self.heap.getList(list_id);

@@ -238,7 +238,8 @@ pub fn strictArity1(id: BuiltinId) bool {
 /// `trace`, `warn`, `substring`, `replaceStrings`, `deepSeq`, etc. whose
 /// earlier arguments may error or emit effects before forcing the final arg.
 /// `all`/`any`/`concatMap`/`partition`/`groupBy`/`foldl'` additionally need
-/// their function argument to be callable (see `calleeForcesArg`).
+/// their function argument to be callable, and `catAttrs`/`unsafeGetAttrPos`/
+/// `hashString` theirs to be a string without context (see `calleeForcesArg`).
 pub fn strictLastArg(id: BuiltinId) bool {
     return switch (id) {
         .seq,

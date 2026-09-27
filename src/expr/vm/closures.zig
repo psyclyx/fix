@@ -215,14 +215,16 @@ pub fn calleeForcesArg(self: *VM, callee: Value) bool {
         for (bc.args) |a| {
             if (a.isThunk()) return false;
         }
-        // These check that their function (arg 0) is callable before forcing
-        // the list, so that check must be known to pass. (A `__functor` set
-        // is conservatively rejected.)
+        // These check their arg 0 before forcing the last one, so that check
+        // must be known to pass. (A `__functor` set is conservatively
+        // rejected.)
         switch (bid) {
             .all, .any, .concatMap, .partition, .groupBy, .foldlStrict => switch (bc.args[0].kind()) {
                 .closure, .builtin, .builtin_closure, .partial_app => {},
                 else => return false,
             },
+            // These check arg 0 is a string without context first.
+            .catAttrs, .unsafeGetAttrPos, .hashString => if (!bc.args[0].isString() and !bc.args[0].isHeapString()) return false,
             else => {},
         }
         return true;
