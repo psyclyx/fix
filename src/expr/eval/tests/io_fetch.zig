@@ -616,17 +616,22 @@ test "parseFlakeRef handles github refs without a branch and bare absolute paths
 
 test "parseFlakeRef rejects malformed refs" {
     try std.testing.expectError(error.InvalidFlakeRef, renderWithFlakes("builtins.parseFlakeRef \"github:NixOS\""));
-    try std.testing.expectError(error.InvalidFlakeRef, renderWithFlakes("builtins.parseFlakeRef \"relative/path\""));
+    try std.testing.expectError(error.InvalidFlakeRef, renderWithFlakes("builtins.parseFlakeRef \"./relative/path\""));
+    try std.testing.expectError(error.InvalidFlakeRef, renderWithFlakes("builtins.parseFlakeRef \"github:a/b#fragment\""));
+    try std.testing.expectError(error.InvalidFlakeRef, renderWithFlakes("builtins.parseFlakeRef \"github:a/b?unknown=1\""));
     try std.testing.expectError(error.InvalidFlakeRef, renderWithFlakes("builtins.parseFlakeRef \"\""));
 }
 
 test "parseFlakeRef and flakeRefToString preserve boolean and integer query params" {
+    // As in Nix 2.35: a git URL's shallow/submodules are Booleans (only "1"
+    // is true), and any parameter its scheme doesn't take, lastModified and
+    // revCount included, stays in the URL.
     const parsed = try renderWithFlakes(
         \\builtins.toJSON (builtins.parseFlakeRef "git+file:///tmp/repo?dir=nix&shallow=1&submodules=0&lastModified=123&revCount=4")
     );
     defer std.testing.allocator.free(parsed);
     try std.testing.expectEqualStrings(
-        "\"{\\\"dir\\\":\\\"nix\\\",\\\"lastModified\\\":123,\\\"revCount\\\":4,\\\"shallow\\\":true,\\\"submodules\\\":false,\\\"type\\\":\\\"git\\\",\\\"url\\\":\\\"file:///tmp/repo\\\"}\"",
+        "\"{\\\"dir\\\":\\\"nix\\\",\\\"shallow\\\":true,\\\"submodules\\\":false,\\\"type\\\":\\\"git\\\",\\\"url\\\":\\\"file:///tmp/repo?lastModified=123&revCount=4\\\"}\"",
         parsed,
     );
 
@@ -634,20 +639,30 @@ test "parseFlakeRef and flakeRefToString preserve boolean and integer query para
         \\builtins.flakeRefToString (builtins.parseFlakeRef "git+file:///tmp/repo?dir=nix&shallow=1&submodules=0&lastModified=123&revCount=4")
     );
     defer std.testing.allocator.free(rendered);
-    try std.testing.expectEqualStrings("\"git+file:///tmp/repo?dir=nix&shallow=1\"", rendered);
+    try std.testing.expectEqualStrings("\"git+file:///tmp/repo?dir=nix&lastModified=123&revCount=4&shallow=1\"", rendered);
 
+    // A path takes lastModified and revCount as integers.
+    const path = try renderWithFlakes(
+        \\builtins.toJSON (builtins.parseFlakeRef "path:/tmp/x?lastModified=123&revCount=4")
+    );
+    defer std.testing.allocator.free(path);
+    try std.testing.expectEqualStrings(
+        "\"{\\\"lastModified\\\":123,\\\"path\\\":\\\"/tmp/x\\\",\\\"revCount\\\":4,\\\"type\\\":\\\"path\\\"}\"",
+        path,
+    );
     try std.testing.expectError(
         error.InvalidFlakeRef,
-        renderWithFlakes("builtins.parseFlakeRef \"git+file:///tmp/repo?lastModified=abc\""),
+        renderWithFlakes("builtins.parseFlakeRef \"path:/tmp/x?lastModified=abc\""),
     );
 }
 
 test "flakeRefToString serializes each ref type and its query params" {
     const cases = [_]struct { expr: []const u8, want: []const u8 }{
         .{ .expr = "{ type = \"path\"; path = \"/tmp/source\"; }", .want = "\"path:/tmp/source\"" },
-        .{ .expr = "{ type = \"path\"; path = \"/tmp/source\"; rev = \"abc\"; narHash = \"sha256-test\"; }", .want = "\"path:/tmp/source?rev=abc&narHash=sha256-test\"" },
-        // `rev` is preferred over `ref` in the forge path segment (pin fidelity).
-        .{ .expr = "{ type = \"github\"; owner = \"NixOS\"; repo = \"nixpkgs\"; rev = \"deadbeef\"; ref = \"main\"; }", .want = "\"github:NixOS/nixpkgs/deadbeef\"" },
+        // A path's other attributes are its query, sorted by name.
+        .{ .expr = "{ type = \"path\"; path = \"/tmp/source\"; rev = \"abc\"; narHash = \"sha256-test\"; }", .want = "\"path:/tmp/source?narHash=sha256-test&rev=abc\"" },
+        .{ .expr = "{ type = \"github\"; owner = \"NixOS\"; repo = \"nixpkgs\"; rev = \"0000000000000000000000000000000000000000\"; }", .want = "\"github:NixOS/nixpkgs/0000000000000000000000000000000000000000\"" },
+        .{ .expr = "{ type = \"indirect\"; id = \"nixpkgs\"; ref = \"main\"; }", .want = "\"flake:nixpkgs/main\"" },
         .{ .expr = "{ type = \"github\"; owner = \"NixOS\"; repo = \"nixpkgs\"; ref = \"main\"; dir = \"sub\"; }", .want = "\"github:NixOS/nixpkgs/main?dir=sub\"" },
         .{ .expr = "{ type = \"gitlab\"; owner = \"foo\"; repo = \"bar\"; }", .want = "\"gitlab:foo/bar\"" },
         .{ .expr = "{ type = \"git\"; url = \"https://example.com/repo\"; ref = \"main\"; }", .want = "\"git+https://example.com/repo?ref=main\"" },
@@ -663,8 +678,13 @@ test "flakeRefToString serializes each ref type and its query params" {
     }
 
     try std.testing.expectError(
-        error.MissingAttribute,
+        error.InvalidFlakeRef,
         renderWithFlakes("builtins.flakeRefToString { type = \"github\"; owner = \"NixOS\"; }"),
+    );
+    // A forge pins a branch/tag or a commit, not both.
+    try std.testing.expectError(
+        error.InvalidFlakeRef,
+        renderWithFlakes("builtins.flakeRefToString { type = \"github\"; owner = \"NixOS\"; repo = \"nixpkgs\"; rev = \"0000000000000000000000000000000000000000\"; ref = \"main\"; }"),
     );
     try std.testing.expectError(error.TypeError, renderWithFlakes("builtins.flakeRefToString \"github:NixOS/nixpkgs\""));
 }
