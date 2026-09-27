@@ -840,7 +840,7 @@ const test_commit_when: i64 = 1_700_000_000;
 /// from a directory walk: `snapshotLocal` with no rev reads `.git/index` to
 /// decide what is tracked, so a fixture with no index exercises none of
 /// that path.
-fn createTestCommit(allocator: std.mem.Allocator, io: std.Io, repository_path: []const u8, message: []const u8) !void {
+pub fn createTestCommit(allocator: std.mem.Allocator, io: std.Io, repository_path: []const u8, message: []const u8) !void {
     var diag: ?ziggit.Diagnostic = null;
     defer if (diag) |*d| d.deinit(allocator);
 

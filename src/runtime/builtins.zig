@@ -174,6 +174,10 @@ pub const BuiltinId = enum(u16) {
     lengthFilter = 128,
     /// Public `builtins.convertHash` (after the internal fused ids above).
     convertHash = 129,
+    /// Internal: lazily resolve a relative `path:` flake input, which is part
+    /// of its parent's source. Args: ({ parent; path; dir? }, sub_inputs,
+    /// is_flake). See vm/builtins/flakes.zig.
+    resolve_relative_flake_node = 130,
 };
 
 /// True iff `id` is an arity-1 builtin whose VM handler unconditionally forces
@@ -291,6 +295,7 @@ pub fn publicName(id: BuiltinId) ?[]const u8 {
         .mapValue,
         .constantValue,
         .resolve_flake_node,
+        .resolve_relative_flake_node,
         .compute_nar_hash,
         .pure_guarded,
         .shallow_rev_count,
@@ -564,6 +569,7 @@ pub fn arity(id: BuiltinId) u8 {
         .filterMap,
         .anyMap,
         .allMap,
+        .resolve_relative_flake_node,
         => 3,
         .foldlMap,
         .foldlGenList,
