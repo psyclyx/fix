@@ -21,6 +21,7 @@ const vm_equality = @import("../equality.zig");
 const vm_force = @import("../force.zig");
 const vm_stack = @import("../stack.zig");
 const vm_strings = @import("../strings.zig");
+const shared = @import("shared.zig");
 
 const min_run: usize = 24;
 const small_buf_len: usize = 32;
@@ -127,13 +128,15 @@ const KeyPair = struct {
 };
 
 pub fn builtinSort(self: *VM, cmp_arg: Value, list_arg: Value) !Value {
-    const cmp = try vm_force.forceValue(self, cmp_arg);
+    // As in Nix, the list is forced first and an empty one is returned
+    // without forcing the comparator.
     const list = try vm_force.forceValue(self, list_arg);
     if (!list.isList()) return error.TypeError;
 
     const list_id = list.asObjectId();
     const items = try self.heap.getList(list_id);
-    if (items.len <= 1) return list;
+    if (items.len == 0) return list;
+    const cmp = try shared.forceFunction(self, cmp_arg);
 
     if (items.len > small_buf_len) {
         vm_force.forceListAccelerate(self, list_id, items);
@@ -144,6 +147,11 @@ pub fn builtinSort(self: *VM, cmp_arg: Value, list_arg: Value) !Value {
     const cmp_scope = vm_force.rootsBegin(self);
     defer vm_force.rootsEnd(self, cmp_scope);
     vm_force.rootKeep(self, cmp);
+
+    // Nix forces every element, in order, before sorting, even a lone one
+    // that is never compared: `sort lessThan [ (throw "x") ]` fails.
+    for (items) |item| _ = try vm_force.forceValue(self, item);
+    if (items.len == 1) return list;
 
     const kind = try classifyComparator(self, cmp);
     switch (kind) {

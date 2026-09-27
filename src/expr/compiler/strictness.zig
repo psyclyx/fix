@@ -1472,9 +1472,10 @@ test "strictness propagates across known strict builtins while keeping lazy/opaq
             .expected_must = &.{true},
         },
         .{
+            // `filter` forces `xs` first and `f` only when it is non-empty.
             .source = "let f = x: x; xs = [1]; in builtins.filter f xs",
             .expected_eager = &.{ true, true },
-            .expected_must = &.{ true, true },
+            .expected_must = &.{ false, true },
         },
         .{
             // `mapAttrs` only forces `s`, never `f` up front.
@@ -1483,22 +1484,23 @@ test "strictness propagates across known strict builtins while keeping lazy/opaq
             .expected_must = &.{ false, true },
         },
         .{
-            // `foldl'` forces `op` and `xs`, never the seed `z`.
+            // `foldl'` forces `op` and checks it is callable before `xs`
+            // (may-only); the seed `z` is forced only for an empty list.
             .source = "let op = a: b: a; z = 0; xs = []; in builtins.foldl' op z xs",
             .expected_eager = &.{ true, false, true },
-            .expected_must = &.{ true, false, true },
+            .expected_must = &.{ true, false, false },
         },
         .{
-            // `map` with a lambda literal unconditionally forces `xs`; with an unknown
-            // `f`, `xs` is may-force only (notCallable on `f` could abort first).
+            // `map` unconditionally forces `xs`.
             .source = "let xs = []; in builtins.map (x: x) xs",
             .expected_eager = &.{true},
             .expected_must = &.{true},
         },
         .{
+            // `map` forces `xs` first and `f` only when it is non-empty.
             .source = "let f = x: x; xs = []; in builtins.map f xs",
             .expected_eager = &.{ true, true },
-            .expected_must = &.{ true, false },
+            .expected_must = &.{ false, true },
         },
         .{
             // `substring` with valid literal bounds forces `s`; with unknown bounds, may-only.

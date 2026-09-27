@@ -215,6 +215,16 @@ pub fn calleeForcesArg(self: *VM, callee: Value) bool {
         for (bc.args) |a| {
             if (a.isThunk()) return false;
         }
+        // These check that their function (arg 0) is callable before forcing
+        // the list, so that check must be known to pass. (A `__functor` set
+        // is conservatively rejected.)
+        switch (bid) {
+            .all, .any, .concatMap, .partition, .groupBy, .foldlStrict => switch (bc.args[0].kind()) {
+                .closure, .builtin, .builtin_closure, .partial_app => {},
+                else => return false,
+            },
+            else => {},
+        }
         return true;
     }
     if (callee.isPartialApp()) {

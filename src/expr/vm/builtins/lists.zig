@@ -609,7 +609,7 @@ pub fn evalHoistedPred(self: *VM, hp: HoistedPred, item: Value) !bool {
 }
 
 pub fn builtinAll(self: *VM, pred_arg: Value, list_arg: Value) !Value {
-    const pred = try vm_force.forceValue(self, pred_arg);
+    const pred = try shared.forceFunction(self, pred_arg);
     const list = try vm_force.forceValue(self, list_arg);
     if (!list.isList()) return error.TypeError;
 
@@ -657,7 +657,7 @@ pub fn builtinAll(self: *VM, pred_arg: Value, list_arg: Value) !Value {
 }
 
 pub fn builtinAny(self: *VM, pred_arg: Value, list_arg: Value) !Value {
-    const pred = try vm_force.forceValue(self, pred_arg);
+    const pred = try shared.forceFunction(self, pred_arg);
     const list = try vm_force.forceValue(self, list_arg);
     if (!list.isList()) return error.TypeError;
 
@@ -705,13 +705,15 @@ pub fn builtinAny(self: *VM, pred_arg: Value, list_arg: Value) !Value {
 }
 
 pub fn builtinFilter(self: *VM, pred_arg: Value, list_arg: Value) !Value {
-    const pred = try vm_force.forceValue(self, pred_arg);
+    // Like `map` and `sort`, an empty list is returned before the predicate
+    // is forced.
     const list = try vm_force.forceValue(self, list_arg);
     if (!list.isList()) return error.TypeError;
 
     const list_id = list.asObjectId();
     const n = try self.heap.getListLen(list_id);
     if (n == 0) return list;
+    const pred = try shared.forceFunction(self, pred_arg);
     if (self.heap.isVirtualList(list_id)) {
         if (try deforestation.tryFilterStream(self, pred, list, n)) |res| return res;
     }
@@ -791,14 +793,15 @@ pub fn builtinFilter(self: *VM, pred_arg: Value, list_arg: Value) !Value {
 }
 
 pub fn builtinMap(self: *VM, fn_arg: Value, list_arg: Value) !Value {
-    const func = try vm_force.forceValue(self, fn_arg);
-    if (!try isCallable(self, func)) return error.NotCallable;
+    // Nix forces the list first and returns an empty one as it is, without
+    // forcing the function: `map (throw "f") [ ]` is `[ ]`.
     const list = try vm_force.forceValue(self, list_arg);
     if (!list.isList()) return error.TypeError;
 
     const list_id = list.asObjectId();
     const len = try self.heap.getListLen(list_id);
-    if (len == 0) return Value.list(try self.heap.addList(&.{}));
+    if (len == 0) return list;
+    const func = try shared.forceFunction(self, fn_arg);
 
     const speculatable = vm_force_speculate.isSpeculatableMapFunc(self, func);
     const submit_spec = !self.solo and self.incremental == null and speculatable;
@@ -836,7 +839,7 @@ pub fn builtinMapValue(self: *VM, func_arg: Value, item_arg: Value) !Value {
 }
 
 pub fn builtinConcatMap(self: *VM, fn_arg: Value, list_arg: Value) !Value {
-    const func = try vm_force.forceValue(self, fn_arg);
+    const func = try shared.forceFunction(self, fn_arg);
     const list = try vm_force.forceValue(self, list_arg);
     if (!list.isList()) return error.TypeError;
 
@@ -907,11 +910,12 @@ pub fn builtinConcatMap(self: *VM, fn_arg: Value, list_arg: Value) !Value {
 }
 
 pub fn builtinGenList(self: *VM, fn_arg: Value, count_arg: Value) !Value {
-    const func = try vm_force.forceValue(self, fn_arg);
     const count = try vm_force.forceValue(self, count_arg);
     if (!int_mod.isAnyInt(count)) return error.TypeError;
     const count_i = int_mod.get(count, self.heap);
     if (count_i < 0 or count_i > std.math.maxInt(usize)) return error.TypeError;
+    // Forced even for a length of 0, as in Nix.
+    const func = try shared.forceFunction(self, fn_arg);
 
     const len: usize = @intCast(count_i);
     if (len == 0) return Value.list(try self.heap.addList(&.{}));
@@ -965,7 +969,7 @@ pub fn builtinSort(self: *VM, cmp_arg: Value, list_arg: Value) !Value {
 }
 
 pub fn builtinPartition(self: *VM, pred_arg: Value, list_arg: Value) !Value {
-    const pred = try vm_force.forceValue(self, pred_arg);
+    const pred = try shared.forceFunction(self, pred_arg);
     const list = try vm_force.forceValue(self, list_arg);
     if (!list.isList()) return error.TypeError;
 
@@ -985,6 +989,8 @@ pub fn builtinPartition(self: *VM, pred_arg: Value, list_arg: Value) !Value {
     var i: usize = 0;
     while (i < n) : (i += 1) {
         const item = try self.heap.getListItem(list_id, i);
+        // Nix forces each element before handing it to the predicate.
+        _ = try vm_force.forceValue(self, item);
         if (try evalHoistedPred(self, hp, item)) {
             try right.append(self.allocator, item);
         } else {
@@ -1000,7 +1006,7 @@ pub fn builtinPartition(self: *VM, pred_arg: Value, list_arg: Value) !Value {
 }
 
 pub fn builtinGroupBy(self: *VM, fn_arg: Value, list_arg: Value) !Value {
-    const func = try vm_force.forceValue(self, fn_arg);
+    const func = try shared.forceFunction(self, fn_arg);
     const list = try vm_force.forceValue(self, list_arg);
     if (!list.isList()) return error.TypeError;
 
@@ -1123,7 +1129,7 @@ pub fn builtinGenericClosure(self: *VM, arg: Value) !Value {
 }
 
 pub fn builtinFoldlStrict(self: *VM, op_arg: Value, nul_arg: Value, list_arg: Value) !Value {
-    const op = try vm_force.forceValue(self, op_arg);
+    const op = try shared.forceFunction(self, op_arg);
     // The initial accumulator stays lazy — Nix's foldl' is not strict in the
     // seed, so `foldl' (_: x: x) (throw "…") xs` never forces the throw. Only
     // each op *result* is forced, below.

@@ -235,6 +235,8 @@ pub fn strictArity1(id: BuiltinId) bool {
 /// arguments (once all prior arguments are already WHNF). Excludes `map`,
 /// `trace`, `warn`, `substring`, `replaceStrings`, `deepSeq`, etc. whose
 /// earlier arguments may error or emit effects before forcing the final arg.
+/// `all`/`any`/`concatMap`/`partition`/`groupBy`/`foldl'` additionally need
+/// their function argument to be callable (see `calleeForcesArg`).
 pub fn strictLastArg(id: BuiltinId) bool {
     return switch (id) {
         .seq,

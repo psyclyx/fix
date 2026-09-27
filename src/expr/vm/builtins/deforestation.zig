@@ -7,9 +7,11 @@
 //! `filter/any/all p (map ...)`, `length (filter ...)`).
 //!
 //! Every handler preserves:
-//! - Exact Nix argument force order and error semantics (including `map`'s
-//!   upfront `isCallable(f)` check vs `genList`'s lazy callability, `foldl'`'s
-//!   lazy seed `nul`, and `concatStringsSep`'s unconditional separator context).
+//! - Exact Nix argument force order and error semantics (including `map`,
+//!   `filter` and `sort` forcing their list first and their function only
+//!   when it is non-empty, `genList` forcing its function after the count
+//!   even for 0, `foldl'`'s lazy seed `nul`, and `concatStringsSep`'s
+//!   unconditional separator context).
 //! - Exact laziness when a consumer does not force its element (`foldl'` with
 //!   non-strict 2nd param, `filter`/`any`/`all` with non-strict predicate, or
 //!   incremental-mode provenance preservation).
@@ -583,10 +585,10 @@ fn validateGenListCount(self: *VM, count_arg: Value) !usize {
 
 /// Fused `builtins.foldl' op z (builtins.map f xs)`.
 pub fn builtinFoldlMap(self: *VM, op_arg: Value, nul_arg: Value, fn_arg: Value, list_arg: Value) !Value {
-    const op = try vm_force.forceValue(self, op_arg);
+    const op = try shared.forceFunction(self, op_arg);
     var acc = nul_arg;
-    const func = try vm_force.forceValue(self, fn_arg);
-    if (!try isCallable(self, func)) return error.NotCallable;
+    // `map` forces its list first and only forces `f` when there is an
+    // element to apply it to.
     const list = try vm_force.forceValue(self, list_arg);
     if (!list.isList()) return error.TypeError;
 
@@ -594,6 +596,7 @@ pub fn builtinFoldlMap(self: *VM, op_arg: Value, nul_arg: Value, fn_arg: Value, 
     const items = try self.heap.getList(list_id);
     const n = items.len;
     if (n == 0) return vm_force.forceValue(self, acc);
+    const func = try shared.forceFunction(self, fn_arg);
 
     const root_scope = vm_force.rootsBegin(self);
     defer vm_force.rootsEnd(self, root_scope);
@@ -687,10 +690,11 @@ pub fn builtinFoldlMap(self: *VM, op_arg: Value, nul_arg: Value, fn_arg: Value, 
 
 /// Fused `builtins.foldl' op z (builtins.genList f n)`.
 pub fn builtinFoldlGenList(self: *VM, op_arg: Value, nul_arg: Value, fn_arg: Value, count_arg: Value) !Value {
-    const op = try vm_force.forceValue(self, op_arg);
+    const op = try shared.forceFunction(self, op_arg);
     var acc = nul_arg;
-    const func = try vm_force.forceValue(self, fn_arg);
+    // `genList` forces its count, then its function even for a count of 0.
     const n = try validateGenListCount(self, count_arg);
+    const func = try shared.forceFunction(self, fn_arg);
     if (n == 0) return vm_force.forceValue(self, acc);
 
     const root_scope = vm_force.rootsBegin(self);
@@ -835,15 +839,16 @@ pub fn builtinFoldlGenList(self: *VM, op_arg: Value, nul_arg: Value, fn_arg: Val
 
 /// Fused `builtins.foldl' op z (builtins.filter pred xs)`.
 pub fn builtinFoldlFilter(self: *VM, op_arg: Value, nul_arg: Value, pred_arg: Value, list_arg: Value) !Value {
-    const op = try vm_force.forceValue(self, op_arg);
+    const op = try shared.forceFunction(self, op_arg);
     var acc = nul_arg;
-    const pred = try vm_force.forceValue(self, pred_arg);
+    // `filter` forces its list first and its predicate only when non-empty.
     const list = try vm_force.forceValue(self, list_arg);
     if (!list.isList()) return error.TypeError;
 
     const list_id = list.asObjectId();
     const n = try self.heap.getListLen(list_id);
     if (n == 0) return vm_force.forceValue(self, acc);
+    const pred = try shared.forceFunction(self, pred_arg);
 
     const root_scope = vm_force.rootsBegin(self);
     defer vm_force.rootsEnd(self, root_scope);
@@ -996,8 +1001,7 @@ pub fn builtinFoldlFilter(self: *VM, op_arg: Value, nul_arg: Value, pred_arg: Va
 /// Fused `builtins.concatStringsSep sep (builtins.map f xs)`.
 pub fn builtinConcatStringsSepMap(self: *VM, sep_arg: Value, fn_arg: Value, list_arg: Value) !Value {
     const sep_value = try vm_force.forceValue(self, sep_arg);
-    const func = try vm_force.forceValue(self, fn_arg);
-    if (!try isCallable(self, func)) return error.NotCallable;
+    // `map` forces its list first and `f` only when non-empty.
     const list = try vm_force.forceValue(self, list_arg);
     if (!list.isList()) return error.TypeError;
     if (!isPlainString(sep_value)) return error.TypeError;
@@ -1009,13 +1013,14 @@ pub fn builtinConcatStringsSepMap(self: *VM, sep_arg: Value, fn_arg: Value, list
     const gc_roots = vm_force.rootsBegin(self);
     defer vm_force.rootsEnd(self, gc_roots);
     vm_force.rootKeep(self, sep_value);
-    vm_force.rootKeep(self, func);
 
-    const sep = try vm_strings.stringBytes(self, sep_value);
     var has_ctx = sep_value.isContextString();
     if (n == 0) {
-        return strings.finishConcatStringsSep(self, sep_value, sep, &.{}, &.{}, 0, has_ctx);
+        return strings.finishConcatStringsSep(self, sep_value, try vm_strings.stringBytes(self, sep_value), &.{}, &.{}, 0, has_ctx);
     }
+    const func = try shared.forceFunction(self, fn_arg);
+    vm_force.rootKeep(self, func);
+    const sep = try vm_strings.stringBytes(self, sep_value);
 
     const item_values = try self.allocator.alloc(Value, n);
     defer self.allocator.free(item_values);
@@ -1062,8 +1067,9 @@ pub fn builtinConcatStringsSepMap(self: *VM, sep_arg: Value, fn_arg: Value, list
 /// Fused `builtins.concatStringsSep sep (builtins.genList f n)`.
 pub fn builtinConcatStringsSepGenList(self: *VM, sep_arg: Value, fn_arg: Value, count_arg: Value) !Value {
     const sep_value = try vm_force.forceValue(self, sep_arg);
-    const func = try vm_force.forceValue(self, fn_arg);
     const n = try validateGenListCount(self, count_arg);
+    // `genList` forces its function after the count, even for a count of 0.
+    const func = try shared.forceFunction(self, fn_arg);
     if (!isPlainString(sep_value)) return error.TypeError;
 
     const gc_roots = vm_force.rootsBegin(self);
@@ -1123,7 +1129,7 @@ pub fn builtinConcatStringsSepGenList(self: *VM, sep_arg: Value, fn_arg: Value, 
 /// Fused `builtins.concatStringsSep sep (builtins.filter pred xs)`.
 pub fn builtinConcatStringsSepFilter(self: *VM, sep_arg: Value, pred_arg: Value, list_arg: Value) !Value {
     const sep_value = try vm_force.forceValue(self, sep_arg);
-    const pred = try vm_force.forceValue(self, pred_arg);
+    // `filter` forces its list first and its predicate only when non-empty.
     const list = try vm_force.forceValue(self, list_arg);
     if (!list.isList()) return error.TypeError;
     if (!isPlainString(sep_value)) return error.TypeError;
@@ -1135,13 +1141,14 @@ pub fn builtinConcatStringsSepFilter(self: *VM, sep_arg: Value, pred_arg: Value,
     const gc_roots = vm_force.rootsBegin(self);
     defer vm_force.rootsEnd(self, gc_roots);
     vm_force.rootKeep(self, sep_value);
-    vm_force.rootKeep(self, pred);
 
-    const sep = try vm_strings.stringBytes(self, sep_value);
     var has_ctx = sep_value.isContextString();
     if (n == 0) {
-        return strings.finishConcatStringsSep(self, sep_value, sep, &.{}, &.{}, 0, has_ctx);
+        return strings.finishConcatStringsSep(self, sep_value, try vm_strings.stringBytes(self, sep_value), &.{}, &.{}, 0, has_ctx);
     }
+    const pred = try shared.forceFunction(self, pred_arg);
+    vm_force.rootKeep(self, pred);
+    const sep = try vm_strings.stringBytes(self, sep_value);
 
     var item_values: std.ArrayListUnmanaged(Value) = .empty;
     defer item_values.deinit(self.allocator);
@@ -1242,8 +1249,7 @@ fn appendListToAttrsItem(
 
 /// Fused `builtins.listToAttrs (builtins.map f xs)`.
 pub fn builtinListToAttrsMap(self: *VM, fn_arg: Value, list_arg: Value) !Value {
-    const func = try vm_force.forceValue(self, fn_arg);
-    if (!try isCallable(self, func)) return error.NotCallable;
+    // `map` forces its list first and `f` only when non-empty.
     const list = try vm_force.forceValue(self, list_arg);
     if (!list.isList()) return error.TypeError;
 
@@ -1251,6 +1257,7 @@ pub fn builtinListToAttrsMap(self: *VM, fn_arg: Value, list_arg: Value) !Value {
     const items = try self.heap.getList(list_id);
     const n = items.len;
     if (n == 0) return Value.attrs(try self.heap.addAttrs(&.{}));
+    const func = try shared.forceFunction(self, fn_arg);
 
     const gc_roots = vm_force.rootsBegin(self);
     defer vm_force.rootsEnd(self, gc_roots);
@@ -1311,8 +1318,9 @@ pub fn builtinListToAttrsMap(self: *VM, fn_arg: Value, list_arg: Value) !Value {
 
 /// Fused `builtins.listToAttrs (builtins.genList f n)`.
 pub fn builtinListToAttrsGenList(self: *VM, fn_arg: Value, count_arg: Value) !Value {
-    const func = try vm_force.forceValue(self, fn_arg);
+    // `genList` forces its function after the count, even for a count of 0.
     const n = try validateGenListCount(self, count_arg);
+    const func = try shared.forceFunction(self, fn_arg);
     if (n == 0) return Value.attrs(try self.heap.addAttrs(&.{}));
 
     const gc_roots = vm_force.rootsBegin(self);
@@ -1374,8 +1382,7 @@ pub fn builtinListToAttrsGenList(self: *VM, fn_arg: Value, count_arg: Value) !Va
 /// Fused `builtins.catAttrs name (builtins.map f xs)`.
 pub fn builtinCatAttrsMap(self: *VM, name_arg: Value, fn_arg: Value, list_arg: Value) !Value {
     const name = try vm_force.forceValue(self, name_arg);
-    const func = try vm_force.forceValue(self, fn_arg);
-    if (!try isCallable(self, func)) return error.NotCallable;
+    // `map` forces its list first and `f` only when non-empty.
     const list = try vm_force.forceValue(self, list_arg);
     if (!list.isList()) return error.TypeError;
     if (!isPlainString(name)) return error.TypeError;
@@ -1384,6 +1391,7 @@ pub fn builtinCatAttrsMap(self: *VM, name_arg: Value, fn_arg: Value, list_arg: V
     const items = try self.heap.getList(list_id);
     const n = items.len;
     if (n == 0) return Value.list(try self.heap.addList(&.{}));
+    const func = try shared.forceFunction(self, fn_arg);
 
     const gc_roots = vm_force.rootsBegin(self);
     defer vm_force.rootsEnd(self, gc_roots);
@@ -1446,9 +1454,8 @@ pub fn builtinCatAttrsMap(self: *VM, name_arg: Value, fn_arg: Value, list_arg: V
 
 /// Fused `builtins.filter pred (builtins.map f xs)`.
 pub fn builtinFilterMap(self: *VM, pred_arg: Value, fn_arg: Value, list_arg: Value) !Value {
-    const pred = try vm_force.forceValue(self, pred_arg);
-    const func = try vm_force.forceValue(self, fn_arg);
-    if (!try isCallable(self, func)) return error.NotCallable;
+    // `filter` forces `map f xs` first, which forces `xs` and then `f` only
+    // when non-empty; `filter` forces `p` only when that list is non-empty.
     const list = try vm_force.forceValue(self, list_arg);
     if (!list.isList()) return error.TypeError;
 
@@ -1456,6 +1463,8 @@ pub fn builtinFilterMap(self: *VM, pred_arg: Value, fn_arg: Value, list_arg: Val
     const items = try self.heap.getList(list_id);
     const n = items.len;
     if (n == 0) return Value.list(try self.heap.addList(&.{}));
+    const func = try shared.forceFunction(self, fn_arg);
+    const pred = try shared.forceFunction(self, pred_arg);
 
     const gc_roots = vm_force.rootsBegin(self);
     defer vm_force.rootsEnd(self, gc_roots);
@@ -1542,15 +1551,15 @@ pub fn builtinFilterMap(self: *VM, pred_arg: Value, fn_arg: Value, list_arg: Val
 
 /// Fused `builtins.any pred (builtins.map f xs)`.
 pub fn builtinAnyMap(self: *VM, pred_arg: Value, fn_arg: Value, list_arg: Value) !Value {
-    const pred = try vm_force.forceValue(self, pred_arg);
-    const func = try vm_force.forceValue(self, fn_arg);
-    if (!try isCallable(self, func)) return error.NotCallable;
+    const pred = try shared.forceFunction(self, pred_arg);
+    // `map` forces its list first and `f` only when non-empty.
     const list = try vm_force.forceValue(self, list_arg);
     if (!list.isList()) return error.TypeError;
 
     const list_id = list.asObjectId();
     const n = try self.heap.getListLen(list_id);
     if (n == 0) return Value.boolVal(false);
+    const func = try shared.forceFunction(self, fn_arg);
 
     const gc_roots = vm_force.rootsBegin(self);
     defer vm_force.rootsEnd(self, gc_roots);
@@ -1585,15 +1594,15 @@ pub fn builtinAnyMap(self: *VM, pred_arg: Value, fn_arg: Value, list_arg: Value)
 
 /// Fused `builtins.all pred (builtins.map f xs)`.
 pub fn builtinAllMap(self: *VM, pred_arg: Value, fn_arg: Value, list_arg: Value) !Value {
-    const pred = try vm_force.forceValue(self, pred_arg);
-    const func = try vm_force.forceValue(self, fn_arg);
-    if (!try isCallable(self, func)) return error.NotCallable;
+    const pred = try shared.forceFunction(self, pred_arg);
+    // `map` forces its list first and `f` only when non-empty.
     const list = try vm_force.forceValue(self, list_arg);
     if (!list.isList()) return error.TypeError;
 
     const list_id = list.asObjectId();
     const n = try self.heap.getListLen(list_id);
     if (n == 0) return Value.boolVal(true);
+    const func = try shared.forceFunction(self, fn_arg);
 
     const gc_roots = vm_force.rootsBegin(self);
     defer vm_force.rootsEnd(self, gc_roots);
@@ -1628,7 +1637,7 @@ pub fn builtinAllMap(self: *VM, pred_arg: Value, fn_arg: Value, list_arg: Value)
 
 /// Fused `builtins.length (builtins.filter pred xs)`.
 pub fn builtinLengthFilter(self: *VM, pred_arg: Value, list_arg: Value) !Value {
-    const pred = try vm_force.forceValue(self, pred_arg);
+    // `filter` forces its list first and its predicate only when non-empty.
     const list = try vm_force.forceValue(self, list_arg);
     if (!list.isList()) return error.TypeError;
 
@@ -1636,6 +1645,7 @@ pub fn builtinLengthFilter(self: *VM, pred_arg: Value, list_arg: Value) !Value {
     const items = try self.heap.getList(list_id);
     const n = items.len;
     if (n == 0) return Value.int(0);
+    const pred = try shared.forceFunction(self, pred_arg);
 
     const pred_scope = vm_force.rootsBegin(self);
     defer vm_force.rootsEnd(self, pred_scope);

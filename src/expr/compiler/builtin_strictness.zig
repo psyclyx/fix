@@ -164,14 +164,6 @@ pub fn info(id: BuiltinId) ?BuiltinStrictness {
         .intersectAttrs,
         .catAttrs,
         .zipAttrsWith,
-        .filter,
-        .all,
-        .any,
-        .concatMap,
-        .genList,
-        .sort,
-        .partition,
-        .groupBy,
         .concatStringsSep,
         .unsafeGetAttrPos,
         .add,
@@ -194,6 +186,19 @@ pub fn info(id: BuiltinId) ?BuiltinStrictness {
 
         // ---- 2-arg second-arg-only strict builtins ----
         // `mapAttrs` never forces `fn` up front; `elem` skips `needle` on `[]`.
+        // `map`, `filter` and `sort` force the list first and return an empty
+        // one without forcing the function; `genList` forces its count and
+        // type-checks it before forcing the function.
+        .map,
+        .filter,
+        .sort,
+        .genList,
+        => .{
+            .arity = 2,
+            .ordered_strict = .{ 1, 0, 0 },
+            .ordered_len = 1,
+            .may_strict_mask = 0b01,
+        },
         .mapAttrs => .{
             .arity = 2,
             .ordered_strict = .{ 1, 0, 0 },
@@ -207,9 +212,14 @@ pub fn info(id: BuiltinId) ?BuiltinStrictness {
         },
 
         // ---- 2-arg arg0-checked / arg0-before-effect builtins ----
-        // `map` checks `isCallable(fn)` before forcing `list`; `trace`/`warn`
+        // `all`/`any`/`concatMap`/`partition`/`groupBy` check that `fn` is
+        // callable (Nix's `forceFunction`) before forcing `list`; `trace`/`warn`
         // emit their effect before forcing `val`; the rest type-check arg0 first.
-        .map,
+        .all,
+        .any,
+        .concatMap,
+        .partition,
+        .groupBy,
         .findFile,
         .scopedImport,
         .appendContext,
@@ -224,11 +234,13 @@ pub fn info(id: BuiltinId) ?BuiltinStrictness {
         },
 
         // ---- 3-arg builtins ----
-        // `foldl'` forces `op` (0), leaves seed `nul` (1) lazy, forces `list` (2).
+        // `foldl'` forces `op` (0) and checks it is callable, then forces
+        // `list` (2); the seed `nul` (1) is forced only for an empty list.
         .foldlStrict => .{
             .arity = 3,
-            .ordered_strict = .{ 0, 2, 0 },
-            .ordered_len = 2,
+            .ordered_strict = .{ 0, 0, 0 },
+            .ordered_len = 1,
+            .may_strict_mask = 0b100,
         },
         // `substring` forces start (0) and len (1), validates non-negative ints, then forces string (2).
         .substring => .{
@@ -249,10 +261,25 @@ pub fn info(id: BuiltinId) ?BuiltinStrictness {
     };
 }
 
+/// Ordered strict arguments of a higher-order list builtin whose function
+/// (arg 0) is known to be a callable that is effect-free to evaluate (a
+/// lambda literal, or a sibling/param lambda): its `forceFunction` check
+/// cannot fail, so the list (or count) is unconditionally forced, and
+/// evaluating the function early is unobservable even where Nix never forces
+/// it (`map f [ ]`). Null for builtins without such a function argument.
+pub fn orderedStrictWithCallableFn(id: BuiltinId) ?[]const u8 {
+    return switch (id) {
+        .map, .filter, .sort, .genList, .all, .any, .concatMap, .partition, .groupBy => &.{ 0, 1 },
+        .foldlStrict => &.{ 0, 2 },
+        else => null,
+    };
+}
+
 /// Refine `ordered_strict` for call sites whose leading argument shape rules
 /// out the intermediate check:
-///   - `map (x: …) xs`: a lambda literal is guaranteed callable and effect-free,
-///     so `xs` (arg 1) is also unconditionally forced.
+///   - `map (x: …) xs` (and the other `orderedStrictWithCallableFn`
+///     builtins): a lambda literal is guaranteed callable and effect-free,
+///     so `xs` is also unconditionally forced.
 ///   - `substring <non-neg-int> <int> s`: valid literal bounds guarantee `s`
 ///     (arg 2) is unconditionally forced.
 pub fn effectiveOrderedStrict(
@@ -262,12 +289,13 @@ pub fn effectiveOrderedStrict(
     source: []const u8,
     buf: *[3]u8,
 ) []const u8 {
-    if (id == .map and args.len >= 2) {
-        const fn_tag = ast.unwrapParens(args[0]).tag;
-        if (fn_tag == .lambda or fn_tag == .lambda_attrs) {
-            buf[0] = 0;
-            buf[1] = 1;
-            return buf[0..2];
+    if (orderedStrictWithCallableFn(id)) |refined| {
+        if (args.len >= strict.arity) {
+            const fn_tag = ast.unwrapParens(args[0]).tag;
+            if (fn_tag == .lambda or fn_tag == .lambda_attrs) {
+                @memcpy(buf[0..refined.len], refined);
+                return buf[0..refined.len];
+            }
         }
     }
     if (id == .substring and args.len >= 3) {

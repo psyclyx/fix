@@ -15,6 +15,14 @@ const vm_closures = @import("../closures.zig");
 const vm_trace = @import("../trace.zig");
 const grisu2 = @import("runtime").grisu2;
 
+/// Nix's `forceFunction`: force `arg`, which must be callable (a lambda, a
+/// builtin, or a set with `__functor`) even if it is never called.
+pub fn forceFunction(self: *VM, arg: Value) !Value {
+    const func = try vm_force.forceValue(self, arg);
+    if (!try @import("strings.zig").isCallable(self, func)) return vm_trace.notCallableError(self, func);
+    return func;
+}
+
 /// Format a float exactly as Nix's `builtins.toJSON` does (via nlohmann::json).
 /// nlohmann's Grisu2 is usually the shortest round-tripping decimal but is not
 /// always optimal, so it disagrees with Zig's Ryu (`{d}`/`{e}`) on ~0.6% of

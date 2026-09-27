@@ -251,10 +251,8 @@ test "sort fast paths preserve stability, ordering, and error propagation across
     defer std_testing.allocator.free(attr_stable);
     try std_testing.expectEqualStrings("true", attr_stable);
 
-    // Strings + single-element lazy preservation (does not force lone element).
-    const lone = try renderForTest("builtins.length (builtins.sort (a: b: a < b) [ (builtins.throw \"lazy\") ])");
-    defer std_testing.allocator.free(lone);
-    try std_testing.expectEqualStrings("1", lone);
+    // As in Nix, even a lone element that is never compared is forced.
+    try std_testing.expectError(error.NixThrow, renderForTest("builtins.length (builtins.sort (a: b: a < b) [ (builtins.throw \"lazy\") ])"));
 
     const strs = try renderForTest("builtins.sort (a: b: a < b) [ \"c\" \"a\" \"b\" \"a\" ]");
     defer std_testing.allocator.free(strs);
@@ -365,27 +363,34 @@ test "shortcut deforestation preserves semantics, laziness, error order, and sha
         \\  any_lazy = builtins.any (_: true) (builtins.map (x: builtins.throw "any") [ 1 2 ]);
         \\  any_short = builtins.any (x: x == 1) (builtins.map (x: if x == 2 then builtins.throw "late" else x) [ 1 2 ]);
         \\  all_short = builtins.all (x: x == 1) (builtins.map (x: if x == 3 then builtins.throw "late" else x) [ 1 2 3 ]);
-        \\  gen_noncall_zero = builtins.foldl' (a: b: a + b) 99 (builtins.genList 42 0);
         \\}
     );
     defer std_testing.allocator.free(lazy);
     try std_testing.expectEqualStrings(
-        "{ all_short = false; any_lazy = true; any_short = true; elem_ignored = 3; filt_lazy = 2; gen_elem_ignored = 3; gen_noncall_zero = 99; seed_empty = false; seed_ignored = 42; }",
+        "{ all_short = false; any_lazy = true; any_short = true; elem_ignored = 3; filt_lazy = 2; gen_elem_ignored = 3; seed_empty = false; seed_ignored = 42; }",
         lazy,
     );
 
-    // `map` checks `isCallable(f)` upfront even on `[]`; `foldl'` / `concatStringsSep` / `listToAttrs` preserve that.
+    // As in Nix, `map` never forces `f` on `[]`, while `genList` checks
+    // `f` is callable even for a count of 0; the fused `foldl'` /
+    // `concatStringsSep` / `listToAttrs` preserve both.
+    {
+        const empty_map = try renderStrictForTest(
+            \\{
+            \\  fold = builtins.foldl' (a: b: a + b) 0 (builtins.map 42 []);
+            \\  attrs = builtins.listToAttrs (builtins.map 42 []);
+            \\}
+        );
+        defer std_testing.allocator.free(empty_map);
+        try std_testing.expectEqualStrings("{ attrs = { }; fold = 0; }", empty_map);
+    }
     try std_testing.expectError(
-        error.NotCallable,
-        renderForTest("builtins.foldl' (a: b: a + b) 0 (builtins.map 42 [])"),
-    );
-    try std_testing.expectError(
-        error.NotCallable,
+        error.TypeError,
         renderForTest("builtins.concatStringsSep 1 (builtins.map 42 [])"),
     );
     try std_testing.expectError(
         error.NotCallable,
-        renderForTest("builtins.listToAttrs (builtins.map 42 [])"),
+        renderForTest("builtins.foldl' (a: b: a + b) 99 (builtins.genList 42 0)"),
     );
 
     // Lexical shadowing disables deforestation cleanly.
@@ -504,4 +509,67 @@ test "virtual MappedList and GenList preserve laziness, sharing, recursion, XML/
     defer std_testing.allocator.free(xml);
     try std_testing.expect(std.mem.indexOf(u8, xml, "<unevaluated />") != null);
     try std_testing.expect(std.mem.indexOf(u8, xml, "<int value=\"13\" />") != null);
+}
+
+test "map, filter and sort return an empty list without forcing the function" {
+    const cases = [_][]const u8{
+        "builtins.map (throw \"f\") [ ]",
+        "builtins.filter (throw \"f\") [ ]",
+        "builtins.sort (throw \"f\") [ ]",
+        "builtins.map 1 [ ]",
+    };
+    for (cases) |case| {
+        const result = try renderForTest(case);
+        defer std_testing.allocator.free(result);
+        try std_testing.expectEqualStrings("[ ]", result);
+    }
+}
+
+test "list builtins force what Nix forces" {
+    // sort forces every element, even one it never compares.
+    try std_testing.expectError(error.NixThrow, renderForTest("builtins.seq (builtins.sort builtins.lessThan [ (throw \"x\") ]) 1"));
+    // partition forces each element before the predicate sees it.
+    try std_testing.expectError(error.NixThrow, renderForTest("builtins.seq (builtins.partition (x: true) [ (throw \"x\") ]) 1"));
+    // removeAttrs forces every name, even with nothing to remove.
+    try std_testing.expectError(error.NixThrow, renderForTest("builtins.removeAttrs { } [ (throw \"t\") ]"));
+    try std_testing.expectError(error.NixThrow, renderForTest("builtins.removeAttrs { a = 1; } [ \"a\" (throw \"t\") ]"));
+    // The function argument must be a function even when it's never called.
+    try std_testing.expectError(error.NotCallable, renderForTest("builtins.all 1 [ ]"));
+    try std_testing.expectError(error.NotCallable, renderForTest("builtins.any 1 [ ]"));
+    try std_testing.expectError(error.NotCallable, renderForTest("builtins.foldl' 1 0 [ ]"));
+    try std_testing.expectError(error.NotCallable, renderForTest("builtins.concatMap 1 [ ]"));
+    try std_testing.expectError(error.NotCallable, renderForTest("builtins.genList 1 0"));
+}
+
+test "fused and eagerly-lowered list pipelines force what Nix forces" {
+    // The compiler's strictness table and fused deforestation builtins must
+    // not force a function that the unfused builtins leave alone.
+    const empty_ok = [_][]const u8{
+        "builtins.foldl' (a: b: a) 0 (builtins.map (throw \"f\") [ ])",
+        "builtins.foldl' (a: b: a) 0 (builtins.filter (throw \"p\") [ ])",
+        "builtins.concatStringsSep \",\" (builtins.map (throw \"f\") [ ])",
+        "builtins.concatStringsSep \",\" (builtins.filter (throw \"p\") [ ])",
+        "builtins.listToAttrs (builtins.map (throw \"f\") [ ])",
+        "builtins.catAttrs \"a\" (builtins.map (throw \"f\") [ ])",
+        "builtins.filter (throw \"p\") (builtins.map (throw \"f\") [ ])",
+        "builtins.any (x: x) (builtins.map (throw \"f\") [ ])",
+        "builtins.all (x: x) (builtins.map (throw \"f\") [ ])",
+        "builtins.length (builtins.filter (throw \"p\") [ ])",
+        "let f = throw \"f\"; xs = [ ]; in builtins.map f xs",
+        "let f = throw \"f\"; in builtins.sort f [ ]",
+        "(x: builtins.filter x [ ]) (throw \"p\")",
+    };
+    for (empty_ok) |case| {
+        const result = try renderStrictForTest(case);
+        defer std_testing.allocator.free(result);
+        try std_testing.expect(result.len > 0);
+    }
+    // genList forces its function after the count, even for a count of 0.
+    try std_testing.expectError(error.NotCallable, renderForTest("builtins.foldl' (a: b: a) 0 (builtins.genList 1 0)"));
+    try std_testing.expectError(error.NotCallable, renderForTest("builtins.listToAttrs (builtins.genList 1 0)"));
+    try std_testing.expectError(error.NotCallable, renderForTest("builtins.concatStringsSep \",\" (builtins.genList 1 0)"));
+    // The list is forced before the function: the list's error wins.
+    try std_testing.expectError(error.TypeError, renderForTest("builtins.map (throw \"f\") 1"));
+    try std_testing.expectError(error.TypeError, renderForTest("builtins.foldl' (a: b: a) 0 (builtins.map (throw \"f\") 1)"));
+    try std_testing.expectError(error.TypeError, renderForTest("builtins.genList (throw \"f\") (-1)"));
 }

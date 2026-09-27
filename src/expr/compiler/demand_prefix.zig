@@ -613,12 +613,14 @@ const Context = struct {
                             }
                             var ordered_buf: [3]u8 = undefined;
                             var ordered = builtin_strictness.effectiveOrderedStrict(resolved.id, bs, args_buf[0..bs.arity], self.source, &ordered_buf);
-                            // Also recognize sibling/param lambdas as arg 0 of `map`:
-                            // guaranteed callable and effect-free, so arg 1 is forced too.
-                            if (resolved.id == .map and ordered.len == 1 and self.resolveCallee(args_buf[0], window, null) != null) {
-                                ordered_buf[0] = 0;
-                                ordered_buf[1] = 1;
-                                ordered = ordered_buf[0..2];
+                            // Also recognize sibling/param lambdas as arg 0 of `map`
+                            // and friends: guaranteed callable and effect-free, so the
+                            // list is forced too.
+                            if (builtin_strictness.orderedStrictWithCallableFn(resolved.id)) |refined| {
+                                if (ordered.len < refined.len and self.resolveCallee(args_buf[0], window, null) != null) {
+                                    @memcpy(ordered_buf[0..refined.len], refined);
+                                    ordered = ordered_buf[0..refined.len];
+                                }
                             }
                             var all_clean = true;
                             for (ordered) |idx| {

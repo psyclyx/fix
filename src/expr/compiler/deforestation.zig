@@ -252,6 +252,38 @@ fn emitSingleArgBuiltin(self: *Compiler, id: BuiltinId, arg: *const Node, op: Op
     try emit.emitOp(self, op);
 }
 
+/// Ascending list of fused-call argument indices that are unconditionally
+/// forced, in VM force order (see `emitFusedCall`).
+const EagerOrder = struct {
+    buf: [4]u8 = undefined,
+    len: u8 = 0,
+
+    fn add(self: *EagerOrder, idx: u8, cond: bool) void {
+        if (!cond) return;
+        std.debug.assert(self.len == 0 or self.buf[self.len - 1] < idx);
+        self.buf[self.len] = idx;
+        self.len += 1;
+    }
+
+    fn slice(self: *const EagerOrder) []const u8 {
+        return self.buf[0..self.len];
+    }
+};
+
+/// Eager order for a fused `foldl' op nul (producer fn src)` (args
+/// `op, nul, fn, src`): `op` is forced and checked callable, then `src` is
+/// forced, and `fn` is forced after `src` (`map`/`filter` only when it is
+/// non-empty). So `src` is eager only when `op`'s check cannot fail, and `fn`
+/// only when it is a pure callable, whose early evaluation is unobservable.
+fn foldlFusedOrder(self: *Compiler, op_node: *const Node, fn_node: *const Node) !EagerOrder {
+    var order: EagerOrder = .{};
+    order.add(0, true);
+    if (!try isPureCallable(self, op_node)) return order;
+    order.add(2, try isPureCallable(self, fn_node));
+    order.add(3, true);
+    return order;
+}
+
 fn emitFusedCall(
     self: *Compiler,
     id: BuiltinId,
@@ -329,7 +361,11 @@ pub fn compileDeforestedCall(
                     return true;
                 }
                 if (inner.id == .filter) {
-                    try emitFusedCall(self, .lengthFilter, &.{ inner.args[0], inner.args[1] }, &.{ 0, 1 }, op);
+                    // `filter` forces its list first, its predicate only when non-empty.
+                    var order: EagerOrder = .{};
+                    order.add(0, try isPureCallable(self, inner.args[0]));
+                    order.add(1, true);
+                    try emitFusedCall(self, .lengthFilter, &.{ inner.args[0], inner.args[1] }, order.slice(), op);
                     return true;
                 }
             }
@@ -403,25 +439,26 @@ pub fn compileDeforestedCall(
             const inner = (try matchStaticCall(self, args[2])) orelse return false;
             switch (inner.id) {
                 .map => {
-                    const pure_f = try isPureCallable(self, inner.args[0]);
-                    if (pure_f) {
+                    const order = try foldlFusedOrder(self, args[0], inner.args[0]);
+                    if (try isPureCallable(self, inner.args[0])) {
                         if (try matchStaticCall(self, inner.args[1])) |gen| {
                             if (gen.id == .genList and isIdentityLambda(self.source, gen.args[0])) {
-                                try emitFusedCall(self, .foldlGenList, &.{ args[0], args[1], inner.args[0], gen.args[1] }, &.{ 0, 2, 3 }, op);
+                                try emitFusedCall(self, .foldlGenList, &.{ args[0], args[1], inner.args[0], gen.args[1] }, order.slice(), op);
                                 return true;
                             }
                         }
                     }
-                    const ordered: []const u8 = if (pure_f) &.{ 0, 2, 3 } else &.{ 0, 2 };
-                    try emitFusedCall(self, .foldlMap, &.{ args[0], args[1], inner.args[0], inner.args[1] }, ordered, op);
+                    try emitFusedCall(self, .foldlMap, &.{ args[0], args[1], inner.args[0], inner.args[1] }, order.slice(), op);
                     return true;
                 },
                 .genList => {
-                    try emitFusedCall(self, .foldlGenList, &.{ args[0], args[1], inner.args[0], inner.args[1] }, &.{ 0, 2, 3 }, op);
+                    const order = try foldlFusedOrder(self, args[0], inner.args[0]);
+                    try emitFusedCall(self, .foldlGenList, &.{ args[0], args[1], inner.args[0], inner.args[1] }, order.slice(), op);
                     return true;
                 },
                 .filter => {
-                    try emitFusedCall(self, .foldlFilter, &.{ args[0], args[1], inner.args[0], inner.args[1] }, &.{ 0, 2, 3 }, op);
+                    const order = try foldlFusedOrder(self, args[0], inner.args[0]);
+                    try emitFusedCall(self, .foldlFilter, &.{ args[0], args[1], inner.args[0], inner.args[1] }, order.slice(), op);
                     return true;
                 },
                 else => return false,
@@ -431,26 +468,29 @@ pub fn compileDeforestedCall(
         .concatStringsSep => {
             const inner = (try matchStaticCall(self, args[1])) orelse return false;
             switch (inner.id) {
-                .map => {
+                // `sep`, then the producer's list (or count), then its function
+                // (only when non-empty for `map`/`filter`): the function is
+                // eager only when it is a pure callable.
+                .map, .genList, .filter => {
                     const pure_f = try isPureCallable(self, inner.args[0]);
-                    if (pure_f) {
+                    var order: EagerOrder = .{};
+                    order.add(0, true);
+                    order.add(1, pure_f);
+                    order.add(2, true);
+                    if (inner.id == .map and pure_f) {
                         if (try matchStaticCall(self, inner.args[1])) |gen| {
                             if (gen.id == .genList and isIdentityLambda(self.source, gen.args[0])) {
-                                try emitFusedCall(self, .concatStringsSepGenList, &.{ args[0], inner.args[0], gen.args[1] }, &.{ 0, 1, 2 }, op);
+                                try emitFusedCall(self, .concatStringsSepGenList, &.{ args[0], inner.args[0], gen.args[1] }, order.slice(), op);
                                 return true;
                             }
                         }
                     }
-                    const ordered: []const u8 = if (pure_f) &.{ 0, 1, 2 } else &.{ 0, 1 };
-                    try emitFusedCall(self, .concatStringsSepMap, &.{ args[0], inner.args[0], inner.args[1] }, ordered, op);
-                    return true;
-                },
-                .genList => {
-                    try emitFusedCall(self, .concatStringsSepGenList, &.{ args[0], inner.args[0], inner.args[1] }, &.{ 0, 1, 2 }, op);
-                    return true;
-                },
-                .filter => {
-                    try emitFusedCall(self, .concatStringsSepFilter, &.{ args[0], inner.args[0], inner.args[1] }, &.{ 0, 1, 2 }, op);
+                    const fused: BuiltinId = switch (inner.id) {
+                        .map => .concatStringsSepMap,
+                        .genList => .concatStringsSepGenList,
+                        else => .concatStringsSepFilter,
+                    };
+                    try emitFusedCall(self, fused, &.{ args[0], inner.args[0], inner.args[1] }, order.slice(), op);
                     return true;
                 },
                 else => return false,
@@ -460,22 +500,22 @@ pub fn compileDeforestedCall(
         .listToAttrs => {
             const inner = (try matchStaticCall(self, args[0])) orelse return false;
             switch (inner.id) {
-                .map => {
+                // The producer's list (or count) first, then its function.
+                .map, .genList => {
                     const pure_f = try isPureCallable(self, inner.args[0]);
-                    if (pure_f) {
+                    var order: EagerOrder = .{};
+                    order.add(0, pure_f);
+                    order.add(1, true);
+                    if (inner.id == .map and pure_f) {
                         if (try matchStaticCall(self, inner.args[1])) |gen| {
                             if (gen.id == .genList and isIdentityLambda(self.source, gen.args[0])) {
-                                try emitFusedCall(self, .listToAttrsGenList, &.{ inner.args[0], gen.args[1] }, &.{ 0, 1 }, op);
+                                try emitFusedCall(self, .listToAttrsGenList, &.{ inner.args[0], gen.args[1] }, order.slice(), op);
                                 return true;
                             }
                         }
                     }
-                    const ordered: []const u8 = if (pure_f) &.{ 0, 1 } else &.{0};
-                    try emitFusedCall(self, .listToAttrsMap, &.{ inner.args[0], inner.args[1] }, ordered, op);
-                    return true;
-                },
-                .genList => {
-                    try emitFusedCall(self, .listToAttrsGenList, &.{ inner.args[0], inner.args[1] }, &.{ 0, 1 }, op);
+                    const fused: BuiltinId = if (inner.id == .map) .listToAttrsMap else .listToAttrsGenList;
+                    try emitFusedCall(self, fused, &.{ inner.args[0], inner.args[1] }, order.slice(), op);
                     return true;
                 },
                 else => return false,
@@ -485,8 +525,12 @@ pub fn compileDeforestedCall(
         .catAttrs => {
             const inner = (try matchStaticCall(self, args[1])) orelse return false;
             if (inner.id == .map) {
-                const ordered: []const u8 = if (try isPureCallable(self, inner.args[0])) &.{ 0, 1, 2 } else &.{ 0, 1 };
-                try emitFusedCall(self, .catAttrsMap, &.{ args[0], inner.args[0], inner.args[1] }, ordered, op);
+                // `name`, then `xs`, then `f` only when `xs` is non-empty.
+                var order: EagerOrder = .{};
+                order.add(0, true);
+                order.add(1, try isPureCallable(self, inner.args[0]));
+                order.add(2, true);
+                try emitFusedCall(self, .catAttrsMap, &.{ args[0], inner.args[0], inner.args[1] }, order.slice(), op);
                 return true;
             }
             return false;
@@ -495,8 +539,12 @@ pub fn compileDeforestedCall(
         .filter => {
             const inner = (try matchStaticCall(self, args[1])) orelse return false;
             if (inner.id == .map) {
-                const ordered: []const u8 = if (try isPureCallable(self, inner.args[0])) &.{ 0, 1, 2 } else &.{ 0, 1 };
-                try emitFusedCall(self, .filterMap, &.{ args[0], inner.args[0], inner.args[1] }, ordered, op);
+                // `xs` first; `f` and then `p` only when it is non-empty.
+                var order: EagerOrder = .{};
+                order.add(0, try isPureCallable(self, args[0]));
+                order.add(1, try isPureCallable(self, inner.args[0]));
+                order.add(2, true);
+                try emitFusedCall(self, .filterMap, &.{ args[0], inner.args[0], inner.args[1] }, order.slice(), op);
                 return true;
             }
             return false;
@@ -505,8 +553,15 @@ pub fn compileDeforestedCall(
         .any => {
             const inner = (try matchStaticCall(self, args[1])) orelse return false;
             if (inner.id == .map) {
-                const ordered: []const u8 = if (try isPureCallable(self, inner.args[0])) &.{ 0, 1, 2 } else &.{ 0, 1 };
-                try emitFusedCall(self, .anyMap, &.{ args[0], inner.args[0], inner.args[1] }, ordered, op);
+                // `p` is forced and checked callable, then `xs`, then `f`
+                // only when `xs` is non-empty.
+                var order: EagerOrder = .{};
+                order.add(0, true);
+                if (try isPureCallable(self, args[0])) {
+                    order.add(1, try isPureCallable(self, inner.args[0]));
+                    order.add(2, true);
+                }
+                try emitFusedCall(self, .anyMap, &.{ args[0], inner.args[0], inner.args[1] }, order.slice(), op);
                 return true;
             }
             return false;
@@ -515,8 +570,15 @@ pub fn compileDeforestedCall(
         .all => {
             const inner = (try matchStaticCall(self, args[1])) orelse return false;
             if (inner.id == .map) {
-                const ordered: []const u8 = if (try isPureCallable(self, inner.args[0])) &.{ 0, 1, 2 } else &.{ 0, 1 };
-                try emitFusedCall(self, .allMap, &.{ args[0], inner.args[0], inner.args[1] }, ordered, op);
+                // `p` is forced and checked callable, then `xs`, then `f`
+                // only when `xs` is non-empty.
+                var order: EagerOrder = .{};
+                order.add(0, true);
+                if (try isPureCallable(self, args[0])) {
+                    order.add(1, try isPureCallable(self, inner.args[0]));
+                    order.add(2, true);
+                }
+                try emitFusedCall(self, .allMap, &.{ args[0], inner.args[0], inner.args[1] }, order.slice(), op);
                 return true;
             }
             return false;

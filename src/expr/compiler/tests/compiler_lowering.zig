@@ -849,9 +849,10 @@ test "saturated strict builtins fold head constants and lower strict arguments e
         try testing.expect(!v.asBool());
     }
     {
-        // `map` must check callability of arg 0 before forcing arg 1.
-        const ok = try ev.evaluate("(builtins.tryEval (builtins.map (builtins.throw \"fn\") (1 / 0))).success");
-        try testing.expect(!ok.asBool());
+        // `map` forces its list (arg 1) before its function (arg 0), as in Nix.
+        try testing.expectError(error.DivisionByZero, ev.evaluate("(builtins.tryEval (builtins.map (builtins.throw \"fn\") (1 / 0))).success"));
+        // `all` must check callability of arg 0 before forcing arg 1.
+        try testing.expectError(error.NotCallable, ev.evaluate("builtins.all 42 (1 / 0)"));
     }
     {
         // `substring` must check negative start before forcing string arg 2.
@@ -1553,9 +1554,14 @@ test "arg_or_jump, local known-fn strictness, and calleeForcesArg preserve lazin
         error.NixThrow,
         ev.evaluate("let p = builtins.add (builtins.throw \"first\"); in p (1 / 0)"),
     );
-    // Partial application of `map` with non-callable arg0 must fail NotCallable before arg1.
+    // Partial application of `all` with non-callable arg0 must fail NotCallable before arg1.
     try testing.expectError(
         error.NotCallable,
+        ev.evaluate("let p = builtins.all 42; in p (builtins.throw \"late\")"),
+    );
+    // `map` forces its list first, as Nix does.
+    try testing.expectError(
+        error.NixThrow,
         ev.evaluate("let p = builtins.map 42; in p (builtins.throw \"late\")"),
     );
     // Unapplied partial builtin must NEVER force its first argument.

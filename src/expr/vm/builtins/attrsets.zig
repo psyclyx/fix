@@ -393,28 +393,39 @@ pub fn builtinRemoveAttrs(self: *VM, attrs_arg: Value, names_arg: Value) !Value 
     // unchanged without flattening lazy `mapped_attrs` / `merge_attrs`.
     if (names_len == 0) return attrs;
 
-    const initial_view = try self.heap.materializeAttrs(attrs_id);
-    const n = initial_view.len();
-    if (n == 0) return attrs;
-
-    var entries: std.ArrayListUnmanaged(heap_mod.AttrEntry) = .empty;
-    defer entries.deinit(self.allocator);
-    try entries.ensureTotalCapacity(self.allocator, n);
-
-    // Resolve names into a prefix cache at most once. Stop extending the
-    // prefix after a match so unused later names remain lazy. Switch from
-    // linear scan to an O(1) hash set once the resolved prefix grows past
+    // Nix forces every name, in order, before removing anything: even names
+    // that match nothing, or when the set is empty. Look the names up through
+    // a linear scan while there are few, an O(1) hash set past
     // `linear_limit` so large module-system removals stay O(N + M).
     const linear_limit = 16;
     var resolved: std.ArrayListUnmanaged(InternId) = .empty;
     defer resolved.deinit(self.allocator);
     var resolved_set: std.AutoHashMapUnmanaged(InternId, void) = .empty;
     defer resolved_set.deinit(self.allocator);
+    var j: usize = 0;
+    while (j < names_len) : (j += 1) {
+        const value = try vm_force.forceValue(self, try self.heap.getListItem(names_id, j));
+        if (!isPlainString(value)) return error.TypeError;
+        // A name absent from the intern table matches no entry, so it
+        // needn't be interned.
+        const name_id = (try vm_strings.lookupNameId(self, value)) orelse continue;
+        try resolved.append(self.allocator, name_id);
+    }
+    if (resolved.items.len > linear_limit) {
+        try resolved_set.ensureTotalCapacity(self.allocator, @intCast(resolved.items.len));
+        for (resolved.items) |name_id| resolved_set.putAssumeCapacity(name_id, {});
+    }
 
-    var cur_view = initial_view;
-    var i: usize = 0;
-    outer: while (i < n) : (i += 1) {
-        const entry_name = cur_view.names[i];
+    if (resolved.items.len == 0) return attrs;
+    const view = try self.heap.materializeAttrs(attrs_id);
+    const n = view.len();
+    if (n == 0) return attrs;
+
+    var entries: std.ArrayListUnmanaged(heap_mod.AttrEntry) = .empty;
+    defer entries.deinit(self.allocator);
+    try entries.ensureTotalCapacity(self.allocator, n);
+
+    outer: for (view.names[0..n], view.values[0..n]) |entry_name, value| {
         if (resolved_set.count() > 0) {
             if (resolved_set.contains(entry_name)) continue :outer;
         } else {
@@ -422,30 +433,7 @@ pub fn builtinRemoveAttrs(self: *VM, attrs_arg: Value, names_arg: Value) !Value 
                 if (name_id == entry_name) continue :outer;
             }
         }
-        var forced_any = false;
-        while (resolved.items.len < names_len) {
-            const item = try self.heap.getListItem(names_id, resolved.items.len);
-            const value = try vm_force.forceValue(self, item);
-            forced_any = true;
-            if (!isPlainString(value)) return error.TypeError;
-            // A name absent from the intern table matches no entry; the
-            // sentinel keeps the resolved-names memo advancing in step
-            // with the list without interning the miss.
-            const name_id = (try vm_strings.lookupNameId(self, value)) orelse std.math.maxInt(InternId);
-            try resolved.append(self.allocator, name_id);
-            if (resolved_set.count() > 0) {
-                try resolved_set.put(self.allocator, name_id, {});
-            } else if (resolved.items.len == linear_limit) {
-                try resolved_set.ensureTotalCapacity(self.allocator, @intCast(@min(names_len, 1024)));
-                for (resolved.items) |prev_id| resolved_set.putAssumeCapacity(prev_id, {});
-            }
-            if (name_id == entry_name) {
-                cur_view = try self.heap.materializeAttrs(attrs_id);
-                continue :outer;
-            }
-        }
-        if (forced_any) cur_view = try self.heap.materializeAttrs(attrs_id);
-        entries.appendAssumeCapacity(.{ .name = entry_name, .value = cur_view.values[i] });
+        entries.appendAssumeCapacity(.{ .name = entry_name, .value = value });
     }
 
     // Surviving entries are a subsequence of the (sorted, unique) input,
