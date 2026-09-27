@@ -172,6 +172,8 @@ pub const BuiltinId = enum(u16) {
     anyMap = 126,
     allMap = 127,
     lengthFilter = 128,
+    /// Public `builtins.convertHash` (after the internal fused ids above).
+    convertHash = 129,
 };
 
 /// True iff `id` is an arity-1 builtin whose VM handler unconditionally forces
@@ -495,6 +497,7 @@ pub fn arity(id: BuiltinId) u8 {
         .baseNameOf,
         .dirOf,
         .shallow_rev_count,
+        .convertHash,
         => 1,
         .hasAttr,
         .getAttr,

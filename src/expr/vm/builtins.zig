@@ -173,5 +173,6 @@ pub fn applyBuiltin(self: *VM, builtin_id: u16, args: []const Value) !Value {
         .allMap,
         .lengthFilter,
         => deforestation.applyDeforested(self, id, args),
+        .convertHash => hash.builtinConvertHash(self, args[0]),
     };
 }
