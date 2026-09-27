@@ -150,7 +150,7 @@ fn fetchTreeImpl(self: *VM, arg: Value, fetch_tree_defaults: bool) !Value {
         defer out.deinit(self.allocator);
         const rev = try optionalStringAttr(self, attrs_id, "rev");
         defer if (rev) |r| self.allocator.free(r);
-        return fetch.tarballTreeValue(self, out.out_path, out.nar_hash, (try optionalIntAttr(self, attrs_id, "lastModified")) orelse 0, rev, try optionalIntAttr(self, attrs_id, "revCount"));
+        return fetch.tarballTreeValue(self, out.out_path, out.nar_hash, (try optionalIntAttr(self, attrs_id, "lastModified")) orelse result.last_modified, rev, try optionalIntAttr(self, attrs_id, "revCount"));
     }
 
     if (std.mem.eql(u8, type_value, "git")) {
