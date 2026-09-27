@@ -13,6 +13,7 @@ const Value = runtime.Value;
 const EvaluationMode = args.EvaluationMode;
 const SourceArg = args.SourceArg;
 const TextRef = @import("base").TextRef;
+const cli_flake_ref = @import("flake_ref.zig");
 
 /// The build realization mode selected by `--check`/`--repair` (`--check`
 /// takes precedence). `--repair`/`--check` require a trusted daemon user.
@@ -242,7 +243,7 @@ fn getSourceMode(ev: *Engine, io: std.Io, source: SourceArg, options: args.Sourc
         // it unset would leave `./foo.txt` unresolved rather than fall back.
         .expr => |text| .{ .text = .{ .borrowed = text }, .base_path = try fileish.dupBasePath(ev) },
         .file => |path| try fileish.load(ev, io, path),
-        .flake => |installable| .{ .text = .{ .owned = try lowerFlakeInstallable(ev, installable, options) } },
+        .flake => |installable| .{ .text = .{ .owned = try lowerFlakeInstallable(ev, io, installable, options) } },
     };
 
     // If selector wrapping fails, `base` (owned flake text and/or file
@@ -365,15 +366,14 @@ fn appendFlakeCandidate(alloc: std.mem.Allocator, out: *std.ArrayListUnmanaged(u
     try out.appendSlice(alloc, suffix);
 }
 
-fn lowerFlakeInstallable(ev: *Engine, installable: []const u8, options: args.SourceOptions) ![]u8 {
+fn lowerFlakeInstallable(ev: *Engine, io: std.Io, installable: []const u8, options: args.SourceOptions) ![]u8 {
     const alloc = ev.hostAllocator();
     const hash = std.mem.indexOfScalar(u8, installable, '#');
     const flake_ref = if (hash) |i| installable[0..i] else installable;
     const attr_path = if (hash) |i| installable[i + 1 ..] else "";
 
-    var resolved = try resolveFlakeRef(ev, flake_ref);
-    defer resolved.deinit(alloc);
-    const resolved_ref = resolved.slice();
+    const resolved_ref = try cli_flake_ref.resolve(alloc, io, ev.basePath(), flake_ref);
+    defer alloc.free(resolved_ref);
 
     // Flake installables evaluate in pure mode (Nix's default); `--impure` opts
     // out. A local-path flake's own source tree is readable besides the store.
@@ -434,11 +434,10 @@ fn lowerFlakeInstallable(ev: *Engine, installable: []const u8, options: args.Sou
 /// typed portion before the final dot. Non-attr branches are ignored so a
 /// similarly named leaf in one namespace cannot suppress useful candidates
 /// from another.
-pub fn lowerFlakeCompletion(ev: *Engine, flake_ref: []const u8, parent: []const u8) ![]const u8 {
+pub fn lowerFlakeCompletion(ev: *Engine, io: std.Io, flake_ref: []const u8, parent: []const u8) ![]const u8 {
     const alloc = ev.hostAllocator();
-    var resolved = try resolveFlakeRef(ev, flake_ref);
-    defer resolved.deinit(alloc);
-    const resolved_ref = resolved.slice();
+    const resolved_ref = try cli_flake_ref.resolve(alloc, io, ev.basePath(), flake_ref);
+    defer alloc.free(resolved_ref);
 
     var suffix: std.ArrayListUnmanaged(u8) = .empty;
     defer suffix.deinit(alloc);
@@ -463,119 +462,6 @@ pub fn lowerFlakeCompletion(ev: *Engine, flake_ref: []const u8, parent: []const 
         try out.appendSlice(alloc, " or {}))");
     }
     return out.toOwnedSlice(alloc);
-}
-
-const ResolvedRef = TextRef;
-
-/// Turn a CLI flakeref into one `builtins.getFlake` accepts. Only the
-/// CLI-specific bit lives here: `.` and paths (`/…`, `./…`, `../…`) resolve to
-/// an absolute path against the base path (the cwd). Everything else — scheme
-/// refs (`github:…`, `git+…`) and bare indirect ids (`nixpkgs`) — passes through
-/// to getFlake, which resolves indirect ids via the flake registry itself.
-/// A path inside a git checkout becomes `git+file://<root>?dir=<sub>`, as in
-/// Nix, so only tracked files are seen and `rev`/`dirtyRev` are reported.
-fn resolveFlakeRef(ev: *Engine, flake_ref: []const u8) !ResolvedRef {
-    if (flake_ref.len > 0 and (flake_ref[0] == '/' or flake_ref[0] == '.')) {
-        const alloc = ev.hostAllocator();
-        const base = ev.basePath() orelse return .{ .borrowed = flake_ref };
-        const abs = try std.fs.path.resolve(alloc, &.{ base, flake_ref });
-        const io = ev.sources.files.io orelse return .{ .owned = abs };
-        if (try gitFileRef(alloc, io, abs)) |git_ref| {
-            alloc.free(abs);
-            return .{ .owned = git_ref };
-        }
-        return .{ .owned = abs };
-    }
-    if (std.mem.startsWith(u8, flake_ref, "path:") and !std.mem.startsWith(u8, flake_ref, "path:/")) {
-        const base = ev.basePath() orelse return .{ .borrowed = flake_ref };
-        const rest = flake_ref["path:".len..];
-        const query = std.mem.indexOfScalar(u8, rest, '?') orelse rest.len;
-        const abs = try std.fs.path.resolve(ev.hostAllocator(), &.{ base, rest[0..query] });
-        defer ev.hostAllocator().free(abs);
-        return .{ .owned = try std.fmt.allocPrint(ev.hostAllocator(), "path:{s}{s}", .{ abs, rest[query..] }) };
-    }
-    return .{ .borrowed = flake_ref };
-}
-
-fn gitFileRef(alloc: std.mem.Allocator, io: std.Io, path: []const u8) !?[]u8 {
-    var root: []const u8 = path;
-    while (true) {
-        const dot_git = try std.fs.path.join(alloc, &.{ root, ".git" });
-        defer alloc.free(dot_git);
-        if (pathExists(io, dot_git)) break;
-        root = std.fs.path.dirname(root) orelse return null;
-    }
-    // Nix fetches an unborn checkout as git+file too, but the git transport has
-    // no revision to fetch there; keep the plain path ref that used to work.
-    if (!hasResolvedHead(alloc, io, root)) return null;
-    var out: std.ArrayListUnmanaged(u8) = .empty;
-    errdefer out.deinit(alloc);
-    try out.print(alloc, "git+file://{s}", .{root});
-    var sep: u8 = '?';
-    const sub = std.mem.trimStart(u8, path[root.len..], "/");
-    if (sub.len > 0) {
-        try out.print(alloc, "{c}dir={s}", .{ sep, sub });
-        sep = '&';
-    }
-    const shallow = try std.fs.path.join(alloc, &.{ root, ".git", "shallow" });
-    defer alloc.free(shallow);
-    if (pathExists(io, shallow)) try out.print(alloc, "{c}shallow=1", .{sep});
-    return try out.toOwnedSlice(alloc);
-}
-
-/// Whether the work tree at `root` has a HEAD the git transport can fetch.
-/// `git init` leaves HEAD symbolic (`ref: refs/heads/main`) with no ref behind
-/// it. Anything this cannot prove resolvable (unborn, empty, garbage, an
-/// unreadable `.git`) answers false, so a broken repository degrades to a path
-/// ref instead of a failed fetch. A `.git` file (linked work tree, submodule)
-/// names its own gitdir and is trusted.
-fn hasResolvedHead(alloc: std.mem.Allocator, io: std.Io, root: []const u8) bool {
-    const git_dir = std.fs.path.join(alloc, &.{ root, ".git" }) catch return false;
-    defer alloc.free(git_dir);
-    const stat = std.Io.Dir.cwd().statFile(io, git_dir, .{}) catch return false;
-    switch (stat.kind) {
-        .directory => {},
-        .file => return true,
-        else => return false,
-    }
-
-    const head_path = std.fs.path.join(alloc, &.{ git_dir, "HEAD" }) catch return false;
-    defer alloc.free(head_path);
-    const head_raw = std.Io.Dir.cwd().readFileAlloc(io, head_path, alloc, .limited(4096)) catch return false;
-    defer alloc.free(head_raw);
-    const head = std.mem.trim(u8, head_raw, " \t\r\n");
-
-    if (std.mem.startsWith(u8, head, "ref: ")) {
-        const ref = std.mem.trim(u8, head["ref: ".len..], " \t");
-        if (ref.len == 0) return false;
-        const loose = std.fs.path.join(alloc, &.{ git_dir, ref }) catch return false;
-        defer alloc.free(loose);
-        if (pathExists(io, loose)) return true;
-
-        const packed_path = std.fs.path.join(alloc, &.{ git_dir, "packed-refs" }) catch return false;
-        defer alloc.free(packed_path);
-        const packed_refs = std.Io.Dir.cwd().readFileAlloc(io, packed_path, alloc, .limited(64 << 20)) catch return false;
-        defer alloc.free(packed_refs);
-        var lines = std.mem.splitScalar(u8, packed_refs, '\n');
-        while (lines.next()) |line| {
-            const entry = std.mem.trim(u8, line, " \t\r");
-            if (entry.len == 0 or entry[0] == '#' or entry[0] == '^') continue;
-            const space = std.mem.indexOfScalar(u8, entry, ' ') orelse continue;
-            if (std.mem.eql(u8, std.mem.trim(u8, entry[space + 1 ..], " \t"), ref)) return true;
-        }
-        return false;
-    }
-
-    // Detached HEAD: only a full object id (SHA-1 or SHA-256) proves there is
-    // a revision.
-    if (head.len != 40 and head.len != 64) return false;
-    for (head) |c| if (!std.ascii.isHex(c)) return false;
-    return true;
-}
-
-fn pathExists(io: std.Io, path: []const u8) bool {
-    _ = std.Io.Dir.cwd().statFile(io, path, .{}) catch return false;
-    return true;
 }
 
 /// Append `."a"."b"` selections for the dotted `attr_path` to `out`, each
@@ -632,7 +518,7 @@ test "flake installable lowering: profiles, default attr, literal system" {
 
     // The system is injected as a string literal, never `builtins.currentSystem`
     // (which pure eval forbids).
-    const build_hello = try lowerFlakeInstallable(&ev, "github:o/r#hello", .{ .cmd = .build });
+    const build_hello = try lowerFlakeInstallable(&ev, std.testing.io, "github:o/r#hello", .{ .cmd = .build });
     defer alloc.free(build_hello);
     try std.testing.expect(std.mem.indexOf(u8, build_hello, "builtins.currentSystem") == null);
     try std.testing.expect(std.mem.indexOf(u8, build_hello, ev.systemName()) != null);
@@ -642,82 +528,22 @@ test "flake installable lowering: profiles, default attr, literal system" {
     try std.testing.expect(p_idx < root_idx);
 
     // eval resolves the attr path from the flake root first.
-    const eval_x = try lowerFlakeInstallable(&ev, "github:o/r#a.b", .{ .cmd = .eval });
+    const eval_x = try lowerFlakeInstallable(&ev, std.testing.io, "github:o/r#a.b", .{ .cmd = .eval });
     defer alloc.free(eval_x);
     try std.testing.expect(std.mem.indexOf(u8, eval_x, "in f.\"a\".\"b\" or f.packages.${s}") != null);
 
     // Empty fragment: default output for build, whole flake for eval.
-    const build_default = try lowerFlakeInstallable(&ev, "github:o/r", .{ .cmd = .build });
+    const build_default = try lowerFlakeInstallable(&ev, std.testing.io, "github:o/r", .{ .cmd = .build });
     defer alloc.free(build_default);
     try std.testing.expect(std.mem.indexOf(u8, build_default, "f.packages.${s}.\"default\"") != null);
-    const eval_whole = try lowerFlakeInstallable(&ev, "github:o/r", .{ .cmd = .eval });
+    const eval_whole = try lowerFlakeInstallable(&ev, std.testing.io, "github:o/r", .{ .cmd = .eval });
     defer alloc.free(eval_whole);
     try std.testing.expectEqualStrings("(builtins.getFlake \"github:o/r\")", eval_whole);
 
     // shell resolves devShells before packages.
-    const shell_x = try lowerFlakeInstallable(&ev, "github:o/r#dev", .{ .cmd = .shell });
+    const shell_x = try lowerFlakeInstallable(&ev, std.testing.io, "github:o/r#dev", .{ .cmd = .shell });
     defer alloc.free(shell_x);
     const dev_idx = std.mem.indexOf(u8, shell_x, "f.devShells.${s}").?;
     const pkg_idx = std.mem.indexOf(u8, shell_x, "f.packages.${s}").?;
     try std.testing.expect(dev_idx < pkg_idx);
-}
-
-test "a path inside a git checkout resolves to git+file with dir" {
-    const testing = std.testing;
-    var tmp = testing.tmpDir(.{});
-    defer tmp.cleanup();
-    try tmp.dir.createDirPath(testing.io, "repo/.git/refs/heads");
-    try tmp.dir.createDirPath(testing.io, "repo/sub/flake");
-    try tmp.dir.writeFile(testing.io, .{ .sub_path = "repo/.git/HEAD", .data = "ref: refs/heads/main\n" });
-    try tmp.dir.writeFile(testing.io, .{ .sub_path = "repo/.git/refs/heads/main", .data = "6b9e77a289bf1270bc129dedbfe779c8007a0fb1\n" });
-    const root = try tmp.dir.realPathFileAlloc(testing.io, "repo", testing.allocator);
-    defer testing.allocator.free(root);
-    const sub = try std.fs.path.join(testing.allocator, &.{ root, "sub", "flake" });
-    defer testing.allocator.free(sub);
-
-    const at_root = (try gitFileRef(testing.allocator, testing.io, root)).?;
-    defer testing.allocator.free(at_root);
-    const want_root = try std.fmt.allocPrint(testing.allocator, "git+file://{s}", .{root});
-    defer testing.allocator.free(want_root);
-    try testing.expectEqualStrings(want_root, at_root);
-
-    try tmp.dir.writeFile(testing.io, .{ .sub_path = "repo/.git/shallow", .data = "" });
-    const nested = (try gitFileRef(testing.allocator, testing.io, sub)).?;
-    defer testing.allocator.free(nested);
-    const want_nested = try std.fmt.allocPrint(testing.allocator, "git+file://{s}?dir=sub/flake&shallow=1", .{root});
-    defer testing.allocator.free(want_nested);
-    try testing.expectEqualStrings(want_nested, nested);
-}
-
-test "an unborn git checkout stays a path ref" {
-    const testing = std.testing;
-    var tmp = testing.tmpDir(.{});
-    defer tmp.cleanup();
-    // `git init` with nothing committed: HEAD names a branch with no ref.
-    try tmp.dir.createDirPath(testing.io, "repo/.git/refs/heads");
-    try tmp.dir.writeFile(testing.io, .{ .sub_path = "repo/.git/HEAD", .data = "ref: refs/heads/main\n" });
-    const root = try tmp.dir.realPathFileAlloc(testing.io, "repo", testing.allocator);
-    defer testing.allocator.free(root);
-    try testing.expectEqual(null, try gitFileRef(testing.allocator, testing.io, root));
-
-    // A ref that lives only in packed-refs resolves.
-    try tmp.dir.writeFile(testing.io, .{ .sub_path = "repo/.git/packed-refs", .data = "# pack-refs with: peeled fully-peeled sorted\n6b9e77a289bf1270bc129dedbfe779c8007a0fb1 refs/heads/main\n" });
-    const packed_ref = (try gitFileRef(testing.allocator, testing.io, root)).?;
-    testing.allocator.free(packed_ref);
-
-    // A detached HEAD needs a full object id; garbage stays a path.
-    try tmp.dir.deleteFile(testing.io, "repo/.git/packed-refs");
-    try tmp.dir.writeFile(testing.io, .{ .sub_path = "repo/.git/HEAD", .data = "6b9e77a289bf1270bc129dedbfe779c8007a0fb1\n" });
-    const detached = (try gitFileRef(testing.allocator, testing.io, root)).?;
-    testing.allocator.free(detached);
-    try tmp.dir.writeFile(testing.io, .{ .sub_path = "repo/.git/HEAD", .data = "nonsense\n" });
-    try testing.expectEqual(null, try gitFileRef(testing.allocator, testing.io, root));
-
-    // A `.git` file (linked work tree, submodule) is trusted to name its gitdir.
-    try tmp.dir.createDirPath(testing.io, "linked");
-    try tmp.dir.writeFile(testing.io, .{ .sub_path = "linked/.git", .data = "gitdir: ../repo/.git/worktrees/linked\n" });
-    const linked_root = try tmp.dir.realPathFileAlloc(testing.io, "linked", testing.allocator);
-    defer testing.allocator.free(linked_root);
-    const linked = (try gitFileRef(testing.allocator, testing.io, linked_root)).?;
-    testing.allocator.free(linked);
 }
