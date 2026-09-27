@@ -804,6 +804,9 @@ pub fn builtinSplit(self: *VM, regex_arg: Value, text_arg: Value) !Value {
             try out.append(self.allocator, empty_caps);
             cursor = pos + pattern_text.len;
         }
+        // Without a match Nix returns the argument itself, so its context
+        // survives; the pieces around a match never carry context.
+        if (out.items.len == 0) return Value.list(try self.heap.addList(&.{text_value}));
         try out.append(self.allocator, try vm_strings.makeUniqueString(self, text[cursor..]));
         return Value.list(try self.heap.addList(out.items));
     }
@@ -841,6 +844,7 @@ pub fn builtinSplit(self: *VM, regex_arg: Value, text_arg: Value) !Value {
         found.deinit(self.allocator);
     }
 
+    if (out.items.len == 0) return Value.list(try self.heap.addList(&.{text_value}));
     try out.append(self.allocator, try vm_strings.makeUniqueString(self, text[cursor..]));
     return Value.list(try self.heap.addList(out.items));
 }
