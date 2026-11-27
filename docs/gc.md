@@ -8,21 +8,40 @@ Without reclamation, heap storage grows with total allocation rather than the
 live set. Collection returns unreachable storage to later allocations. Its
 measured cost belongs in [perf/model](perf/model.md).
 
-## Memory budget (the collection policy)
+## Pacing (the collection policy)
 
-One number decides when the collector runs: a threshold over heap-reserved
-bytes.
+Collection is paced by the program's live set, like Go's `GOGC`, and never
+by the size of the machine: nothing reads `/proc/meminfo` or any other host
+memory figure.
 
-- Resolution order: `--gc-budget=N` (MiB, or `Nk`/`Nm`/`Ng`) → **half of `/proc/meminfo` MemTotal**, clamped by defaults of 256 MiB–32 GiB (fallback: half of an assumed 4 GiB). `FIX_GC_FLOOR` and `FIX_GC_CEILING` override those bounds with the same size syntax. The budget covers the evaluator heap stores, not total process RSS; side allocations such as chunks, interned strings, and thread stacks sit outside it. `0` = never collect (reclaim machinery remains dormant and allocation stays bump-only).
-- **Lazy arming**: below `armLineBytes(budget)`, the heap checks its reservation
-  cursor only at TLAB refill. The first crossing stops workers, classifies the
-  existing allocation as old, and enables young-object tracking, write barriers,
-  and free lists. The arm line is
-  `min(max(budget/4, 512 MiB), budget/2)`; later thresholds are at least the
-  budget and advance with reservation growth.
-- Consequence: evaluations below the arming threshold do not collect, while
-  constrained budgets begin reclamation once reservations cross the configured
-  threshold.
+- **Arming.** Below `arm_bytes` (1 GiB) of reserved heap nothing is tracked
+  — no write barrier, no young-slot lists, no free-list probes, no transient
+  roots — so evaluations that stay under it pay nothing. The first crossing
+  stops the world once, classifies existing allocation as old, and enables
+  tracking. Everything allocated before arming stays pinned; the arm line
+  bounds that prefix, and in Nix evaluations it is mostly live anyway (the
+  package-set fixpoints).
+- **Minor trigger.** Each worker batches its allocation volume (object
+  slots and range-store slots, fresh or reused) into a shared counter. A
+  minor is requested once allocation since the last collection reaches
+  `max(min_nursery_bytes, old_bytes × growth_percent / 100)` — 512 MiB and
+  100% by default — so the heap settles near twice the live set.
+- **Major trigger.** `old_bytes` is the full live set after a major plus each
+  later minor's survivors (the marker's live tally, string text included).
+  The next collection is a major once it has doubled since the last major.
+- **Soft limit.** `--gc-budget=SIZE` caps the nursery to the room left under
+  SIZE (floored at a quarter of the minimum nursery) and escalates to a major
+  when the old generation crowds it. A live set larger than the limit still
+  runs; it collects more often instead of failing. `--gc-budget=0` disables
+  collection entirely (bump allocation only).
+- **Knobs (measurement only).** `FIX_GC_ARM_MB`, `FIX_GC_NURSERY_MB`, and
+  `FIX_GC_GROWTH` (percent) override the pacer constants; `FIX_GC_LOG=1`
+  prints one line per collection (kind, allocation since the last
+  collection, pause, old-generation estimate, next trigger, reserved bytes).
+
+Measured on a 1/3 slice of the nixpkgs CI universe (32 workers): 11.9 s and
+13.1 GB peak RSS, against 10.3 s and 19.1 GB with collection never firing;
+the bench-suite workloads stay below the arm line and are unchanged.
 
 ## Why non-moving + precise
 
@@ -87,6 +106,13 @@ Root set (all must be enumerated — precise):
   local cache; unused entries move to shared overflow at the stop-the-world
   boundary. Refill and range allocation use bounded batches, coalescing and
   splitting ranges as needed. Slot ids are LIFO.
+- **Reclaimed ranges become bump chunks.** Range allocation bumps the
+  worker's chunk first and consults free lists only when it is spent. A
+  reused free range with a remainder of 64+ slots becomes the new chunk
+  instead of re-entering the length-classed free list, so a large reclaimed
+  region is consumed by bumping, not by one split per allocation. Each sweep
+  retires every worker's chunk tail into its free list, so post-collection
+  allocation drains reclaimed storage before growing the store.
 - Spilled bytecode/deferred-thunk captures record their value-store range. An unresolved dead thunk returns that range during sweep; a forced thunk returns it immediately after its evaluation frame unwinds and just before publishing its result or sticky error. Transient failures keep the range for retry. Closure frames record and root the heap closure that owns their raw upvalue slice, so a live executing closure keeps its captures while dead closures return their value-store ranges during sweep.
 - Non-moving: no compaction pass, so scattered death can leave fragmentation.
 - A major sweeps every allocated object slot, tenures survivors, clears the
@@ -94,7 +120,7 @@ Root set (all must be enumerated — precise):
 
 ## Safepoints
 
-- Collections fire at the `forceThunk` safepoint when the reserved-byte threshold is crossed. The coordinating fiber may enter at any native depth because builtin temporaries follow the explicit-root discipline; peer fibers park only at native-depth-zero boundaries before assisting the collection.
+- Collections fire at the `forceThunk` safepoint once the pacer (or, before arming, the reserved-byte arm line) requests one. The coordinating fiber may enter at any native depth because builtin temporaries follow the explicit-root discipline; peer fibers park only at native-depth-zero boundaries before assisting the collection.
 - Current-token thunk-memo and attr-cache entries are roots because they can momentarily be the sole reference to a shared value. After collection the **heap token is bumped**, making every old cache slot miss before a recycled ObjectId can be read as the prior value.
 
 ## Single-owner range invariant
@@ -127,8 +153,8 @@ necessarily reduce process memory immediately.
 
 - **UAF detector** (ReleaseSafe): freed slots are *not reused* and every read asserts the alloc bit is set — surfaces dangling ObjectIds at the read, at their source. A companion closure check verifies the minor mark is closed (every young child of a live parent is marked) before the sweep, panicking with the offending parent→child edge so a missed barrier/root is caught at its source.
 - **Swept-range poisoning**: freed ranges are overwritten with an invalid thunk so any stale reader trips immediately.
-- **`FIX_GC_STEP_MB`**: collect every N MB of fresh allocation from a low start threshold (eager tracking, ignores the budget) to shake out rooting gaps.
+- **`FIX_GC_STEP_MB`**: arm immediately and collect every N MB of allocation (eager tracking and rooting, ignores the pacer) to shake out rooting gaps.
 - **`FIX_GC_NOREUSE`** (skip free-list reuse; validate the reuse path) and **`FIX_GC_PAR_CAP`** (collection participant cap) are validation/tuning knobs.
 - **`--gc-report`** dumps the per-run collection report (pauses, promoted/freed, live vs reserved breakdown) to stderr.
 
-Code: `src/runtime/gc.zig` (the precise serial/parallel marker and metrics), `src/runtime/heap/collector.zig` (arming, sweep, and threshold policy), and `src/expr/eval/gc_controller.zig` (root enumeration, stop-the-world integration, and budget resolution). The reclaimable-headroom analysis this bounds is in [perf/model](perf/model.md); the measurement flags are in [perf/probes](perf/probes.md).
+Code: `src/runtime/gc.zig` (the precise serial/parallel marker and metrics), `src/runtime/heap/collector.zig` (arming, sweep, and the pacer), and `src/expr/eval/gc_controller.zig` (root enumeration, stop-the-world integration, and policy installation). The reclaimable-headroom analysis this bounds is in [perf/model](perf/model.md); the measurement flags are in [perf/probes](perf/probes.md).

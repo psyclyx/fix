@@ -562,6 +562,9 @@ pub const HeapLocal = struct {
     /// exactly these — O(young) — and clears the list. Reuse- and TLAB-tail-
     /// safe, unlike an id-range frontier.
     gc_young_slots: std.ArrayListUnmanaged(ObjectId) = .empty,
+    /// Pacer bytes allocated on this worker not yet published to
+    /// `collection.alloc_since_gc`. Single-writer; reset at STW.
+    gc_alloc_pending: u64 = 0,
     /// Range-reuse diagnostics, indexed by `range_stores` row. Single-writer
     /// (this worker's allocation path), read only after evaluation has
     /// quiesced for `--mem-report`.
@@ -601,13 +604,33 @@ pub const HeapCollectionState = struct {
     /// reserved-bytes threshold — atomic monotonic (same single byte
     /// mov on x86, TSan-clean).
     collect_requested: std.atomic.Value(bool) = .init(false),
+    /// Pre-arming trigger only: reserved bytes at which the safepoint arms
+    /// tracking (`collector.armLazy`). Disarmed (maxInt) once armed — from
+    /// then on the allocation pacer below decides.
     threshold_bytes: u64 = std.math.maxInt(u64),
+    /// Validation override (`FIX_GC_STEP_MB`): collect every this many bytes
+    /// of allocation, ignoring the pacer.
     step_bytes: u64 = 0,
-    budget_bytes: u64 = 0,
+    /// Optional soft heap limit (`--gc-budget`); 0 = none.
+    limit_bytes: u64 = 0,
+    /// Pacer parameters (see `collector.Pacing`).
+    pacing: @import("heap/collector.zig").Pacing = .{},
+    /// A collection policy is installed (false: never collect, bump-only).
+    policy_enabled: bool = false,
     disable_reuse: bool = false,
     report: GcReportState = .{},
-    promoted_since_major: u64 = 0,
-    major_gate: u64,
+    /// Allocation pacer. Bytes allocated since the last collection, flushed
+    /// from per-worker `HeapLocal.gc_alloc_pending` in coarse increments.
+    alloc_since_gc: std.atomic.Value(u64) = .init(0),
+    /// `alloc_since_gc` value that requests the next collection. Written only
+    /// with the world stopped.
+    alloc_trigger: u64 = std.math.maxInt(u64),
+    /// Estimated live bytes in the old generation: the full live set after a
+    /// major, plus each later minor's survivors.
+    old_bytes: u64 = 0,
+    /// `old_bytes` as of the last major (or arming). The next collection is a
+    /// major once the old generation has grown by `gc_major_growth` of this.
+    old_bytes_at_major: u64 = 0,
     collect_enabled: bool = false,
     track_from: ObjectId = 0,
     bootstrap_end: ObjectId = 0,
@@ -625,23 +648,7 @@ pub const HeapCollectionState = struct {
     /// release/acquire handshake publishes this non-atomic phase bit.
     collecting_major: bool = false,
     minor_sweep_promoted: std.atomic.Value(u64) = .init(0),
-    minor_sweep_promoted_charge: std.atomic.Value(u64) = .init(0),
     minor_sweep_freed: std.atomic.Value(u64) = .init(0),
-    /// Armed after a collection leaves a worthwhile object-id reserve. The
-    /// first allocation that exhausts that reserve requests another collection
-    /// instead of silently bumping until unrelated range-store growth reaches
-    /// the global byte threshold.
-    object_miss_collect_armed: std.atomic.Value(bool) = .init(false),
-    object_miss_collect_requests: std.atomic.Value(u64) = .init(0),
-    /// Byte-store churn pacing: request a collection once cumulative fresh
-    /// byte-store growth (sum of per-worker `range_fresh_slots[bytes]`)
-    /// crosses this floor — armed by `gcArmPoolMissCollection` to
-    /// "current growth + max(reclaimed byte pool, 1 MiB)", so each
-    /// early collection requires at least a pool's worth of forward
-    /// progress (no thrash) while heap-string churn plateaus instead of
-    /// growing by the flat post-collect headroom every cycle. maxInt =
-    /// disarmed.
-    byte_growth_collect_floor: std.atomic.Value(u64) = .init(std.math.maxInt(u64)),
 };
 
 pub const ObjectHeap = struct {
@@ -760,7 +767,7 @@ pub const ObjectHeap = struct {
             .gc_shared_free_range_mu = .{},
             .gc_shared_free_range_max = @splat(.init(0)),
             .token = next_heap_token.fetchAdd(1, .monotonic),
-            .collection = .{ .major_gate = gc_major_gate_floor },
+            .collection = .{},
         };
     }
 
@@ -1191,7 +1198,6 @@ pub const ObjectHeap = struct {
             if (n > 0) {
                 local.range_reuse_miss[store_index] += 1;
                 local.range_reuse_miss_slots[store_index] += n;
-                self.gcNoteRangePoolMiss(si);
             }
             return null;
         }
@@ -1217,7 +1223,6 @@ pub const ObjectHeap = struct {
         if (n > 0) {
             local.range_reuse_miss[store_index] += 1;
             local.range_reuse_miss_slots[store_index] += n;
-            self.gcNoteRangePoolMiss(si);
         }
         return null;
     }
@@ -1269,7 +1274,6 @@ pub const ObjectHeap = struct {
         hits: u64 = 0,
         misses: u64 = 0,
         fresh_refills: u64 = 0,
-        collect_requests: u64 = 0,
     };
 
     pub fn objectReuseStats(self: *const ObjectHeap) ObjectReuseStats {
@@ -1279,7 +1283,6 @@ pub const ObjectHeap = struct {
             total.misses += local.object_reuse_misses;
             total.fresh_refills += local.object_fresh_refills;
         }
-        total.collect_requests = self.collection.object_miss_collect_requests.load(.monotonic);
         return total;
     }
 
@@ -1307,56 +1310,6 @@ pub const ObjectHeap = struct {
             local.gc_free_objects.clearRetainingCapacity();
         }
         self.gc_shared_free_count.store(self.gc_shared_free_objects.items.len, .release);
-    }
-
-    /// Re-arm the pool-exhaustion trigger only when the completed
-    /// collection produced enough reusable storage to amortize another
-    /// pause — a worthwhile OBJECT pool or a worthwhile BYTE pool (heap-
-    /// string churn can dominate while the object pool stays modest). If a
-    /// growing live set leaves little or nothing free, the ordinary byte
-    /// headroom remains the sole trigger and prevents collection thrashing.
-    pub fn gcArmPoolMissCollection(self: *ObjectHeap) void {
-        const min_reclaimed_slots: usize = 1 << 16;
-        const min_reclaimed_bytes: u64 = 1 << 20;
-        var objects_available = self.gc_shared_free_count.load(.acquire);
-        for (self.worker_locals) |*local| objects_available += local.gc_free_objects.items.len;
-        self.collection.object_miss_collect_armed.store(objects_available >= min_reclaimed_slots, .release);
-
-        // Byte-store churn pacing (see `byte_growth_collect_floor`): only a
-        // worthwhile reclaimed byte pool arms the growth floor, and the
-        // floor demands at least that pool's worth of fresh growth before
-        // the next early collection.
-        var bytes_available: u64 = self.gc_shared_free_bytes.stats().slots;
-        for (self.worker_locals) |*local| bytes_available += local.gc_free_bytes.stats().slots;
-        self.collection.byte_growth_collect_floor.store(
-            if (bytes_available >= min_reclaimed_bytes)
-                self.byteFreshGrowth() + @max(bytes_available, min_reclaimed_bytes)
-            else
-                std.math.maxInt(u64),
-            .release,
-        );
-    }
-
-    /// Fresh byte-store growth signal: the store cursor. Cursor reads are
-    /// synchronized (StableSegments), unlike the per-worker fresh-slot
-    /// diagnostic counters, which are single-writer and must not be read
-    /// cross-thread.
-    fn byteFreshGrowth(self: *const ObjectHeap) u64 {
-        return self.bytes.count();
-    }
-
-    /// Byte-range pool miss (cold path): once fresh byte-store growth
-    /// crosses the armed floor, request one early safepoint collection —
-    /// the range-store analogue of the object pool-miss trigger, and what
-    /// keeps heap-string churn's footprint a plateau rather than growing
-    /// by the flat post-collect headroom every cycle.
-    fn gcNoteRangePoolMiss(self: *ObjectHeap, comptime si: usize) void {
-        if (comptime si != rangeStoreIndex("bytes")) return;
-        const floor = self.collection.byte_growth_collect_floor.load(.acquire);
-        if (self.byteFreshGrowth() < floor) return;
-        self.collection.byte_growth_collect_floor.store(std.math.maxInt(u64), .release);
-        self.collection.collect_requested.store(true, .monotonic);
-        _ = self.collection.object_miss_collect_requests.fetchAdd(1, .monotonic);
     }
 
     /// Detector-only byte-store ownership audit: every live `heap_string`'s
@@ -1517,12 +1470,18 @@ pub const ObjectHeap = struct {
         const row = range_stores[si];
         if (n == 0) return .{ .segment = 0, .offset = 0, .len = 0 };
         const local = self.currentLocal();
+        const chunk = &@field(local, row.chunk);
+        // Bump the worker chunk first: it may itself be a recycled free range
+        // (`reuseFreeRange`), so this is the reuse fast path too.
+        if (chunk.fits(n)) {
+            if (self.collection.collect_enabled) self.gcNoteAlloc(local, @as(u64, n) * row.Store.stored_slot_bytes);
+            const r = chunk.take(n);
+            return .{ .segment = r.segment, .offset = r.offset, .len = r.len };
+        }
         const free_list = &@field(local, row.free);
         if (self.collection.collect_enabled) {
-            if (free_list.pop(self.allocator, n)) |hit| {
-                if (hit.split) local.range_reuse_split[si] += 1 else local.range_reuse_exact[si] += 1;
-                return .{ .segment = hit.loc.segment, .offset = hit.loc.offset, .len = n };
-            }
+            self.gcNoteAlloc(local, @as(u64, n) * row.Store.stored_slot_bytes);
+            if (self.reuseFreeRange(si, local, free_list.popAtLeast(n), n)) |r| return r;
             if (self.gcReuseSharedRange(local, si, n)) |loc| return .{ .segment = loc.segment, .offset = loc.offset, .len = n };
         } else if (free_list.maxLen() >= n) {
             // Aborted construction ranges can exist before collection is
@@ -1533,12 +1492,65 @@ pub const ObjectHeap = struct {
         return self.reserveRangeLocal(
             row.Store,
             &@field(self, row.store),
-            &@field(local, row.chunk),
-            &@field(local, row.free),
+            chunk,
+            free_list,
             si,
             row.chunk_size,
             n,
         );
+    }
+
+    /// Return every worker's unused range-store chunk tail to its free list
+    /// (world stopped, before a sweep). After a collection, allocation then
+    /// refills from reclaimed storage — the tails included — before bumping
+    /// fresh store, and a major can coalesce the tails with their neighbors.
+    pub fn gcRetireRangeChunks(self: *ObjectHeap) void {
+        for (self.worker_locals) |*local| {
+            inline for (range_stores) |row| {
+                const chunk = &@field(local, row.chunk);
+                if (chunk.cursor < chunk.end)
+                    @field(local, row.free).push(self.allocator, chunk.segment, chunk.cursor, chunk.end - chunk.cursor);
+                chunk.* = .{};
+            }
+        }
+    }
+
+    /// Free-range remainders at least this many slots long become the worker
+    /// chunk rather than re-entering the length-classed free list, so a large
+    /// reclaimed region is consumed by bumping instead of one split (and one
+    /// new length class) per allocation.
+    const reuse_as_chunk_min: u32 = 64;
+
+    /// Claim `n` slots from a reclaimed range of at least `n`. A large
+    /// remainder becomes the worker chunk (its previous tail returns to the
+    /// free list); a small one goes back to the free list.
+    inline fn reuseFreeRange(
+        self: *ObjectHeap,
+        comptime si: usize,
+        local: *HeapLocal,
+        found: ?RangeFreeList.Larger,
+        n: u32,
+    ) ?range_stores[si].Store.Range {
+        const row = range_stores[si];
+        const range = found orelse return null;
+        const free_list = &@field(local, row.free);
+        if (range.len == n) {
+            local.range_reuse_exact[si] += 1;
+        } else {
+            local.range_reuse_split[si] += 1;
+            const rest = range.len - n;
+            if (rest >= reuse_as_chunk_min) {
+                const chunk = &@field(local, row.chunk);
+                if (chunk.cursor < chunk.end)
+                    free_list.push(self.allocator, chunk.segment, chunk.cursor, chunk.end - chunk.cursor);
+                chunk.segment = range.loc.segment;
+                chunk.cursor = range.loc.offset + n;
+                chunk.end = range.loc.offset + range.len;
+            } else {
+                free_list.push(self.allocator, range.loc.segment, range.loc.offset + n, rest);
+            }
+        }
+        return .{ .segment = range.loc.segment, .offset = range.loc.offset, .len = n };
     }
 
     /// Release an unpublished side-store reservation. The worker TLAB is the
@@ -1712,15 +1724,6 @@ pub const ObjectHeap = struct {
                     break :blk .{ .id = rid, .reused = true };
                 }
                 local.object_reuse_misses += 1;
-                // Disarmed is overwhelmingly the common case. Avoid a locked
-                // RMW on every fresh object allocation; only contenders that
-                // observe an armed trigger pay for the one-winner transition.
-                if (self.collection.object_miss_collect_armed.load(.monotonic) and
-                    self.collection.object_miss_collect_armed.cmpxchgStrong(true, false, .acq_rel, .monotonic) == null)
-                {
-                    self.collection.collect_requested.store(true, .monotonic);
-                    _ = self.collection.object_miss_collect_requests.fetchAdd(1, .monotonic);
-                }
             }
             const chunk = &local.object;
             if (chunk.cursor < chunk.end) {
@@ -1740,8 +1743,10 @@ pub const ObjectHeap = struct {
         // Record the id in this worker's young-slot list: the minor iterates
         // exactly these (O(young)), and it's robust to slot reuse and the
         // reserved-vs-filled TLAB tail (both of which broke an id-range frontier).
-        if (self.collection.collect_enabled)
+        if (self.collection.collect_enabled) {
             local.gc_young_slots.appendAssumeCapacity(pending.id);
+            self.gcNoteAlloc(local, @sizeOf(Object));
+        }
         return pending;
     }
 
@@ -1785,15 +1790,32 @@ pub const ObjectHeap = struct {
 
     // --- GC allocation and reclamation state ---
 
-    /// Floor on the major-collection gate (see `collection.major_gate`): promote at
-    /// least this many objects since the last major before the next one, so a
-    /// small heap never major-thrashes. Above the floor the gate tracks the
-    /// live set (major when the old gen has roughly doubled with tenurings).
-    pub const gc_major_gate_floor: u64 = 1 << 20;
-    /// Headroom of genuinely-fresh committed pages between collections
-    /// (additive, anchored to the cursor at last collect — see
-    /// `gcAfterCollect`). Keeps peak RSS near live + a constant.
-    pub const gc_headroom: u64 = 1024 << 20;
+    /// Per-worker allocation bytes batched before publishing to the shared
+    /// pacer counter: one relaxed RMW per this many bytes allocated.
+    pub const gc_alloc_flush_bytes: u64 = 256 << 10;
+
+    /// Pacer accounting for an allocation of `bytes` on `local` (armed only).
+    /// Hot path: one add and compare; the shared counter is touched once per
+    /// `gc_alloc_flush_bytes`.
+    inline fn gcNoteAlloc(self: *ObjectHeap, local: *HeapLocal, bytes: u64) void {
+        local.gc_alloc_pending += bytes;
+        if (local.gc_alloc_pending >= gc_alloc_flush_bytes) self.gcFlushAlloc(local);
+    }
+
+    fn gcFlushAlloc(self: *ObjectHeap, local: *HeapLocal) void {
+        @branchHint(.cold);
+        const n = local.gc_alloc_pending;
+        local.gc_alloc_pending = 0;
+        const total = self.collection.alloc_since_gc.fetchAdd(n, .monotonic) + n;
+        if (total >= self.collection.alloc_trigger and !self.collection.collect_requested.load(.monotonic))
+            self.collection.collect_requested.store(true, .monotonic);
+    }
+
+    /// Reset the pacer's allocation counters. World stopped.
+    pub fn gcResetAllocCounters(self: *ObjectHeap) void {
+        self.collection.alloc_since_gc.store(0, .monotonic);
+        for (self.worker_locals) |*local| local.gc_alloc_pending = 0;
+    }
 
     /// A/B knob (`FIX_GC_NOREUSE`): skip free-list reuse on the allocation hot
     /// paths (bump-allocate instead). Measurement only — loses the RSS bound.
@@ -2050,12 +2072,6 @@ pub const ObjectHeap = struct {
     pub const MinorStats = struct {
         promoted: u64 = 0,
         freed: u64 = 0,
-        /// Byte-weighted extra promotion charge (`gc_bytes_per_object_charge`
-        /// per tenured heap-string byte block): a tenured 4 KiB string must
-        /// press on the major gate like the dozens of objects it displaces,
-        /// or dead tenured string churn accumulates gigabytes between
-        /// object-counted majors.
-        promoted_charge: u64 = 0,
     };
 
     /// Grab the next marker slot for this worker (collector or peer). A slot
@@ -2097,39 +2113,6 @@ pub const ObjectHeap = struct {
         // reused pre-arming slot be correctly young-eligible instead of
         // mis-tagged permanently-old (which would skip its write barrier → UAF).
         if (self.collection.root_always) self.collection.track_from = self.collection.bootstrap_end;
-    }
-
-    /// Major-collection policy hooks (see `collection.major_gate`).
-    /// Should the next in-eval collection be a MAJOR? True once enough objects
-    /// have tenured since the last major that the old generation likely holds a
-    /// live-set's worth of reclaimable garbage.
-    pub fn gcShouldMajor(self: *const ObjectHeap) bool {
-        // Constrained mode keeps precise transient roots from evaluation start
-        // specifically so the pre-arming half-budget can be reclaimed. Until
-        // one major reconciles it, `track_from` still points at the later
-        // arming boundary; don't leave that large region pinned merely because
-        // a short allocation-heavy run never reaches the promotion gate.
-        if (self.collection.root_always and self.collection.track_from != self.collection.bootstrap_end) return true;
-        return self.collection.promoted_since_major >= self.collection.major_gate;
-    }
-
-    /// Per how many tenured heap-string BYTES the major gate is charged one
-    /// extra object-equivalent (see `MinorStats.promoted_charge`).
-    pub const gc_bytes_per_object_charge: u32 = 64;
-
-    /// A minor tenured objects worth `charge` gate units (object count plus
-    /// the byte-weighted heap-string surcharge); press them against the
-    /// major gate.
-    pub fn gcNoteMinorPromoted(self: *ObjectHeap, charge: u64) void {
-        self.collection.promoted_since_major += charge;
-    }
-
-    /// A major just ran, leaving `live_objects` alive (all now tenured). Reset
-    /// the promotion counter and re-arm the gate to the new live set (floored),
-    /// so the next major fires once the old gen has ~doubled again.
-    pub fn gcNoteMajor(self: *ObjectHeap, live_objects: u64) void {
-        self.collection.promoted_since_major = 0;
-        self.collection.major_gate = @max(gc_major_gate_floor, live_objects);
     }
 
     pub fn getMut(self: *ObjectHeap, id: ObjectId) *Object {

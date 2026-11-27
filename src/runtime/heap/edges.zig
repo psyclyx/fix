@@ -49,7 +49,9 @@ pub fn walkObject(
         },
         .context_string => |string| try sink.attrRange(heap, string.context),
         .thunk => |*thunk| try walkThunk(Sink, sink, heap, thunk),
-        .boxed_int, .heap_string, .heap_string_inline => {},
+        // Live-byte accounting for string text, for sinks that tally it.
+        .heap_string => |string| if (comptime @hasDecl(Sink, "stringBytes")) sink.stringBytes(string.bytes.len),
+        .boxed_int, .heap_string_inline => {},
     }
 }
 

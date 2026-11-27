@@ -80,7 +80,9 @@ pub const RangeFreeList = struct {
 
     pub const Loc = struct { segment: u32, offset: u32 };
     pub const Hit = struct { loc: Loc, split: bool };
-    const Larger = struct { bits: u64, len: u32 };
+    const LargerBits = struct { bits: u64, len: u32 };
+    /// A whole claimed range; the caller owns all `len` slots at `loc`.
+    pub const Larger = struct { loc: Loc, len: u32 };
 
     pub fn push(self: *RangeFreeList, allocator: std.mem.Allocator, segment: u32, offset: u32, len: u32) void {
         if (len == 0) return;
@@ -102,6 +104,20 @@ pub const RangeFreeList = struct {
         const loc = unpack(larger.bits);
         self.push(allocator, loc.segment, loc.offset + len, larger.len - len);
         return .{ .loc = loc, .split = true };
+    }
+
+    /// Claim a whole range of at least `len` slots: the exact class when
+    /// present, else the smallest larger one. The caller splits it.
+    pub fn popAtLeast(self: *RangeFreeList, len: u32) ?Larger {
+        if (self.map.count() == 0) return null;
+        if (self.map.get(len)) |class| {
+            if (class.ranges.pop()) |bits| {
+                if (class.ranges.items.len == 0) self.deactivateClass(class);
+                return .{ .loc = unpack(bits), .len = len };
+            }
+        }
+        const larger = self.popSmallestAtLeast(len) orelse return null;
+        return .{ .loc = unpack(larger.bits), .len = larger.len };
     }
 
     fn unpack(bits: u64) Loc {
@@ -154,7 +170,7 @@ pub const RangeFreeList = struct {
         return class;
     }
 
-    fn popSmallestAtLeast(self: *RangeFreeList, minimum: u32) ?Larger {
+    fn popSmallestAtLeast(self: *RangeFreeList, minimum: u32) ?LargerBits {
         const class = self.smallestClassAtLeast(minimum) orelse return null;
         const bits = class.ranges.pop().?;
         const len = class.node.key;

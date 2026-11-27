@@ -100,10 +100,9 @@ diagnostic consumers fold them in:
 - `--mem-report` prints the hugetlb peak, a combined footprint line, and
   the kernel-truth faulted figure from smaps (`Private_Hugetlb`).
 - the `--timeline` `rss_mb` counter carries a separate `hugetlb` series.
-- the **GC budget needs no fix**: it gates on internal
-  `totalReservedBytes()` slot counting, not RSS. The default budget is half
-  `MemTotal`, with default bounds of 256 MiB–32 GiB, so it is stable and independent of
-  hugetlb RSS accounting.
+- the **GC pacer needs no fix**: it counts internal allocation volume and
+  `totalReservedBytes()` slots, not RSS, so it is independent of hugetlb RSS
+  accounting.
 
 External monitoring that watches `fix`'s RSS will under-read by the hugetlb
 share; check `HugetlbPages:` in `/proc/<pid>/status` or the pool counters in

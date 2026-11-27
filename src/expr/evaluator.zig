@@ -2909,19 +2909,10 @@ pub const Engine = struct {
                 if (std.fmt.parseInt(u64, s, 10)) |mb| step_bytes = mb << 20 else |_| {}
             }
         }
-        // Collection line: no collection runs until heap-reserved bytes
-        // cross it (automatic `clamp(½·MemTotal, 256MB, 32GB)`, overridable
-        // via `--gc-budget`; see `gc_controller.memoryBudget`).
-        // On a roomy machine that line dwarfs the eval → never fires: zero
-        // pauses AND zero tracking (lazy arming at line/2, see
-        // `heap_collector.enableBudget`); on a tight machine it fires before the
-        // eval OOMs. Override 0 = never collect (bump-only). FIX_GC_STEP_MB
-        // keeps the eager validation path (tracking from the start).
-        const budget = gc_controller.memoryBudget(gcContext(self));
-        if (step_bytes > 0)
-            heap_collector.enableCollect(&self.heap, budget, step_bytes)
-        else if (budget > 0)
-            heap_collector.enableBudget(&self.heap, budget, gc_controller.constrainedMode(gcContext(self), budget));
+        // Allocation-paced generational collection (see `heap_collector`'s
+        // pacing policy); `--gc-budget` adds a soft limit or, at 0, disables
+        // collection. FIX_GC_STEP_MB keeps the eager validation path.
+        gc_controller.installPolicy(gcContext(self), step_bytes);
         return w;
     }
 
@@ -3005,7 +2996,7 @@ pub const Engine = struct {
         // No hook yet (nothing evaluated) or reclaim disabled by policy
         // (threshold never armed): nothing to do.
         if (self.execution.main_worker == null) return result;
-        if (self.heap.collection.threshold_bytes == std.math.maxInt(u64)) return result;
+        if (!self.heap.collection.policy_enabled) return result;
         if (!self.execution.scheduler.gcTryBeginCollection()) return result;
         const before = gc.liveReport(&self.heap.collection.report);
         self.execution.scheduler.gcWaitAllParked(0);
@@ -3032,7 +3023,7 @@ pub const Engine = struct {
     pub fn collectMajorNow(self: *Engine) CollectNowResult {
         var result = self.collectNowResult();
         if (self.execution.main_worker == null) return result;
-        if (self.heap.collection.threshold_bytes == std.math.maxInt(u64)) return result;
+        if (!self.heap.collection.policy_enabled) return result;
         if (!self.execution.scheduler.gcTryBeginCollection()) return result;
         const before = gc.liveReport(&self.heap.collection.report);
         self.execution.scheduler.gcWaitAllParked(0);
@@ -3051,7 +3042,7 @@ pub const Engine = struct {
     fn collectMajorAtSafepoint(self: *Engine, collector_id: u8) CollectNowResult {
         var result = self.collectNowResult();
         if (self.execution.main_worker == null) return result;
-        if (self.heap.collection.threshold_bytes == std.math.maxInt(u64)) return result;
+        if (!self.heap.collection.policy_enabled) return result;
         if (!self.execution.scheduler.gcTryBeginCollection()) return result;
         const before = gc.liveReport(&self.heap.collection.report);
         self.execution.scheduler.gcWaitAllParked(collector_id);

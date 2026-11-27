@@ -109,6 +109,7 @@ const RangeBatch = struct {
 /// safepoint with no concurrent allocation.
 pub fn sweep(heap: *ObjectHeap, mark_bits: []const u64) SweepStats {
     var stats: SweepStats = .{};
+    heap.gcRetireRangeChunks();
     var ranges = RangeBatch.global(heap);
     if (comptime !gc_debug) heap.gcReconstructAllocBits();
     if (comptime gc_debug) verifyMarkClosed(heap, mark_bits);
@@ -137,59 +138,56 @@ pub fn sweep(heap: *ObjectHeap, mark_bits: []const u64) SweepStats {
     return stats;
 }
 
-/// Turn on reclaim (alloc-bitmap maintenance + free-list reuse + sweep)
-/// with a memory `budget` (the reserved-bytes ceiling the collector
-/// defends — see `ObjectHeap.collection.budget_bytes`). `step_bytes` > 0 is the
-/// validation override: collect every that-many bytes of fresh allocation
-/// from a low starting threshold, ignoring the budget.
-pub fn enableCollect(heap: *ObjectHeap, budget: u64, step_bytes: u64) void {
-    heap.collection.step_bytes = step_bytes;
-    heap.collection.budget_bytes = budget;
-    // Collect after fresh reservations cross the configured threshold.
-    heap.collection.threshold_bytes = if (step_bytes > 0) heap.totalReservedBytes() + step_bytes else budget;
-    // Validation path arms eagerly (bootstrap_end == the arming count, so the
-    // pre-arming region is empty), but turn on constrained mode so the always-
-    // on transient-root gates are exercised. `armTracking` enables root tracking.
-    heap.collection.bootstrap_end = heap.objects.count();
-    heap.collection.root_always = true;
-    // Detector: presize the alloc bitmap here, like the constrained `enableBudget`
-    // path. `armTracking` only presizes outside constrained mode, so without this
-    // the eager step path would arm with a ZERO-length bitmap — every per-fill
-    // `gcSetAllocBit` would silently drop its bit (word >= len) and the very
-    // first tracked read would false-trap "read after sweep". (`armTracking`
-    // below then skips its own presize, preserving this freshly-zeroed map.)
-    if (comptime gc_debug) heap.gcPresizeAllocBits();
-    armTracking(heap);
-}
+// --- pacing policy ----------------------------------------------------------
+//
+// An allocation-volume pacer over a generational heap, the same shape as
+// Go's GOGC: the heap is allowed to allocate a proportion of its live old
+// generation between collections, and the old generation is fully collected
+// whenever it has doubled since the last major. Nothing consults the size of
+// the machine; the footprint follows the program's live set.
+//
+//   - Arming: below `arm_bytes` of reserved heap nothing is tracked — no write
+//     barrier, no young lists, no free-list probes — so small evaluations pay
+//     nothing. Everything allocated before arming is permanently old, which
+//     bounds the pinned prefix to `arm_bytes`.
+//   - Minor: requested once `alloc_since_gc` reaches
+//     `max(min_nursery_bytes, old_bytes × growth_percent / 100)`.
+//   - Major: the next collection escalates once `old_bytes` has grown by
+//     `max(min_nursery_bytes, old_bytes_at_major)` (i.e. doubled).
+//   - `--gc-budget` (optional `limit_bytes`) caps the nursery to the room left
+//     under the limit and escalates to a major when the old generation pushes
+//     against it. It is a soft limit: a live set larger than it still runs.
 
-/// Bytes of reserved growth at which the lazy path arms tracking+rooting:
-/// a QUARTER of the line (floored at 512 MiB, capped at line/2 so tiny
-/// budgets still arm before they collect). Everything allocated before
-/// arming stays pinned, so a lower arm line shrinks the unreclaimable
-/// floor — measured on whole-nixpkgs: arming at line/2 (16 GiB) left
-/// collections 13 GiB less effective than early rooting. A run that
-/// never reaches the arm line pays ZERO tracking or rooting cost, which
-/// is what keeps small evals exactly as fast under any budget form.
-pub fn armLineBytes(budget: u64) u64 {
-    const floor: u64 = 512 << 20;
-    return @min(@max(budget / 4, floor), budget / 2);
-}
-
-/// Lazy collection-line policy (the production default, see
-/// `gc_controller.memoryBudget`): don't start any per-allocation tracking yet — just
-/// watch the reserved-bytes cursor. At `armLineBytes` the safepoint driver arms
-/// tracking (STW, `armTracking`); at the line it collects. A run that never
-/// reaches the arm line pays ZERO tracking cost (no young-slot appends, no write
-/// barrier, no free-list probes). The price: objects allocated before arming are
-/// permanently old (unreclaimable floor ≈ reserved at the arm line)
-/// UNLESS `root_always` (`FIX_GC_ROOTS=1` / the step validation path): then a
-/// major also reclaims that pre-arming region, paid for by keeping the
-/// transient-root gates live from here. `collection.bootstrap_end` is captured
-/// now as the reclaim boundary (bootstrap below it stays pinned).
-pub fn enableBudget(heap: *ObjectHeap, budget: u64, root_always: bool) void {
+/// Pacer parameters. Defaults are fixed constants; `FIX_GC_ARM_MB`,
+/// `FIX_GC_NURSERY_MB`, and `FIX_GC_GROWTH` (percent, like GOGC) override
+/// them for measurement.
+pub const Pacing = struct {
+    /// Reserved heap bytes at which tracking arms. Evaluations that stay
+    /// below it pay nothing for collection. Nix evaluations retain most of
+    /// what they allocate early (the package-set fixpoints), so the pinned
+    /// prefix this leaves is mostly live anyway, while arming any earlier
+    /// costs small evaluations a stop-the-world and barrier overhead that
+    /// reclaims almost nothing.
+    arm_bytes: u64 = 1 << 30,
+    /// Smallest allocation volume between collections.
+    min_nursery_bytes: u64 = 512 << 20,
+    /// Allocation allowed between collections per old-generation live byte,
+    /// in percent. 100 bounds the steady-state heap near 2× live plus the
+    /// major's doubling slack.
+    growth_percent: u64 = 100,
+    /// Print one line per collection (`FIX_GC_LOG`).
+    log: bool = false,
+};
+/// Install the pacing policy. `limit_bytes` is the optional soft limit (0 =
+/// none). `root_always` (`FIX_GC_ROOTS=1`) keeps precise transient rooting
+/// live from evaluation start so a major can reclaim the pre-arming region
+/// too; `collection.bootstrap_end` (captured now) bounds that region below.
+pub fn enablePacing(heap: *ObjectHeap, limit_bytes: u64, root_always: bool) void {
+    heap.collection.policy_enabled = true;
+    const arm_bytes = heap.collection.pacing.arm_bytes;
     heap.collection.step_bytes = 0;
-    heap.collection.budget_bytes = budget;
-    heap.collection.threshold_bytes = armLineBytes(budget);
+    heap.collection.limit_bytes = limit_bytes;
+    heap.collection.threshold_bytes = if (limit_bytes > 0) @min(arm_bytes, limit_bytes / 2) else arm_bytes;
     heap.collection.bootstrap_end = heap.objects.count();
     heap.collection.root_always = root_always;
     heap.collection.root_active = root_always;
@@ -197,6 +195,28 @@ pub fn enableBudget(heap: *ObjectHeap, budget: u64, root_always: bool) void {
     // size the bitmap now — arming won't be the first sizer, and its re-size
     // outside constrained mode would otherwise wipe bits set in between.
     if (comptime gc_debug) if (root_always) heap.gcPresizeAllocBits();
+}
+
+/// Eager policy: arm immediately, with transient rooting live from the start
+/// so every rooting gate is exercised. `step_bytes` > 0 (`FIX_GC_STEP_MB`)
+/// collects every that many bytes of allocation instead of pacing.
+pub fn enableCollect(heap: *ObjectHeap, step_bytes: u64) void {
+    heap.collection.policy_enabled = true;
+    heap.collection.step_bytes = step_bytes;
+    heap.collection.limit_bytes = 0;
+    // Validation path arms eagerly (bootstrap_end == the arming count, so the
+    // pre-arming region is empty).
+    heap.collection.bootstrap_end = heap.objects.count();
+    heap.collection.root_always = true;
+    // Detector: presize the alloc bitmap here. `armTracking` only presizes
+    // outside constrained mode, so without this the eager path would arm with
+    // a ZERO-length bitmap and every per-fill `gcSetAllocBit` would drop its
+    // bit, making the first tracked read false-trap "read after sweep".
+    if (comptime gc_debug) heap.gcPresizeAllocBits();
+    armTracking(heap);
+    heap.collection.old_bytes = heap.totalReservedBytes();
+    heap.collection.old_bytes_at_major = heap.collection.old_bytes;
+    pace(heap);
 }
 
 /// Start young-slot tracking, the old-to-young write barrier, and free-list
@@ -207,6 +227,7 @@ pub fn armTracking(heap: *ObjectHeap) void {
     heap.collection.collect_enabled = true;
     heap.collection.root_active = true; // arming turns rooting on (already on if constrained)
     heap.collection.track_from = heap.objects.count();
+    heap.collection.threshold_bytes = std.math.maxInt(u64);
     // A partially used object TLAB contains reserved ids below the tracking
     // boundary. Discard it so every subsequent object enters the young-slot
     // lists; the discarded tails are recorded so the heap census keeps
@@ -218,19 +239,19 @@ pub fn armTracking(heap: *ObjectHeap) void {
     // --workers>1). With a stable array, set uses atomic-or and read uses
     // atomic-load — no lock on detector paths.
     // Constrained mode already sized-and-populated the bitmap from eval start
-    // (gcEnableBudget); re-sizing here would @memset those live bits to zero.
+    // (enablePacing); re-sizing here would @memset those live bits to zero.
     if (comptime gc_debug) if (!heap.collection.root_always) heap.gcPresizeAllocBits();
 }
 
-/// The `armLineBytes` STW safepoint under the lazy policy: arm tracking and
-/// re-arm the threshold to the full budget. No mark, no sweep, no token bump —
-/// nothing allocated so far is tracked, so there is nothing to reclaim yet.
+/// The arming safepoint under the lazy policy: arm tracking and start
+/// pacing. No mark, no sweep, no token bump — nothing allocated so far is
+/// tracked, so there is nothing to reclaim yet. The pre-arming heap is
+/// charged to the old generation as live.
 pub fn armLazy(heap: *ObjectHeap) void {
     armTracking(heap);
-    heap.collection.collect_requested.store(false, .monotonic);
-    const budget = heap.collection.budget_bytes;
-    const headroom = std.math.clamp(budget / 8, 64 << 20, ObjectHeap.gc_headroom);
-    heap.collection.threshold_bytes = @max(budget, heap.totalReservedBytes() + headroom);
+    heap.collection.old_bytes = heap.totalReservedBytes();
+    heap.collection.old_bytes_at_major = heap.collection.old_bytes;
+    pace(heap);
 }
 
 /// Run a collection now via the registered callback (the evaluator's
@@ -240,30 +261,55 @@ pub fn runCollect(heap: *ObjectHeap, collector_id: u8) void {
     if (heap.collection.hook) |h| h.sample(h.ctx, collector_id);
 }
 
-/// Called by the evaluator after a sweep: clear the request and set the
-/// next threshold. The store cursors are monotonic — non-moving reuse
-/// returns freed ranges to the free lists but never lowers
-/// `totalReservedBytes` — so the threshold must be relative to the
-/// CURSOR NOW, not the live set: collect again only once we've committed
-/// another `gc_headroom` of genuinely fresh pages (i.e. the free lists
-/// drained and the cursor actually grew). Anchoring to live would leave
-/// the threshold permanently below the cursor → collect every safepoint
-/// (livelock). `live_bytes` is accepted for stats only.
-pub fn afterCollect(heap: *ObjectHeap, live_bytes: u64) void {
-    _ = live_bytes;
+/// Should the next collection be a major?
+pub fn shouldMajor(heap: *const ObjectHeap) bool {
+    const c = &heap.collection;
+    // Constrained mode keeps precise transient roots from evaluation start
+    // specifically so the pre-arming region can be reclaimed. Until one major
+    // reconciles it, `track_from` still points at the later arming boundary.
+    if (c.root_always and c.track_from != c.bootstrap_end) return true;
+    const min_nursery_bytes = c.pacing.min_nursery_bytes;
+    const grown = c.old_bytes -| c.old_bytes_at_major;
+    if (grown >= @max(min_nursery_bytes, c.old_bytes_at_major)) return true;
+    // Under a soft limit, reclaim old garbage once the old generation crowds
+    // it — but only after real tenuring since the last major, so a live set
+    // above the limit doesn't major every cycle.
+    if (c.limit_bytes > 0 and c.old_bytes + min_nursery_bytes / 4 > c.limit_bytes and grown >= min_nursery_bytes / 4) return true;
+    return false;
+}
+
+/// Record a minor's survivors (all now tenured) against the old generation.
+pub fn noteMinor(heap: *ObjectHeap, promoted_bytes: u64) void {
+    heap.collection.old_bytes += promoted_bytes;
+}
+
+/// Record a major's full live set; it becomes the old generation's baseline.
+pub fn noteMajor(heap: *ObjectHeap, live_bytes: u64) void {
+    heap.collection.old_bytes = live_bytes;
+    heap.collection.old_bytes_at_major = live_bytes;
+}
+
+/// Set the next collection trigger from the current old-generation estimate
+/// and reset the allocation counters. World stopped.
+fn pace(heap: *ObjectHeap) void {
+    const c = &heap.collection;
+    c.collect_requested.store(false, .monotonic);
+    heap.gcResetAllocCounters();
+    if (c.step_bytes > 0) {
+        c.alloc_trigger = c.step_bytes;
+        return;
+    }
+    const min_nursery_bytes = c.pacing.min_nursery_bytes;
+    var nursery = @max(min_nursery_bytes, (c.old_bytes *| c.pacing.growth_percent) / 100);
+    if (c.limit_bytes > 0) nursery = @min(nursery, @max(c.limit_bytes -| c.old_bytes, min_nursery_bytes / 4));
+    c.alloc_trigger = nursery;
+}
+
+/// Called by the evaluator after every collection (after `noteMinor` /
+/// `noteMajor`): repace, and advance the heap token.
+pub fn afterCollect(heap: *ObjectHeap) void {
     if (comptime gc_debug) heap.gcVerifyByteRanges();
-    heap.collection.collect_requested.store(false, .monotonic);
-    // Post-collect headroom scales with the budget (an eighth, clamped to
-    // [64 MB, gc_headroom]): a small-RAM budget must not grant itself a
-    // flat 1 GB of growth per cycle, and a huge budget needn't collect
-    // every 64 MB once it has (somehow) been crossed.
-    const budget = heap.collection.budget_bytes;
-    const headroom = std.math.clamp(budget / 8, 64 << 20, ObjectHeap.gc_headroom);
-    heap.collection.threshold_bytes = if (heap.collection.step_bytes > 0)
-        heap.totalReservedBytes() + heap.collection.step_bytes
-    else
-        @max(budget, heap.totalReservedBytes() + headroom);
-    heap.gcArmPoolMissCollection();
+    pace(heap);
     // Invalidate all thread-local caches (thunk memo, attr IC, call IC)
     // that key on `token`. Current thunk-memo and attr-cache values were
     // traced as roots for this collection because a cache may momentarily be
@@ -388,6 +434,7 @@ pub fn verifyMinorClosure(heap: *ObjectHeap, mark_bits: []const u64) void {
 pub fn minorCollect(heap: *ObjectHeap, mark_bits: []const u64) ObjectHeap.MinorStats {
     var st: ObjectHeap.MinorStats = .{};
     heap.gcGrowOldBits(heap.objects.count());
+    heap.gcRetireRangeChunks();
     verifyMinorClosure(heap, mark_bits);
     // Return each dead allocation to its originating worker's shard. This
     // keeps mutator reuse local and lock-free even though the coordinator is
@@ -413,12 +460,6 @@ fn sweepYoungListInto(heap: *ObjectHeap, src_ids: []const ObjectId, dst: *HeapLo
         if (marked) {
             heap.gcSetOld(id);
             st.promoted += 1;
-            // Byte-weighted gate charge for tenured string text (see
-            // MinorStats.promoted_charge).
-            switch (heap.objects.get(id).*) {
-                .heap_string => |hs| st.promoted_charge += hs.bytes.len / ObjectHeap.gc_bytes_per_object_charge,
-                else => {},
-            }
         } else {
             // Detector builds retain the slot so stale reads trap reliably.
             freeObjectRanges(heap, ranges, heap.objects.get(id));
@@ -438,12 +479,12 @@ fn sweepYoungListInto(heap: *ObjectHeap, src_ids: []const ObjectId, dst: *HeapLo
 /// Arm the young-list work queue while the object count is quiescent.
 pub fn beginMinorSweep(heap: *ObjectHeap, worker_count: u8) void {
     heap.gcGrowOldBits(heap.objects.count());
+    heap.gcRetireRangeChunks();
     heap.collection.mark_slot.store(0, .release);
     heap.collection.minor_sweep_count = worker_count;
     heap.collection.minor_sweep_next.store(0, .monotonic);
     heap.collection.minor_sweep_done.store(0, .monotonic);
     heap.collection.minor_sweep_promoted.store(0, .monotonic);
-    heap.collection.minor_sweep_promoted_charge.store(0, .monotonic);
     heap.collection.minor_sweep_freed.store(0, .monotonic);
     heap.collection.minor_sweep_open.store(false, .release);
 }
@@ -470,7 +511,6 @@ pub fn minorSweepClaimLoop(heap: *ObjectHeap, mark_bits: []const u64) void {
         _ = heap.collection.minor_sweep_done.fetchAdd(1, .release);
     }
     _ = heap.collection.minor_sweep_promoted.fetchAdd(local_st.promoted, .monotonic);
-    _ = heap.collection.minor_sweep_promoted_charge.fetchAdd(local_st.promoted_charge, .monotonic);
     _ = heap.collection.minor_sweep_freed.fetchAdd(local_st.freed, .monotonic);
 }
 
@@ -484,7 +524,6 @@ pub fn finishMinorSweep(heap: *ObjectHeap) ObjectHeap.MinorStats {
     heap.gcRebalanceFreeLists();
     return .{
         .promoted = heap.collection.minor_sweep_promoted.load(.monotonic),
-        .promoted_charge = heap.collection.minor_sweep_promoted_charge.load(.monotonic),
         .freed = heap.collection.minor_sweep_freed.load(.monotonic),
     };
 }

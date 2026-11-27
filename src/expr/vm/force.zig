@@ -168,6 +168,18 @@ pub inline fn rootKeep(self: *VM, v: Value) void {
     // unarmed these roots cannot be observed, so skip the append. Once
     // armed (or constrained from eval start), root the value normally.
     if (!self.heap.collection.root_active) return;
+    const roots = &self.gc_roots.temporary;
+    if (roots.items.len < roots.capacity) return roots.appendAssumeCapacity(v);
+    rootKeepGrow(self, v);
+}
+
+fn forceChainGrow(self: *VM, thunk_id: ObjectId) void {
+    @branchHint(.cold);
+    self.gc_roots.force_chain.append(self.allocator, thunk_id) catch @panic("gc force chain oom");
+}
+
+fn rootKeepGrow(self: *VM, v: Value) void {
+    @branchHint(.cold);
     self.gc_roots.temporary.append(self.allocator, v) catch @panic("gc temp root oom");
 }
 
@@ -752,7 +764,10 @@ fn forceClaimedThunk(self: *VM, thunk: *Thunk, thunk_id: types.ObjectId, real_de
     // An evaluating thunk is off the operand stack. Once transient rooting is
     // active, the force chain keeps its target reachable across collections.
     const gc_root_chain = self.heap.collection.root_active;
-    if (gc_root_chain) self.gc_roots.force_chain.append(self.allocator, thunk_id) catch @panic("gc force chain oom");
+    if (gc_root_chain) {
+        const chain = &self.gc_roots.force_chain;
+        if (chain.items.len < chain.capacity) chain.appendAssumeCapacity(thunk_id) else forceChainGrow(self, thunk_id);
+    }
     defer {
         if (gc_root_chain) _ = self.gc_roots.force_chain.pop();
     }

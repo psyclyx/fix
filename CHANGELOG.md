@@ -4,6 +4,23 @@ All notable changes to `fix` are documented in this file.
 
 ## [Unreleased]
 
+### Changed
+
+- GC collection is paced by the live set instead of by machine size. The
+  old default — no collection until heap reservations reached half of
+  `MemTotal` (up to 32 GiB), arming at a quarter of that and pinning
+  everything before it — is gone, along with `FIX_GC_FLOOR`/`FIX_GC_CEILING`.
+  Tracking now arms at a fixed 1 GiB; minors run after
+  `max(512 MiB, live old generation)` of allocation and majors when the old
+  generation doubles. `--gc-budget` is now a soft heap limit (`0` still
+  disables collection). On a 1/3 nixpkgs-universe slice peak RSS drops from
+  19.1 GB to 13.1 GB for +15% wall; workloads under 1 GiB are unchanged, and
+  tight limits that previously thrashed for minutes (`--gc-budget=128m` on
+  nixos-desktop) finish in ~1.5 s.
+- Reclaimed ranges are reused as bump chunks rather than split one length
+  class at a time, removing a per-allocation hash/treap/malloc path (and
+  ~137 MB of free-list vector growth on `math-heavy`) once collection arms.
+
 ### Added
 
 - A persistent compiled-chunk cache: an unchanged source file (same source

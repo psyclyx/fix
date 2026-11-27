@@ -104,7 +104,7 @@ fn rangeWorkLessThan(_: void, a: RangeWork, b: RangeWork) bool {
 
 /// Live-set tally accumulated by one mark pass: object slots reached, the
 /// value/attr/attr-pos store slots they own, and the total live bytes
-/// (object slots + owned ranges).
+/// (object slots + owned ranges + heap-string text).
 pub const LiveStats = struct {
     objects: u64 = 0,
     values: u64 = 0,
@@ -235,6 +235,9 @@ pub const Marker = struct {
     inline fn countAttrPos(self: *Marker, n: u64) void {
         self.stats.attr_pos += n;
         self.stats.bytes += n * @sizeOf(heap_mod.AttrPosEntry);
+    }
+    pub inline fn stringBytes(self: *Marker, n: u64) void {
+        self.stats.bytes += n;
     }
 
     pub inline fn objectSlot(self: *Marker) Error!void {
@@ -697,6 +700,9 @@ const SerialSink = struct {
         self.tr.stats.attr_pos += n;
         self.tr.stats.bytes += n * @sizeOf(heap_mod.AttrPosEntry);
     }
+    pub inline fn stringBytes(self: *SerialSink, n: u64) void {
+        self.tr.stats.bytes += n;
+    }
 
     pub inline fn objectSlot(self: *SerialSink) Error!void {
         self.countObject();
@@ -962,7 +968,7 @@ pub fn currentRssBytes() u64 {
     return pages * std.heap.pageSize();
 }
 
-pub fn report(state: *const ReportState, budget_bytes: u64) void {
+pub fn report(state: *const ReportState, limit_bytes: u64) void {
     // Diagnostic stderr during `zig build test --listen=-` corrupts the
     // runner. Stay silent under the test runner.
     if (builtin.is_test) return;
@@ -974,7 +980,10 @@ pub fn report(state: *const ReportState, budget_bytes: u64) void {
     const sweep_ns_total = state.sweep_ns_total.load(.monotonic);
     const barrier_ns_total = state.barrier_ns_total.load(.monotonic);
     const drain_ns_total = state.drain_ns_total.load(.monotonic);
-    std.debug.print("memory budget (reserved-bytes ceiling): {d:.1} MB\n", .{mb(budget_bytes)});
+    if (limit_bytes > 0)
+        std.debug.print("soft heap limit: {d:.1} MB\n", .{mb(limit_bytes)})
+    else
+        std.debug.print("soft heap limit: none (paced by live set)\n", .{});
     std.debug.print("collections: {d} ({d} minor, {d} major)\n", .{
         live.collections,
         state.minor_collections.load(.monotonic),
@@ -1017,7 +1026,7 @@ pub fn report(state: *const ReportState, budget_bytes: u64) void {
         });
     }
     if (live.collections == 0)
-        std.debug.print("(no collection — eval stayed under the threshold)\n", .{});
+        std.debug.print("(no collection — eval stayed under the arming line)\n", .{});
 }
 
 test "gc census excludes object TLAB tails discarded at arming" {
@@ -1052,7 +1061,7 @@ test "gc reclaim: sweep frees unreachable objects + ranges, allocator reuses the
     const allocator = std.testing.allocator;
     var heap = try ObjectHeap.init(allocator, 1);
     defer heap.deinit();
-    heap_collector.enableCollect(&heap, 64 << 20, 0);
+    heap_collector.enableCollect(&heap, 0);
 
     // Live tree: outer list -> inner list. Garbage: two unreferenced lists.
     const inner = try heap.addList(&.{ Value.int(1), Value.int(2), Value.int(3) });
@@ -1092,7 +1101,7 @@ test "gc reclaim: heap strings survive marking; swept byte ranges poison and reu
     const allocator = std.testing.allocator;
     var heap = try ObjectHeap.init(allocator, 1);
     defer heap.deinit();
-    heap_collector.enableCollect(&heap, 64 << 20, 0);
+    heap_collector.enableCollect(&heap, 0);
 
     // Equal lengths so the dead range is an exact best-fit for the reuse
     // allocation below.
@@ -1145,7 +1154,7 @@ test "concurrency: detector poisons swept thunk state so stale claims trap" {
     const allocator = std.testing.allocator;
     var heap = try ObjectHeap.init(allocator, 1);
     defer heap.deinit();
-    heap_collector.enableCollect(&heap, 64 << 20, 0);
+    heap_collector.enableCollect(&heap, 0);
 
     const live_id = try heap.addThunk(thunk_mod.Thunk.init(Value.int(1)));
     const dead_id = try heap.addThunk(thunk_mod.Thunk.init(Value.int(2)));
@@ -1169,7 +1178,7 @@ test "gc range reuse splits a larger range and preserves the remainder" {
     const allocator = std.testing.allocator;
     var heap = try ObjectHeap.init(allocator, 1);
     defer heap.deinit();
-    heap_collector.enableCollect(&heap, 64 << 20, 0);
+    heap_collector.enableCollect(&heap, 0);
 
     const live = try heap.addList(&.{Value.int(1)});
     const dead = try heap.addList(&.{
@@ -1243,7 +1252,7 @@ test "gc range best-fit preserves a larger class for a later request" {
     const allocator = std.testing.allocator;
     var heap = try ObjectHeap.init(allocator, 1);
     defer heap.deinit();
-    heap_collector.enableCollect(&heap, 64 << 20, 0);
+    heap_collector.enableCollect(&heap, 0);
 
     const large = try heap.addList(&.{ Value.int(1), Value.int(2), Value.int(3), Value.int(4), Value.int(5), Value.int(6), Value.int(7) });
     const large_range = switch (heap.get(large).*) {
@@ -1287,7 +1296,7 @@ test "partially filled attr reservation returns its unowned tail" {
     const allocator = std.testing.allocator;
     var heap = try ObjectHeap.init(allocator, 1);
     defer heap.deinit();
-    heap_collector.enableCollect(&heap, 64 << 20, 0);
+    heap_collector.enableCollect(&heap, 0);
 
     const reserved = try heap.reserveAttrsForMerge(7);
     errdefer heap.abortMergedAttrs(reserved);
@@ -1317,7 +1326,7 @@ test "range TLAB refill returns the abandoned tail" {
     const allocator = std.testing.allocator;
     var heap = try ObjectHeap.init(allocator, 1);
     defer heap.deinit();
-    heap_collector.enableCollect(&heap, 64 << 20, 0);
+    heap_collector.enableCollect(&heap, 0);
 
     const first_values = try allocator.alloc(Value, 8000);
     defer allocator.free(first_values);
@@ -1333,6 +1342,13 @@ test "range TLAB refill returns the abandoned tail" {
     @memset(second_values, Value.int(2));
     _ = try heap.addList(second_values); // replaces the TLAB with 192 slots left
 
+    // The abandoned tail is published to the free list (it has no owning
+    // object for sweep to find), and a later fit claims it once the fresh
+    // chunk can't serve the request.
+    const free = heap.freeRangesStats().values;
+    try std.testing.expectEqual(@as(u64, 1), free.ranges);
+    try std.testing.expectEqual(@as(u64, 192), free.slots);
+    heap.gcRetireRangeChunks();
     const tail_values = try allocator.alloc(Value, 192);
     defer allocator.free(tail_values);
     @memset(tail_values, Value.int(3));
@@ -1349,7 +1365,7 @@ test "gc sweep coalesces consecutive adjacent dead ranges" {
     const allocator = std.testing.allocator;
     var heap = try ObjectHeap.init(allocator, 1);
     defer heap.deinit();
-    heap_collector.enableCollect(&heap, 64 << 20, 0);
+    heap_collector.enableCollect(&heap, 0);
 
     const live = try heap.addList(&.{Value.int(1)});
     const dead_a = try heap.addList(&.{ Value.int(2), Value.int(3) });
@@ -1396,7 +1412,7 @@ test "major coalescing joins adjacent ranges freed by different collections" {
     const allocator = std.testing.allocator;
     var heap = try ObjectHeap.init(allocator, 2);
     defer heap.deinit();
-    heap_collector.enableCollect(&heap, 64 << 20, 0);
+    heap_collector.enableCollect(&heap, 0);
 
     const saved_worker = containers.worker_id.state();
     defer containers.worker_id.set(saved_worker.id, saved_worker.is_worker);
@@ -1426,16 +1442,17 @@ test "major coalescing joins adjacent ranges freed by different collections" {
     // sweep cannot see the two free intervals together.
     try tr.reset(heap.objects.count());
     try std.testing.expectEqual(@as(u64, 1), heap_collector.sweep(&heap, tr.mark_bits).objects_freed);
+    // Free: the first dead range, the second dead range, and the worker
+    // chunk tail the first sweep retired behind them.
     const fragmented = heap.freeRangesStats().values;
-    try std.testing.expectEqual(@as(u64, 2), fragmented.ranges);
-    try std.testing.expectEqual(@as(u64, 5), fragmented.slots);
-    try std.testing.expectEqual(@as(u32, 3), fragmented.max_len);
+    try std.testing.expectEqual(@as(u64, 3), fragmented.ranges);
+    try std.testing.expect(fragmented.slots > 5);
 
     heap.gcCoalesceFreeRanges();
     const coalesced = heap.freeRangesStats().values;
     try std.testing.expectEqual(@as(u64, 1), coalesced.ranges);
-    try std.testing.expectEqual(@as(u64, 5), coalesced.slots);
-    try std.testing.expectEqual(@as(u32, 5), coalesced.max_len);
+    try std.testing.expectEqual(fragmented.slots, coalesced.slots);
+    try std.testing.expectEqual(@as(u32, @intCast(fragmented.slots)), coalesced.max_len);
     try std.testing.expect(coalesced.capacity < fragmented.capacity);
     try std.testing.expect(coalesced.capacity >= coalesced.ranges);
 
@@ -1450,29 +1467,48 @@ test "major coalescing joins adjacent ranges freed by different collections" {
     try std.testing.expectEqual(values_before, heap.values.count());
 }
 
-test "exhausting a reclaimed object pool requests an early collection once" {
-    // The object-reuse contract this asserts is deliberately void in
-    // detector builds: swept slots are retained un-reused so stale id reads
-    // keep trapping (`sweepYoungListInto`, the `!gc_debug` reuse gate in
-    // object construction), and pool-miss arming is bypassed with them.
-    if (comptime heap_mod.gc_debug) return error.SkipZigTest;
+test "allocation volume requests a collection at the pacer trigger" {
     const allocator = std.testing.allocator;
     var heap = try ObjectHeap.init(allocator, 1);
     defer heap.deinit();
-    heap_collector.enableCollect(&heap, 64 << 20, 0);
+    heap_collector.enableCollect(&heap, 0);
+    try std.testing.expect(!heap.collection.collect_requested.load(.monotonic));
+    // Allocate past the minimum nursery; the flushed counter crosses the
+    // trigger and requests exactly one safepoint collection.
+    heap.collection.alloc_trigger = 4 * ObjectHeap.gc_alloc_flush_bytes;
+    while (!heap.collection.collect_requested.load(.monotonic))
+        _ = try heap.addBoxedInt(1 << 60);
+    try std.testing.expect(heap.collection.alloc_since_gc.load(.monotonic) >= heap.collection.alloc_trigger);
+    heap_collector.afterCollect(&heap);
+    try std.testing.expect(!heap.collection.collect_requested.load(.monotonic));
+    try std.testing.expectEqual(@as(u64, 0), heap.collection.alloc_since_gc.load(.monotonic));
+}
 
-    // `afterCollect` normally arms this only after a worthwhile reclaimed
-    // pool was published. Model that post-collection state, then verify that
-    // the first true pool miss requests a safepoint collection and consumes
-    // the one-shot arm.
-    heap.collection.object_miss_collect_armed.store(true, .monotonic);
-    _ = try heap.addBoxedInt(1);
-    try std.testing.expect(heap.collection.collect_requested.load(.monotonic));
-    try std.testing.expect(!heap.collection.object_miss_collect_armed.load(.monotonic));
-    try std.testing.expectEqual(@as(u64, 1), heap.collection.object_miss_collect_requests.load(.monotonic));
+test "pacer: nursery follows the old generation, majors when it doubles" {
+    var heap = try ObjectHeap.init(std.testing.allocator, 1);
+    defer heap.deinit();
+    heap_collector.enablePacing(&heap, 0, false);
+    heap_collector.armLazy(&heap);
+    const min = heap.collection.pacing.min_nursery_bytes;
+    try std.testing.expectEqual(min, heap.collection.alloc_trigger);
 
-    _ = try heap.addBoxedInt(2);
-    try std.testing.expectEqual(@as(u64, 1), heap.collection.object_miss_collect_requests.load(.monotonic));
+    heap_collector.noteMajor(&heap, 1 << 30);
+    heap_collector.afterCollect(&heap);
+    try std.testing.expectEqual(@as(u64, 1 << 30), heap.collection.alloc_trigger);
+    try std.testing.expect(!heap_collector.shouldMajor(&heap));
+    heap_collector.noteMinor(&heap, (1 << 30) - 1);
+    try std.testing.expect(!heap_collector.shouldMajor(&heap));
+    heap_collector.noteMinor(&heap, 1);
+    try std.testing.expect(heap_collector.shouldMajor(&heap));
+
+    // A soft limit caps the nursery to the remaining room (floored).
+    var limited = try ObjectHeap.init(std.testing.allocator, 1);
+    defer limited.deinit();
+    heap_collector.enablePacing(&limited, 1 << 30, false);
+    heap_collector.armLazy(&limited);
+    heap_collector.noteMajor(&limited, (1 << 30) - (8 << 20));
+    heap_collector.afterCollect(&limited);
+    try std.testing.expectEqual(min / 4, limited.collection.alloc_trigger);
 }
 
 test "minor sweep publishes every allocation worker's storage for reuse" {
@@ -1482,7 +1518,7 @@ test "minor sweep publishes every allocation worker's storage for reuse" {
     const allocator = std.testing.allocator;
     var heap = try ObjectHeap.init(allocator, 2);
     defer heap.deinit();
-    heap_collector.enableCollect(&heap, 64 << 20, 0);
+    heap_collector.enableCollect(&heap, 0);
 
     const saved_worker = containers.worker_id.state();
     defer containers.worker_id.set(saved_worker.id, saved_worker.is_worker);
@@ -1541,7 +1577,7 @@ test "collection boundary makes free storage available to an idle worker" {
     const allocator = std.testing.allocator;
     var heap = try ObjectHeap.init(allocator, 2);
     defer heap.deinit();
-    heap_collector.enableCollect(&heap, 64 << 20, 0);
+    heap_collector.enableCollect(&heap, 0);
 
     const saved_worker = containers.worker_id.state();
     defer containers.worker_id.set(saved_worker.id, saved_worker.is_worker);
@@ -1576,7 +1612,7 @@ test "resolved thunk returns its spilled capture range" {
     const allocator = std.testing.allocator;
     var heap = try ObjectHeap.init(allocator, 1);
     defer heap.deinit();
-    heap_collector.enableCollect(&heap, 64 << 20, 0);
+    heap_collector.enableCollect(&heap, 0);
 
     const thunk_id = try heap.addBytecodeThunk(1, &.{ Value.int(1), Value.int(2), Value.int(3) });
     const thunk = try heap.getThunk(thunk_id);
@@ -1586,6 +1622,9 @@ test "resolved thunk returns its spilled capture range" {
     // captures, then overwrite the target arm with the resolved result.
     heap.gcReleaseThunkSpill(thunk);
     thunk.resolve(Value.int(42));
+    try std.testing.expectEqual(@as(u64, 3), heap.freeRangesStats().values.slots);
+    // Reuse claims it once the worker chunk is spent (as after a collection).
+    heap.gcRetireRangeChunks();
     const list_id = try heap.addList(&.{ Value.int(4), Value.int(5), Value.int(6) });
     const list_range = switch (heap.get(list_id).*) {
         .list => |range| range,
@@ -1600,20 +1639,20 @@ test "constrained GC makes the first post-arm collection major" {
     const allocator = std.testing.allocator;
     var heap = try ObjectHeap.init(allocator, 1);
     defer heap.deinit();
-    heap_collector.enableBudget(&heap, 512 << 20, true);
+    heap_collector.enablePacing(&heap, 0, true);
 
     // This allocation precedes lazy arming, but constrained mode has kept its
     // roots precise so the first major may reclaim it if unreachable.
     _ = try heap.addList(&.{Value.int(1)});
-    try std.testing.expect(!heap.gcShouldMajor());
+    try std.testing.expect(!heap_collector.shouldMajor(&heap));
     heap_collector.armLazy(&heap);
-    try std.testing.expect(heap.gcShouldMajor());
+    try std.testing.expect(heap_collector.shouldMajor(&heap));
 
     // Major reconciliation lowers the generation boundary and returns to the
-    // ordinary promotion-count gate.
+    // ordinary old-generation growth gate.
     heap.gcMajorReconcile(&.{});
-    heap.gcNoteMajor(0);
-    try std.testing.expect(!heap.gcShouldMajor());
+    heap_collector.noteMajor(&heap, 0);
+    try std.testing.expect(!heap_collector.shouldMajor(&heap));
 }
 
 test "tracer collectLiveIds returns exactly the marked set" {
@@ -1772,14 +1811,14 @@ test "gc policy and reports are isolated per heap" {
     var right = try ObjectHeap.init(std.testing.allocator, 1);
     defer right.deinit();
 
-    heap_collector.enableCollect(&left, 128 << 20, 4 << 20);
-    heap_collector.enableBudget(&right, 2 << 30, false);
+    heap_collector.enableCollect(&left, 4 << 20);
+    heap_collector.enablePacing(&right, 2 << 30, false);
     left.gcSetDisableReuse(true);
 
-    try std.testing.expectEqual(@as(u64, 128 << 20), left.collection.budget_bytes);
+    try std.testing.expectEqual(@as(u64, 0), left.collection.limit_bytes);
     try std.testing.expectEqual(@as(u64, 4 << 20), left.collection.step_bytes);
     try std.testing.expect(left.collection.disable_reuse);
-    try std.testing.expectEqual(@as(u64, 2 << 30), right.collection.budget_bytes);
+    try std.testing.expectEqual(@as(u64, 2 << 30), right.collection.limit_bytes);
     try std.testing.expectEqual(@as(u64, 0), right.collection.step_bytes);
     try std.testing.expect(!right.collection.disable_reuse);
 
