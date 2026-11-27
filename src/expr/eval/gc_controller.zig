@@ -467,7 +467,7 @@ pub fn markRoots(ev: Context, tr: *gc.Tracer) void {
         if (ev.heap.incremental != null) for (entry.edges) |edge| switch (@import("runtime").incremental.decodeEdge(edge)) {
             .thunk => |dep| if (dep.id < ev.heap.objectCount() and
                 ev.heap.incremental.?.gens[dep.id] & ((1 << 30) - 1) == dep.gen and
-                ev.heap.rawObject(dep.id).* == .thunk)
+                ev.heap.rawObject(dep.id).tag() == .thunk)
                 tr.markValue(ev.heap, Value.thunk(dep.id)),
             else => {},
         };
@@ -605,8 +605,9 @@ test "frame roots closure owner until its raw upvalue slice unwinds" {
     };
     const owner = try heap.addClosure(0, &captures);
     const closure = try heap.getClosure(owner);
-    const owned_range = switch (heap.get(owner).*) {
-        .closure => |stored| stored.upvalues,
+    const owner_obj = heap.get(owner);
+    const owned_range = switch (owner_obj.tag()) {
+        .closure => owner_obj.closure.upvalues,
         else => unreachable,
     };
     const frame: Frame = .{
@@ -633,8 +634,9 @@ test "frame roots closure owner until its raw upvalue slice unwinds" {
     tr.drain(&heap);
     try std.testing.expectEqual(@as(u64, 1), heap_collector.sweep(&heap, tr.mark_bits).objects_freed);
     const replacement = try heap.addList(&captures);
-    const replacement_range = switch (heap.get(replacement).*) {
-        .list => |range| range,
+    const replacement_obj = heap.get(replacement);
+    const replacement_range = switch (replacement_obj.tag()) {
+        .list => replacement_obj.list.range,
         else => unreachable,
     };
     try std.testing.expectEqual(owned_range.segment, replacement_range.segment);

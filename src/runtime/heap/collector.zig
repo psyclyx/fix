@@ -25,12 +25,13 @@ const thunk_mod = @import("../thunk.zig");
 /// pointer after resume with no id check — the poisoned state makes that
 /// `tryClaim` trap at the exact deref (see `future.poisoned_state`).
 fn poisonSweptObject(heap: *ObjectHeap, id: ObjectId) void {
-    switch (heap.objects.getMut(id).*) {
-        .thunk => |*t| t.future.state.store(future_mod.poisoned_state, .monotonic),
+    const obj = heap.objects.getMut(id);
+    switch (obj.tag()) {
+        .thunk => obj.thunk.future.poison(),
         // Inline string text lives in the slot itself; memset it so a
         // dangling borrow reads visible garbage (the range-store analogue
         // is in freeObjectRanges).
-        .heap_string_inline => |*is| @memset(&is.text, 0xAA),
+        .heap_string_inline => @memset(&obj.heap_string_inline.text, 0xAA),
         else => {},
     }
 }
@@ -383,9 +384,9 @@ const ClosureSink = struct {
                 if (!self.heap.gcIsYoung(child) or bitSet(self.mark_bits, child)) return;
                 if (self.shown.* < 8) {
                     std.debug.print("GC MISSED EDGE: {s} {d} -> unmarked young {s} {d}\n", .{
-                        @tagName(self.heap.objects.get(self.parent).*),
+                        @tagName(self.heap.objects.get(self.parent).tag()),
                         self.parent,
-                        @tagName(self.heap.objects.get(child).*),
+                        @tagName(self.heap.objects.get(child).tag()),
                         child,
                     });
                     self.shown.* += 1;
@@ -396,9 +397,9 @@ const ClosureSink = struct {
                 if (self.shown.* < 8) {
                     std.debug.print("  TRACER-MISSED EDGE: marked {d} ({s}) -> unmarked {d} ({s})\n", .{
                         self.parent,
-                        @tagName(self.heap.objects.get(self.parent).*),
+                        @tagName(self.heap.objects.get(self.parent).tag()),
                         child,
-                        @tagName(self.heap.objects.get(child).*),
+                        @tagName(self.heap.objects.get(child).tag()),
                     });
                     self.shown.* += 1;
                 }
@@ -584,66 +585,77 @@ pub fn verifyMarkClosed(heap: *ObjectHeap, mark_bits: []const u64) void {
 /// `attrs_merge`/`boxed_int` own no ranges.
 fn freeObjectRanges(heap: *ObjectHeap, ranges: *RangeBatch, id: ObjectId) void {
     const obj = heap.objects.get(id);
+    const obj_tag = obj.tag();
     // A recycled slot must not answer to its previous occupant.
     if (heap.incremental) |inc| inc.clearName(id);
-    // Detector: poison the freed range so a dangling raw `getList`/`materializeAttrs`
-    // slice (owner swept while a Zig local held the slice — the class the
-    // reuse-off object-read assert can't see) traps on next access instead
-    // of silently reading stale-but-valid data. Poison is a thunk to an
-    // unallocated id, so forcing/reading a poisoned element hits gcAssertLive.
     if (comptime gc_debug) {
         const poison = Value.thunk(heap_mod.object_max_slots - 1);
-        switch (obj.*) {
-            .list => |r| for (heap.values.sliceMut(r)) |*v| {
+        switch (obj_tag) {
+            .list => for (heap.values.sliceMut(obj.list.range)) |*v| {
                 v.* = poison;
             },
-            .closure => |c| for (heap.values.sliceMut(c.upvalues)) |*v| {
+            .closure => for (heap.values.sliceMut(obj.closure.upvalues)) |*v| {
                 v.* = poison;
             },
-            .attrs => |a| {
-                for (heap.attrs.sliceMut(a.range)) |*v| v.* = poison;
-                // Name plane: stamp the poison name so dangling name scans
-                // (binary search / merge walks) trap via gcAssertNotPoisonName.
-                for (heap.attrs.sliceSecondMut(a.range)) |*n| n.* = heap_mod.gc_poison_name;
+            .attrs => {
+                const ar = obj.attrs.attrRange();
+                for (heap.attrs.sliceMut(ar)) |*v| v.* = poison;
+                for (heap.attrs.sliceSecondMut(ar)) |*n| n.* = heap_mod.gc_poison_name;
             },
-            .builtin_closure => |c| for (heap.values.sliceMut(c.args)) |*v| {
+            .builtin_closure => for (heap.values.sliceMut(obj.builtin_closure.args)) |*v| {
                 v.* = poison;
             },
-            .partial_app => |p| for (heap.values.sliceMut(p.args)) |*v| {
+            .partial_app => for (heap.values.sliceMut(obj.partial_app.args)) |*v| {
                 v.* = poison;
             },
-            .context_string => |c| {
-                for (heap.attrs.sliceMut(c.context)) |*v| v.* = poison;
-                for (heap.attrs.sliceSecondMut(c.context)) |*n| n.* = heap_mod.gc_poison_name;
+            .context_string => {
+                for (heap.attrs.sliceMut(obj.context_string.context)) |*v| v.* = poison;
+                for (heap.attrs.sliceSecondMut(obj.context_string.context)) |*n| n.* = heap_mod.gc_poison_name;
             },
-            // Byte payloads have no Value shape to poison with a trapping
-            // thunk; memset a sentinel so a dangling `getHeapString` slice
-            // reads visibly-garbage text in detector builds instead of
-            // stale-but-plausible bytes.
-            .heap_string => |hs| @memset(heap.bytes.sliceMut(hs.bytes), 0xAA),
+            .heap_string => @memset(heap.bytes.sliceMut(obj.heap_string.bytes), 0xAA),
             else => {},
         }
     }
-    switch (obj.*) {
-        .list => |r| if (r.len > 0) ranges.add(si_values, .{ .segment = r.segment, .offset = r.offset, .len = r.len }),
-        .closure => |c| if (c.upvalues.len > 0) ranges.add(si_values, .{ .segment = c.upvalues.segment, .offset = c.upvalues.offset, .len = c.upvalues.len }),
-        .attrs => |a| {
-            if (a.range.len > 0) ranges.add(si_attrs, .{ .segment = a.range.segment, .offset = a.range.offset, .len = a.range.len });
-            // Borrowed positions are owned above the runtime — nothing to free.
-            if (a.positions.heapLen() > 0) {
-                const pr = a.positions.heapRange();
+    switch (obj_tag) {
+        .list => {
+            const r = obj.list.range;
+            if (r.len > 0) ranges.add(si_values, .{ .segment = r.segment, .offset = r.offset, .len = r.len });
+        },
+        .closure => {
+            const r = obj.closure.upvalues;
+            if (r.len > 0) ranges.add(si_values, .{ .segment = r.segment, .offset = r.offset, .len = r.len });
+        },
+        .attrs => {
+            const ar = obj.attrs.attrRange();
+            if (ar.len > 0) ranges.add(si_attrs, .{ .segment = ar.segment, .offset = ar.offset, .len = ar.len });
+            const pos = obj.attrs.attrPositions();
+            if (pos.heapLen() > 0) {
+                const pr = pos.heapRange();
                 ranges.add(si_attr_pos, .{ .segment = pr.segment, .offset = pr.offset, .len = pr.len });
             }
         },
-        .builtin_closure => |c| if (c.args.len > 0) ranges.add(si_values, .{ .segment = c.args.segment, .offset = c.args.offset, .len = c.args.len }),
-        .partial_app => |p| if (p.args.len > 0) ranges.add(si_values, .{ .segment = p.args.segment, .offset = p.args.offset, .len = p.args.len }),
-        .context_string => |c| if (c.context.len > 0) ranges.add(si_attrs, .{ .segment = c.context.segment, .offset = c.context.offset, .len = c.context.len }),
-        .thunk => |*t| {
+        .builtin_closure => {
+            const r = obj.builtin_closure.args;
+            if (r.len > 0) ranges.add(si_values, .{ .segment = r.segment, .offset = r.offset, .len = r.len });
+        },
+        .partial_app => {
+            const r = obj.partial_app.args;
+            if (r.len > 0) ranges.add(si_values, .{ .segment = r.segment, .offset = r.offset, .len = r.len });
+        },
+        .context_string => {
+            const r = obj.context_string.context;
+            if (r.len > 0) ranges.add(si_attrs, .{ .segment = r.segment, .offset = r.offset, .len = r.len });
+        },
+        .thunk => {
+            const t = &obj.thunk;
             if (t.targetSpillRange() orelse retainedSpillRange(heap, id, t)) |r|
                 ranges.add(si_values, .{ .segment = r.segment, .offset = r.offset, .len = r.len });
             if (heap.incremental) |inc| inc.noteFreed(id);
         },
-        .heap_string => |hs| if (hs.bytes.len > 0) ranges.add(si_bytes, .{ .segment = hs.bytes.segment, .offset = hs.bytes.offset, .len = hs.bytes.len }),
+        .heap_string => {
+            const r = obj.heap_string.bytes;
+            if (r.len > 0) ranges.add(si_bytes, .{ .segment = r.segment, .offset = r.offset, .len = r.len });
+        },
         .merge_attrs, .boxed_int, .heap_string_inline => {},
     }
 }

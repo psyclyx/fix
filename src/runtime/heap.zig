@@ -162,13 +162,14 @@ pub const EffectGroups = struct {
 };
 
 comptime {
-    // The Object diet's whole point: Thunk 48->40 (flag word folded into the
-    // Future state word, effect_group in the side table) => Object 56->48.
-    // ReleaseFast only - Debug carries union safety tags, prof builds carry
-    // census fields. If this fires, a field crept back in.
-    if (@import("builtin").mode == .ReleaseFast and !@import("build_options").prof_main) {
-        std.debug.assert(@sizeOf(Thunk) == 40);
-        std.debug.assert(@sizeOf(Object) == 48);
+    // Two Objects per 64-byte cache line (128 Objects per 4 KB page, zero
+    // cache-line or page straddling): 8-byte single-word atomic Future +
+    // 24-byte Payload => 32-byte Thunk and 32-byte extern union Object across
+    // every non-prof build mode (Debug, ReleaseSafe, ReleaseFast, ReleaseSmall).
+    if (!@import("build_options").prof_main) {
+        std.debug.assert(@sizeOf(Thunk) == 32);
+        std.debug.assert(@sizeOf(Object) == 32);
+        std.debug.assert(@alignOf(Object) == 8);
     }
 }
 
@@ -200,6 +201,8 @@ const AttrPositionStorage = extern union {
     borrowed: [*]const AttrPosEntry,
 };
 
+pub const AttrPosKind = enum(u8) { none = 0, heap = 1, borrowed = 2 };
+
 /// Where an attrset's source positions live: nowhere, in the heap's
 /// attr-position store (dynamic builders — `listToAttrs`, `//` merges), or in
 /// borrowed immutable storage owned by the expression engine (literal
@@ -208,7 +211,8 @@ const AttrPositionStorage = extern union {
 pub const AttrPositions = extern struct {
     storage: AttrPositionStorage,
     len: u32,
-    kind: enum(u32) { none, heap, borrowed },
+    kind: AttrPosKind,
+    _pad: [3]u8 = @splat(0),
 
     pub const none: AttrPositions = .{
         .storage = .{ .heap = .{ .segment = 0, .offset = 0 } },
@@ -296,59 +300,112 @@ pub const PendingAttrs = struct {
     range: AttrRange,
 };
 
-const BuiltinClosureObject = struct {
+pub const ObjectTag = types.ObjectTag;
+
+const ListSlot = extern struct {
+    tag: ObjectTag = .list,
+    _pad: [3]u8 = @splat(0),
+    range: ValueRange,
+};
+
+const BuiltinClosureSlot = extern struct {
+    tag: ObjectTag = .builtin_closure,
+    _pad: u8 = 0,
     builtin_id: u16,
     args: ValueRange,
 };
 
-const ClosureObject = struct {
+const ClosureSlot = extern struct {
+    tag: ObjectTag = .closure,
+    _pad: [3]u8 = @splat(0),
     chunk_id: ChunkId,
     upvalues: ValueRange,
 };
 
 /// A partial application: an uncurried (arity>1) `func` closure with
 /// `0 < args.len < arity` parameters already supplied. Applying the
-/// remaining args runs the body. Modeled exactly like
-/// `BuiltinClosureObject` — a callable plus its accumulated args.
-const PartialAppObject = struct {
-    func: Value,
+/// remaining args runs the body.
+const PartialAppSlot = extern struct {
+    tag: ObjectTag = .partial_app,
+    _pad: [3]u8 = @splat(0),
     args: ValueRange,
+    func: Value,
 };
 
-const ContextStringObject = struct {
+const ContextStringSlot = extern struct {
+    tag: ObjectTag = .context_string,
+    _pad: [3]u8 = @splat(0),
     text: InternId,
     context: AttrRange,
 };
 
+const BoxedIntSlot = extern struct {
+    tag: ObjectTag = .boxed_int,
+    _pad: [7]u8 = @splat(0),
+    value: i64,
+};
+
 /// Sorted attr entries plus optional source positions for diagnostics.
-/// `positions.len == 0` means no positions and is never sliced.
-///
-/// Immutable after publication: readers copy the containing union by value
-/// on every lookup, so no mutable byte may live here. The sibling-sweep
-/// dedup mark that once did sits in `ObjectHeap.sweep_filter` instead.
-pub const AttrsObject = struct {
-    range: AttrRange,
-    positions: AttrPositions = .none,
+/// Packs `range.segment` (u8, max 32 segments) and `pos_kind` (u8) into the
+/// leading header bytes alongside the object tag so `AttrsObject` fits in 24 B.
+pub const AttrsObject = extern struct {
+    tag: ObjectTag = .attrs,
+    range_segment: u8,
+    pos_kind: AttrPosKind = .none,
+    _pad: u8 = 0,
+    pos_len: u32 = 0,
+    range_offset: u32,
+    range_len: u32,
+    pos_storage: AttrPositionStorage = .{ .heap = .{ .segment = 0, .offset = 0 } },
+
+    pub inline fn init(range: AttrRange, positions: AttrPositions) AttrsObject {
+        std.debug.assert(range.segment <= std.math.maxInt(u8));
+        return .{
+            .tag = .attrs,
+            .range_segment = @intCast(range.segment),
+            .pos_kind = positions.kind,
+            .pos_len = positions.len,
+            .range_offset = range.offset,
+            .range_len = range.len,
+            .pos_storage = positions.storage,
+        };
+    }
+
+    pub inline fn attrRange(self: *const AttrsObject) AttrRange {
+        return .{ .segment = self.range_segment, .offset = self.range_offset, .len = self.range_len };
+    }
+
+    pub inline fn attrPositions(self: *const AttrsObject) AttrPositions {
+        return .{ .storage = self.pos_storage, .len = self.pos_len, .kind = self.pos_kind };
+    }
+
+    pub inline fn setPositions(self: *AttrsObject, positions: AttrPositions) void {
+        self.pos_storage = positions.storage;
+        self.pos_len = positions.len;
+        self.pos_kind = positions.kind;
+    }
 };
 
 /// A lazy, layered `//` (update) result: `base // overlay`, both attrset
-/// objects (either may itself be a `attrs_merge`, forming a chain). The
-/// Module and overlay fixpoints build large attrsets through repeated `//`.
-/// Layering records a large update in O(1). `//` is shallow and
-/// right-biased, so lookup checks `overlay` then `base`; the (obj,name)
-/// inline cache absorbs repeated lookups. The chain is flattened (one
-/// real merge) once `depth` exceeds `merge_flatten_depth`, bounding both
-/// lookup depth and the chain length any single flatten must walk.
-/// `flattened` memoizes the flattened plain-attrs object (no_flattened_attrs until
-/// first `materializeAttrs`/iteration forces it).
-pub const MergeAttrsObject = struct {
+/// objects (either may itself be a `merge_attrs`, forming a chain).
+pub const MergeAttrsObject = extern struct {
+    tag: ObjectTag = .merge_attrs,
+    _pad: u8 = 0,
+    depth: u16,
     base: ObjectId,
     overlay: ObjectId,
-    depth: u16,
-    flattened: std.atomic.Value(ObjectId),
+    flattened_raw: ObjectId,
+
+    pub inline fn loadFlattened(self: *const MergeAttrsObject, comptime order: std.builtin.AtomicOrder) ObjectId {
+        return @atomicLoad(ObjectId, &self.flattened_raw, order);
+    }
+
+    pub inline fn cmpxchgFlattened(self: *MergeAttrsObject, expected: ObjectId, new_val: ObjectId) ?ObjectId {
+        return @cmpxchgStrong(ObjectId, &self.flattened_raw, expected, new_val, .acq_rel, .acquire);
+    }
 };
 
-/// Sentinel for `MergeAttrsObject.flattened` meaning "not yet flattened".
+/// Sentinel for `MergeAttrsObject.flattened_raw` meaning "not yet flattened".
 pub const no_flattened_attrs: ObjectId = std.math.maxInt(ObjectId);
 
 /// Only layer `a // b` when `a` is at least this large — small merges
@@ -360,54 +417,122 @@ const merge_layer_min_size: u32 = 32;
 /// at most this many overlays and each flatten merges a bounded chain.
 const merge_flatten_depth: u16 = 8;
 
-pub const Object = union(enum) {
-    list: ValueRange,
+/// 32-byte heap object slot (2 per 64-byte cache line, 128 per 4 KB page).
+/// Every arm carries its immutable `ObjectTag` at byte 0 (for `.thunk`, byte 0
+/// of `Future.raw`). `Object.tag()` reads byte 0 via a monotonic 64-bit load
+/// so concurrent thunk `Future` atomics stay TSan-clean at zero runtime cost.
+pub const Object = extern union {
+    raw: extern struct {
+        header: u64,
+        words: [3]u64,
+    },
+    list: ListSlot,
     attrs: AttrsObject,
     merge_attrs: MergeAttrsObject,
-    closure: ClosureObject,
-    builtin_closure: BuiltinClosureObject,
+    closure: ClosureSlot,
+    builtin_closure: BuiltinClosureSlot,
     thunk: Thunk,
-    context_string: ContextStringObject,
-    /// Heap-boxed full-range i64 for values that don't fit Value's
-    /// 48-bit inline int payload. See `runtime/int.zig`.
-    boxed_int: i64,
-    partial_app: PartialAppObject,
-    /// GC-able string text (`Value.heap_string`): bytes in the heap's
-    /// byte store instead of the immortal intern table. A GC leaf — no
-    /// outgoing Value edges; sweep returns the byte range. Equality and
-    /// ordering are byte-wise at the VM layer; the text is NOT id-keyed,
-    /// so it must be interned before use as an attr name or any other
-    /// id-compared role.
+    context_string: ContextStringSlot,
+    boxed_int: BoxedIntSlot,
+    partial_app: PartialAppSlot,
     heap_string: HeapStringObject,
-    /// Short GC-able string text stored inline in the slot (same
-    /// `Value.heap_string` kind at the VM layer — `getHeapString`
-    /// dispatches on the union arm). A GC leaf owning no ranges.
     heap_string_inline: InlineStringObject,
-};
 
-comptime {
-    // The inline-string arm must ride the union's existing size (set by
-    // the largest prior arm); growing every object to fit it would tax
-    // all allocation for a short-string optimization.
-    const Probe = union(enum) { a: Thunk, b: AttrsObject, c: MergeAttrsObject, d: PartialAppObject };
-    std.debug.assert(@sizeOf(Object) == @sizeOf(Probe));
-}
+    pub inline fn zero() Object {
+        var obj: Object = undefined;
+        @memset(std.mem.asBytes(&obj), 0);
+        return obj;
+    }
+
+    pub inline fn tag(self: *const Object) ObjectTag {
+        return @enumFromInt(@as(u8, @truncate(@atomicLoad(u64, &self.raw.header, .monotonic))));
+    }
+
+    pub inline fn isThunk(self: *const Object) bool {
+        return self.tag() == .thunk;
+    }
+
+    pub inline fn initList(range: ValueRange) Object {
+        var obj = Object.zero();
+        obj.list = .{ .range = range };
+        return obj;
+    }
+
+    pub inline fn initAttrs(range: AttrRange, positions: AttrPositions) Object {
+        var obj = Object.zero();
+        obj.attrs = AttrsObject.init(range, positions);
+        return obj;
+    }
+
+    pub inline fn initMergeAttrs(base: ObjectId, overlay: ObjectId, depth: u16) Object {
+        var obj = Object.zero();
+        obj.merge_attrs = .{ .depth = depth, .base = base, .overlay = overlay, .flattened_raw = no_flattened_attrs };
+        return obj;
+    }
+
+    pub inline fn initClosure(chunk_id: ChunkId, upvalues: ValueRange) Object {
+        var obj = Object.zero();
+        obj.closure = .{ .chunk_id = chunk_id, .upvalues = upvalues };
+        return obj;
+    }
+
+    pub inline fn initBuiltinClosure(builtin_id: u16, args: ValueRange) Object {
+        var obj = Object.zero();
+        obj.builtin_closure = .{ .builtin_id = builtin_id, .args = args };
+        return obj;
+    }
+
+    pub inline fn initThunk(thunk: Thunk) Object {
+        std.debug.assert(@as(u8, @truncate(thunk.future.raw)) == @intFromEnum(ObjectTag.thunk));
+        return .{ .thunk = thunk };
+    }
+
+    pub inline fn initContextString(text: InternId, context: AttrRange) Object {
+        var obj = Object.zero();
+        obj.context_string = .{ .text = text, .context = context };
+        return obj;
+    }
+
+    pub inline fn initBoxedInt(value: i64) Object {
+        var obj = Object.zero();
+        obj.boxed_int = .{ .value = value };
+        return obj;
+    }
+
+    pub inline fn initPartialApp(func: Value, args: ValueRange) Object {
+        var obj = Object.zero();
+        obj.partial_app = .{ .args = args, .func = func };
+        return obj;
+    }
+
+    pub inline fn initHeapString(bytes: ByteRange, text_len: u32) Object {
+        var obj = Object.zero();
+        obj.heap_string = .{ .text_len = text_len, .bytes = bytes };
+        return obj;
+    }
+
+    pub inline fn initInlineString(inline_str: InlineStringObject) Object {
+        var obj = Object.zero();
+        obj.heap_string_inline = inline_str;
+        return obj;
+    }
+};
 
 /// `bytes.len` is the size-class-padded allocation (`byteAllocSize`) so
 /// churn recycles exact-fit instead of shredding the free pool with split
 /// remainders; `text_len` is the string's real length within it.
-pub const HeapStringObject = struct {
-    bytes: ByteRange,
+pub const HeapStringObject = extern struct {
+    tag: ObjectTag = .heap_string,
+    _pad: [3]u8 = @splat(0),
     text_len: u32,
+    bytes: ByteRange,
 };
 
-/// Text short enough to live INSIDE the object slot: no byte-range
-/// reserve, no size-class, no free-list traffic — allocation is one slot,
-/// sweep is one slot. Sized to the union's existing arm budget (asserted
-/// below the union) so it costs nothing; number formatting and other
-/// short derived text land here.
-pub const InlineStringObject = struct {
+/// Text short enough to live INSIDE the 32-byte object slot: byte 0 is the
+/// object tag, byte 1 is `len`, and bytes 2..31 hold up to 30 UTF-8 bytes.
+pub const InlineStringObject = extern struct {
     pub const capacity = 30;
+    tag: ObjectTag = .heap_string_inline,
     len: u8,
     text: [capacity]u8,
 
@@ -968,12 +1093,13 @@ pub const ObjectHeap = struct {
     /// process-local pointer. The copy is owned by the attrset like any
     /// dynamically built positions.
     pub fn internalizeAttrPositions(self: *ObjectHeap, attrs: *AttrsObject) !void {
-        if (!attrs.positions.isBorrowed()) return;
-        const len = attrs.positions.len;
-        const src = attrs.positions.storage.borrowed[0..len];
+        const pos = attrs.attrPositions();
+        if (!pos.isBorrowed()) return;
+        const len = pos.len;
+        const src = pos.storage.borrowed[0..len];
         const range = try self.reserveAttrPositionsLocal(len);
         @memcpy(self.attr_positions.sliceMut(range), src);
-        attrs.positions = AttrPositions.fromRange(range);
+        attrs.setPositions(AttrPositions.fromRange(range));
     }
 
     /// Image save (world stopped): hand every reserved-but-unfilled object
@@ -1250,7 +1376,7 @@ pub const ObjectHeap = struct {
     /// Nominal reuse (runtime/incremental.zig `Naming`): name the object
     /// about to be built from `code`, `values` and `extra`, and return the
     /// previous revision's identical object if there is one (still a `tag`).
-    inline fn reuseNamed(self: *ObjectHeap, code: u64, values: []const Value, extra: u64, tag: std.meta.Tag(Object), name_out: *u64, sig_out: *u64) ?ObjectId {
+    inline fn reuseNamed(self: *ObjectHeap, code: u64, values: []const Value, extra: u64, tag: ObjectTag, name_out: *u64, sig_out: *u64) ?ObjectId {
         const inc = self.incremental.?;
         const name = self.incNaming().next(code);
         name_out.* = name;
@@ -1258,7 +1384,7 @@ pub const ObjectHeap = struct {
         const sig = incremental.signature(code, values, extra);
         sig_out.* = sig;
         const id = inc.lookup(name, sig) orelse return null;
-        if (std.meta.activeTag(self.objects.get(id).*) != tag) return null;
+        if (self.objects.get(id).tag() != tag) return null;
         _ = inc.reused.fetchAdd(1, .monotonic);
         return id;
     }
@@ -1277,7 +1403,7 @@ pub const ObjectHeap = struct {
         const sig = incremental.signature(code, values, extra);
         sig_out.* = sig;
         const id = inc.lookupName(name) orelse return .fresh;
-        if (self.objects.get(id).* != .thunk) return .fresh;
+        if (self.objects.get(id).tag() != .thunk) return .fresh;
         if (inc.sigs[id] == sig) {
             _ = inc.reused.fetchAdd(1, .monotonic);
             return .{ .old = id };
@@ -1298,13 +1424,12 @@ pub const ObjectHeap = struct {
         const inc = self.incremental.?;
         const t = &self.objects.getMut(id).thunk;
         if (t.targetKind() != new.targetKind()) return false;
-        const raw = t.future.state.load(.acquire);
-        if (raw == future_mod.poisoned_state) return false;
+        const raw = t.future.loadRaw(.acquire);
+        if (future_mod.isPoisonedRaw(raw)) return false;
         switch (@as(future_mod.FutureState, @enumFromInt(future_mod.stateFieldRaw(raw)))) {
             .unresolved => {
                 // Take the slot (a racing force parks until the reset).
-                const busy = (raw & ~future_mod.state_field_mask) | @intFromEnum(future_mod.FutureState.evaluating);
-                if (t.future.state.cmpxchgStrong(raw, busy, .acquire, .monotonic) != null) return false;
+                if (!t.future.tryClaimExpected(raw, future_mod.invalid_claimer)) return false;
                 self.gcReleaseThunkSpill(t);
                 t.payload = new.payload;
                 self.gcRecordTargetEdges(id, t.targetKind(), &t.payload.target);
@@ -1370,7 +1495,7 @@ pub const ObjectHeap = struct {
     /// A named thunk with an inline target (closure, pass-through, attribute
     /// access): reused, updated in place, or added.
     pub inline fn addNamedThunk(self: *ObjectHeap, thunk: Thunk, code: u64, values: []const Value, extra: u64) !ObjectId {
-        if (self.incremental == null) return self.add(.{ .thunk = thunk });
+        if (self.incremental == null) return self.add(Object.initThunk(thunk));
         return self.addNamedThunkIncremental(thunk, code, values, extra);
     }
 
@@ -1382,7 +1507,7 @@ pub const ObjectHeap = struct {
             .update => |id| if (self.installUpdate(id, thunk, sig)) return id,
             .fresh => {},
         }
-        return self.noteNamedThunk(try self.add(.{ .thunk = thunk }), name, sig);
+        return self.noteNamedThunk(try self.add(Object.initThunk(thunk)), name, sig);
     }
 
     pub const closure_thunk_code_tag: u64 = 6 << 40;
@@ -1407,17 +1532,15 @@ pub const ObjectHeap = struct {
         if (!inc.in_place.load(.acquire) or !self.incNaming().update) return null;
         const id = inc.lookupName(name) orelse return null;
         const object = self.objects.getMut(id);
-        if (object.* != .thunk) return null;
+        if (object.tag() != .thunk) return null;
         const t = &object.thunk;
         if (t.targetKind() != .pass_through) return null;
         if (incremental.Tables.testBit(inc.updated, id) or inc.reclaimed_unresolved.contains(id)) return null;
-        const raw = t.future.state.load(.acquire);
-        if (raw == future_mod.poisoned_state) return null;
-        const busy = (raw & ~future_mod.state_field_mask) | @intFromEnum(future_mod.FutureState.evaluating);
+        const raw = t.future.loadRaw(.acquire);
+        if (future_mod.isPoisonedRaw(raw)) return null;
         switch (@as(future_mod.FutureState, @enumFromInt(future_mod.stateFieldRaw(raw)))) {
             .unresolved => {
-                if (t.future.state.cmpxchgStrong(raw, busy, .acquire, .monotonic) != null) return null;
-                t.future.claimer.store(claimer, .release);
+                if (!t.future.tryClaimExpected(raw, claimer)) return null;
                 inc.reclaimed_unresolved.put(self.allocator, id, {}) catch {};
             },
             .resolved => {
@@ -1425,9 +1548,8 @@ pub const ObjectHeap = struct {
                 // Park the old value in the (unobservable) placeholder target,
                 // where the collector traces it, until `rebindCell`.
                 const old = t.payload.result;
-                if (t.future.state.cmpxchgStrong(raw, busy, .acquire, .monotonic) != null) return null;
+                if (!t.future.tryClaimExpected(raw, claimer)) return null;
                 t.payload = .{ .target = .{ .pass_through = old } };
-                t.future.claimer.store(claimer, .release);
             },
             else => return null,
         }
@@ -1541,9 +1663,10 @@ pub const ObjectHeap = struct {
     /// submitted once. `attrs_merge` layers are excluded: sweeping them
     /// would force a flatten on the demand path.
     pub fn trySiblingSweep(self: *ObjectHeap, id: ObjectId, min: u32, max: u32) bool {
-        switch (self.get(id).*) {
-            .attrs => |*a| {
-                if (a.range.len < min or a.range.len >= max) return false;
+        const obj = self.get(id);
+        switch (obj.tag()) {
+            .attrs => {
+                if (obj.attrs.range_len < min or obj.attrs.range_len >= max) return false;
                 const word, const mask = sweepFilterBit(id);
                 if (self.sweep_filter[word].load(.monotonic) & mask != 0) return false;
                 return self.sweep_filter[word].fetchOr(mask, .monotonic) & mask == 0;
@@ -1804,10 +1927,9 @@ pub const ObjectHeap = struct {
         const n = self.objects.count();
         while (id < n and shown < 8) : (id += 1) {
             if (!self.gcAllocBitSet(id)) continue;
-            const hs = switch (self.objects.get(id).*) {
-                .heap_string => |hs| hs,
-                else => continue,
-            };
+            const obj = self.objects.get(id);
+            if (obj.tag() != .heap_string) continue;
+            const hs = obj.heap_string;
             if (hs.bytes.len == 0) continue;
             const start: usize = ByteStore.globalIdOf(hs.bytes.segment, hs.bytes.offset);
             const end: usize = @min(start + hs.bytes.len, high_water);
@@ -2084,7 +2206,7 @@ pub const ObjectHeap = struct {
             .offset = pending.range.offset,
             .len = actual,
         };
-        return self.commitObjectSlot(object, .{ .attrs = .{ .range = trimmed } });
+        return self.commitObjectSlot(object, Object.initAttrs(trimmed, .none));
     }
 
     fn reserveAttrsLocal(self: *ObjectHeap, n: u32) !AttrRange {
@@ -2150,13 +2272,13 @@ pub const ObjectHeap = struct {
     }
 
     fn noteObjectCreated(self: *ObjectHeap, id: ObjectId, object: Object) void {
-        if (object == .thunk) self.currentLocal().thunks_created += 1;
+        if (object.tag() == .thunk) self.currentLocal().thunks_created += 1;
         // `-Dprof-main` creation-context probe: tag the thunk with whether
         // it was created on the demand chain (vs. inside speculative work).
         // Post-fill, pre-publish — no reader can observe the slot yet.
         if (comptime prof_census_enabled) {
-            if (object == .thunk)
-                self.objects.getMut(id).thunk.created_demand = !self.currentLocal().spec_ctx;
+            if (object.tag() == .thunk)
+                self.objects.getMut(id).thunk.prof.created_demand = !self.currentLocal().spec_ctx;
         }
     }
 
@@ -2306,7 +2428,7 @@ pub const ObjectHeap = struct {
         if (self.collection.collect_enabled and id >= self.gcSweepFloor() and !self.gcAllocBitSet(id)) {
             // Reuse is off in the detector, so the slot still holds its real
             // payload — print the kind so we know which root is missing.
-            std.debug.print("GC use-after-free: object {d} (kind={s}) read after sweep\n", .{ id, @tagName(self.objects.get(id).*) });
+            std.debug.print("GC use-after-free: object {d} (kind={s}) read after sweep\n", .{ id, @tagName(self.objects.get(id).tag()) });
             self.gcDumpDeadObjectContext(id);
             @panic("gc use-after-free");
         }
@@ -2334,19 +2456,20 @@ pub const ObjectHeap = struct {
         const n = self.objects.count();
         while (id < n and shown < 12) : (id += 1) {
             if (id >= self.gcSweepFloor() and !self.gcAllocBitSet(id)) continue; // dead parents don't constrain
-            const referred = switch (self.objects.get(id).*) {
-                .list => |r| rangeHasId(self.values.slice(r), dead),
-                .closure => |c| rangeHasId(self.values.slice(c.upvalues), dead),
-                .builtin_closure => |c| rangeHasId(self.values.slice(c.args), dead),
-                .partial_app => |p| (gcHeapId(p.func) orelse std.math.maxInt(ObjectId)) == dead or
-                    rangeHasId(self.values.slice(p.args), dead),
-                .attrs => |a| blk: {
-                    for (self.attrs.slice(a.range)) |v|
+            const obj = self.objects.get(id);
+            const referred = switch (obj.tag()) {
+                .list => rangeHasId(self.values.slice(obj.list.range), dead),
+                .closure => rangeHasId(self.values.slice(obj.closure.upvalues), dead),
+                .builtin_closure => rangeHasId(self.values.slice(obj.builtin_closure.args), dead),
+                .partial_app => (gcHeapId(obj.partial_app.func) orelse std.math.maxInt(ObjectId)) == dead or
+                    rangeHasId(self.values.slice(obj.partial_app.args), dead),
+                .attrs => blk: {
+                    for (self.attrs.slice(obj.attrs.attrRange())) |v|
                         if ((gcHeapId(v) orelse std.math.maxInt(ObjectId)) == dead) break :blk true;
                     break :blk false;
                 },
-                .thunk => |t| future_mod.stateFieldRaw(t.future.state.load(.monotonic)) == 2 and // resolved
-                    (gcHeapId(.{ .bits = t.payload.result.bits }) orelse std.math.maxInt(ObjectId)) == dead,
+                .thunk => future_mod.stateFieldRaw(obj.thunk.future.loadRaw(.monotonic)) == 2 and // resolved
+                    (gcHeapId(.{ .bits = obj.thunk.payload.result.bits }) orelse std.math.maxInt(ObjectId)) == dead,
                 else => false,
             };
             if (referred) {
@@ -2357,7 +2480,7 @@ pub const ObjectHeap = struct {
                 };
                 std.debug.print("  referrer {d} kind={s} gen={s} {s}-arming\n", .{
                     id,
-                    @tagName(self.objects.get(id).*),
+                    @tagName(obj.tag()),
                     if (old) "OLD" else "YOUNG",
                     if (id < self.collection.track_from) "PRE" else "POST",
                 });
@@ -2658,8 +2781,9 @@ pub const ObjectHeap = struct {
     }
 
     pub fn getList(self: *const ObjectHeap, id: ObjectId) ![]const Value {
-        return switch (self.get(id).*) {
-            .list => |*range| self.values.slice(range.*),
+        const obj = self.get(id);
+        return switch (obj.tag()) {
+            .list => self.values.slice(obj.list.range),
             else => error.InvalidObjectType,
         };
     }
@@ -2679,12 +2803,10 @@ pub const ObjectHeap = struct {
     /// memoized heap object; callers that only need one name should use
     /// `getAttrValueOpt` to keep the operation read-only.
     pub fn materializeAttrs(self: *ObjectHeap, id: ObjectId) !AttrsView {
-        // Pointer captures here and below: a by-value union read would
-        // memcpy the whole arm storage, racing the atomic `flattened`
-        // memoization CAS embedded in live merge nodes.
-        return switch (self.get(id).*) {
-            .attrs => |*a| self.attrsViewOf(a.range),
-            .merge_attrs => self.attrsViewOf(self.get(try self.flattenMerge(id)).attrs.range),
+        const obj = self.get(id);
+        return switch (obj.tag()) {
+            .attrs => self.attrsViewOf(obj.attrs.attrRange()),
+            .merge_attrs => self.attrsViewOf(self.get(try self.flattenMerge(id)).attrs.attrRange()),
             else => error.InvalidObjectType,
         };
     }
@@ -2702,16 +2824,18 @@ pub const ObjectHeap = struct {
     }
 
     /// Right-biased attr lookup returning null for a missing key. Walks a
-    /// `attrs_merge` chain overlay-first without flattening (read-only, so
+    /// `merge_attrs` chain overlay-first without flattening (read-only, so
     /// it stays const and feeds the hot inline cache). Once a node has
     /// been flattened it delegates to the flat object's binary search.
     pub fn getAttrValueOpt(self: *const ObjectHeap, id: ObjectId, name: InternId) anyerror!?Value {
-        return switch (self.get(id).*) {
-            .attrs => |*a| binarySearchAttr(self.attrsViewOf(a.range), name),
-            .merge_attrs => |*m| {
-                const flat = m.flattened.load(.acquire);
+        const obj = self.get(id);
+        return switch (obj.tag()) {
+            .attrs => binarySearchAttr(self.attrsViewOf(obj.attrs.attrRange()), name),
+            .merge_attrs => {
+                const m = &obj.merge_attrs;
+                const flat = m.loadFlattened(.acquire);
                 if (flat != no_flattened_attrs) {
-                    return binarySearchAttr(self.attrsViewOf(self.get(flat).attrs.range), name);
+                    return binarySearchAttr(self.attrsViewOf(self.get(flat).attrs.attrRange()), name);
                 }
                 if (try self.getAttrValueOpt(m.overlay, name)) |v| return v;
                 return self.getAttrValueOpt(m.base, name);
@@ -2731,44 +2855,38 @@ pub const ObjectHeap = struct {
     }
 
     pub fn getAttrPos(self: *const ObjectHeap, id: ObjectId, name: InternId) ?SourcePos {
-        return switch (self.get(id).*) {
-            .attrs => |*a| if (a.positions.len == 0) null else findAttrPos(self.attrPositionsEntries(a.positions), name),
-            // `//` is right-biased; report the overlay's position if it
-            // defines the name, else the base's. Walks the chain rather
-            // than flattening (flattening drops positions).
-            .merge_attrs => |*m| if (self.attrContains(m.overlay, name))
-                self.getAttrPos(m.overlay, name)
+        const obj = self.get(id);
+        return switch (obj.tag()) {
+            .attrs => if (obj.attrs.pos_len == 0) null else findAttrPos(self.attrPositionsEntries(obj.attrs.attrPositions()), name),
+            .merge_attrs => if (self.attrContains(obj.merge_attrs.overlay, name))
+                self.getAttrPos(obj.merge_attrs.overlay, name)
             else
-                self.getAttrPos(m.base, name),
+                self.getAttrPos(obj.merge_attrs.base, name),
             else => null,
         };
     }
 
     fn attrContains(self: *const ObjectHeap, id: ObjectId, name: InternId) bool {
-        return switch (self.get(id).*) {
-            .attrs => |*a| binarySearchAttrIndex(self.attrs.sliceSecond(a.range), name) != null,
-            .merge_attrs => |*m| self.attrContains(m.overlay, name) or self.attrContains(m.base, name),
+        const obj = self.get(id);
+        return switch (obj.tag()) {
+            .attrs => binarySearchAttrIndex(self.attrs.sliceSecond(obj.attrs.attrRange()), name) != null,
+            .merge_attrs => self.attrContains(obj.merge_attrs.overlay, name) or self.attrContains(obj.merge_attrs.base, name),
             else => false,
         };
     }
 
     /// `left // right` as a (possibly layered) attrset. Large left
-    /// operands are wrapped in a `attrs_merge` node instead of copied;
+    /// operands are wrapped in a `merge_attrs` node instead of copied;
     /// small ones and over-deep chains fall back to the eager flat merge.
     pub fn mergeAttrsLayered(self: *ObjectHeap, left_id: ObjectId, right_id: ObjectId) !ObjectId {
-        // `{} // x = x` / `x // {} = x`: an empty operand contributes nothing
-        // to the right-biased merge, so return the other id instead of
-        // building a merge node or copying. An empty attrset is always a
-        // plain `.attrs` of range.len 0 (merges of non-empties are never
-        // empty). `{} // x` in the module fixpoint is common — see census.
         const l = self.get(left_id);
-        if (l.* == .attrs and l.attrs.range.len == 0) return right_id;
+        if (l.tag() == .attrs and l.attrs.range_len == 0) return right_id;
         const r = self.get(right_id);
-        if (r.* == .attrs and r.attrs.range.len == 0) return left_id;
+        if (r.tag() == .attrs and r.attrs.range_len == 0) return left_id;
 
-        const next_depth: u16 = switch (l.*) {
-            .attrs => |*a| if (a.range.len < merge_layer_min_size) 0 else 1,
-            .merge_attrs => |*m| if (m.depth + 1 > merge_flatten_depth) 0 else m.depth + 1,
+        const next_depth: u16 = switch (l.tag()) {
+            .attrs => if (l.attrs.range_len < merge_layer_min_size) 0 else 1,
+            .merge_attrs => if (l.merge_attrs.depth + 1 > merge_flatten_depth) 0 else l.merge_attrs.depth + 1,
             else => 0,
         };
         if (next_depth == 0) return self.addMergedAttrs(left_id, right_id);
@@ -2778,22 +2896,14 @@ pub const ObjectHeap = struct {
             const extra = (@as(u64, left_id) << 32) | right_id;
             if (self.reuseNamed(merge_attrs_code_tag, &.{}, extra, .merge_attrs, &name, &sig)) |old| return old;
         }
-        const id = try self.add(.{ .merge_attrs = .{
-            .base = left_id,
-            .overlay = right_id,
-            .depth = next_depth,
-            .flattened = .init(no_flattened_attrs),
-        } });
+        const id = try self.add(Object.initMergeAttrs(left_id, right_id, next_depth));
         return self.noteNamed(id, name, sig);
     }
 
-    /// Materialize (memoized) a `attrs_merge` chain into a flat attrs
-    /// object and return its id. Collects the whole chain's leaves in
-    /// precedence order and does ONE k-way right-biased merge — avoiding
-    /// the O(depth·N) intermediate attrs objects a recursive pairwise
-    /// flatten would allocate.
+    /// Materialize (memoized) a `merge_attrs` chain into a flat attrs
+    /// object and return its id.
     fn flattenMerge(self: *ObjectHeap, id: ObjectId) anyerror!ObjectId {
-        const cached = self.getMut(id).merge_attrs.flattened.load(.acquire);
+        const cached = self.getMut(id).merge_attrs.loadFlattened(.acquire);
         if (cached != no_flattened_attrs) return cached;
 
         var leaves: std.ArrayListUnmanaged(ObjectId) = .empty;
@@ -2801,21 +2911,18 @@ pub const ObjectHeap = struct {
         try self.collectMergeLeaves(id, &leaves);
         const flat = try self.kwayMergeLeaves(leaves.items);
 
-        const prev = self.getMut(id).merge_attrs.flattened.cmpxchgStrong(no_flattened_attrs, flat, .acq_rel, .acquire);
-        // old→young barrier: the (possibly old) merge node now points at its
-        // flattened attrs object. Only the CAS winner installed the edge.
+        const prev = self.getMut(id).merge_attrs.cmpxchgFlattened(no_flattened_attrs, flat);
         if (prev == null) self.gcRecordEdge(id, Value.attrs(flat));
         return prev orelse flat;
     }
 
-    /// Append the plain-attrs leaves of a `attrs_merge` subtree to `out`
-    /// in left-to-right (oldest-base → newest-overlay) precedence order.
-    /// An already-flattened node contributes its cached flat leaf.
     fn collectMergeLeaves(self: *ObjectHeap, id: ObjectId, out: *std.ArrayListUnmanaged(ObjectId)) anyerror!void {
-        switch (self.get(id).*) {
+        const obj = self.get(id);
+        switch (obj.tag()) {
             .attrs => try out.append(self.allocator, id),
-            .merge_attrs => |*m| {
-                const f = m.flattened.load(.acquire);
+            .merge_attrs => {
+                const m = &obj.merge_attrs;
+                const f = m.loadFlattened(.acquire);
                 if (f != no_flattened_attrs) {
                     try out.append(self.allocator, f);
                     return;
@@ -2859,7 +2966,7 @@ pub const ObjectHeap = struct {
 
         var cap: u32 = 0;
         for (leaves, 0..) |leaf, i| {
-            const view = self.attrsViewOf(self.get(leaf).attrs.range);
+            const view = self.attrsViewOf(self.get(leaf).attrs.attrRange());
             name_slices[i] = view.names;
             value_slices[i] = view.values;
             cursors[i] = 0;
@@ -2935,65 +3042,66 @@ pub const ObjectHeap = struct {
         self.releaseAttrsTail(reserved, @intCast(out));
         if (out == 0) if (self.empty_attrs_id) |id| return id;
         const range: AttrRange = .{ .segment = reserved.segment, .offset = reserved.offset, .len = @intCast(out) };
-        return self.add(.{ .attrs = .{ .range = range } });
+        return self.add(Object.initAttrs(range, .none));
     }
 
     pub fn getClosure(self: *const ObjectHeap, id: ObjectId) !Closure {
-        return switch (self.get(id).*) {
-            .closure => |*closure| .{
-                .chunk_id = closure.chunk_id,
-                .upvalues = self.values.slice(closure.upvalues),
+        const obj = self.get(id);
+        return switch (obj.tag()) {
+            .closure => .{
+                .chunk_id = obj.closure.chunk_id,
+                .upvalues = self.values.slice(obj.closure.upvalues),
             },
             else => error.InvalidObjectType,
         };
     }
 
     pub fn getBuiltinClosure(self: *const ObjectHeap, id: ObjectId) !BuiltinClosure {
-        return switch (self.get(id).*) {
-            .builtin_closure => |*closure| .{
-                .builtin_id = closure.builtin_id,
-                .args = self.values.slice(closure.args),
+        const obj = self.get(id);
+        return switch (obj.tag()) {
+            .builtin_closure => .{
+                .builtin_id = obj.builtin_closure.builtin_id,
+                .args = self.values.slice(obj.builtin_closure.args),
             },
             else => error.InvalidObjectType,
         };
     }
 
     pub fn getPartialApp(self: *const ObjectHeap, id: ObjectId) !PartialApp {
-        return switch (self.get(id).*) {
-            .partial_app => |*pa| .{
-                .func = pa.func,
-                .args = self.values.slice(pa.args),
+        const obj = self.get(id);
+        return switch (obj.tag()) {
+            .partial_app => .{
+                .func = obj.partial_app.func,
+                .args = self.values.slice(obj.partial_app.args),
             },
             else => error.InvalidObjectType,
         };
     }
 
     pub fn getContextString(self: *const ObjectHeap, id: ObjectId) !ContextString {
-        return switch (self.get(id).*) {
-            .context_string => |*string| .{
-                .text = string.text,
-                .context = self.attrsViewOf(string.context),
+        const obj = self.get(id);
+        return switch (obj.tag()) {
+            .context_string => .{
+                .text = obj.context_string.text,
+                .context = self.attrsViewOf(obj.context_string.context),
             },
             else => error.InvalidObjectType,
         };
     }
 
     pub fn getThunk(self: *ObjectHeap, id: ObjectId) !*Thunk {
-        return switch (self.getMut(id).*) {
-            .thunk => |*thunk| thunk,
+        const obj = self.getMut(id);
+        return switch (obj.tag()) {
+            .thunk => &obj.thunk,
             else => error.InvalidObjectType,
         };
     }
 
-    /// Skip the tagged-union dispatch when the caller has already
-    /// observed `Value.discriminant == .thunk` and can therefore prove
-    /// the object slot is a thunk. Address the union payload directly: a
-    /// safety-mode `.thunk` projection emits a wide tag-check load which can
-    /// overlap the thunk's independently updated atomic fields. The payload of
-    /// every Zig union starts at the union address; the caller supplies the
-    /// otherwise-generated tag proof.
+    /// Skip the tag check when the caller has already observed `Value.isThunk()`
+    /// and can therefore prove the object slot is a thunk. `Object.thunk` lives
+    /// at offset 0 of the 32-byte `extern union`.
     pub fn getThunkAssumeValid(self: *ObjectHeap, id: ObjectId) *Thunk {
-        return @ptrCast(@alignCast(self.getMut(id)));
+        return &self.getMut(id).thunk;
     }
 
     pub fn addList(self: *ObjectHeap, items: []const Value) !ObjectId {
@@ -3005,16 +3113,11 @@ pub const ObjectHeap = struct {
         errdefer self.abortObjectSlot(pending);
         const range = try self.reserveValuesLocal(@intCast(items.len));
         @memcpy(self.values.sliceMut(range), items);
-        return self.noteNamed(self.commitObjectSlot(pending, .{ .list = range }), name, sig);
+        return self.noteNamed(self.commitObjectSlot(pending, Object.initList(range)), name, sig);
     }
 
     pub fn addConcatenatedLists(self: *ObjectHeap, left_id: ObjectId, right_id: ObjectId) !ObjectId {
         const left = try self.getList(left_id);
-        // `[] ++ x = x` / `x ++ [] = x`: skip allocating a fresh range and
-        // copying (the empty operand contributes nothing). `x ++ []` in
-        // particular avoided copying all of `x`. Lists are immutable, so
-        // returning an operand's id is safe. (A large share of single-use
-        // `++` intermediates have a literal `[]` operand — see struct-census.)
         if (left.len == 0) return right_id;
         const right = try self.getList(right_id);
         if (right.len == 0) return left_id;
@@ -3032,13 +3135,9 @@ pub const ObjectHeap = struct {
         const dst = self.values.sliceMut(range);
         @memcpy(dst[0..left.len], left);
         @memcpy(dst[left.len..], right);
-        return self.noteNamed(self.commitObjectSlot(pending, .{ .list = range }), name, sig);
+        return self.noteNamed(self.commitObjectSlot(pending, Object.initList(range)), name, sig);
     }
 
-    /// Concatenate already-validated list Values directly into one heap
-    /// range. Unlike staging through an ArrayList and then `addList`, every
-    /// element is copied exactly once. Empty inputs are identities; if only
-    /// one input is non-empty its immutable list object is reused.
     pub fn addConcatenatedListValues(self: *ObjectHeap, lists: []const Value) !ObjectId {
         if (lists.len == 0) return self.addList(&.{});
 
@@ -3071,13 +3170,11 @@ pub const ObjectHeap = struct {
         const dst = self.values.sliceMut(range);
         var out: usize = 0;
         for (lists) |list| {
-            // Re-fetch after reserving: heap storage may have grown or reused
-            // a range, while the operand objects remain rooted by the caller.
             const items = try self.getList(list.asObjectId());
             @memcpy(dst[out..][0..items.len], items);
             out += items.len;
         }
-        return self.noteNamed(self.commitObjectSlot(pending, .{ .list = range }), name, sig);
+        return self.noteNamed(self.commitObjectSlot(pending, Object.initList(range)), name, sig);
     }
 
     fn attrEntriesDigest(entries: []const AttrEntry) u64 {
@@ -3098,14 +3195,9 @@ pub const ObjectHeap = struct {
         const pending = try self.beginObjectSlot();
         errdefer self.abortObjectSlot(pending);
         const range = try self.prepareAttrsRange(entries);
-        return self.noteNamed(self.commitObjectSlot(pending, .{ .attrs = .{ .range = range } }), name, sig);
+        return self.noteNamed(self.commitObjectSlot(pending, Object.initAttrs(range, .none)), name, sig);
     }
 
-    /// Same as `addAttrs` but the caller guarantees `entries` is already
-    /// sorted by `name` and contains no duplicates. Skips the sort and
-    /// duplicate-check that `prepareAttrsRange` runs on unsorted input.
-    /// Use this from merge-walk style builders (`mergeAttrs`,
-    /// `intersectAttrs`) whose output is sorted+unique by construction.
     pub fn addAttrsSorted(self: *ObjectHeap, entries: []const AttrEntry) !ObjectId {
         if (entries.len == 0) if (self.empty_attrs_id) |id| return id;
         var name: u64 = 0;
@@ -3116,7 +3208,7 @@ pub const ObjectHeap = struct {
         const pending = try self.beginObjectSlot();
         errdefer self.abortObjectSlot(pending);
         const range = try self.appendAttrEntries(entries);
-        return self.noteNamed(self.commitObjectSlot(pending, .{ .attrs = .{ .range = range } }), name, sig);
+        return self.noteNamed(self.commitObjectSlot(pending, Object.initAttrs(range, .none)), name, sig);
     }
 
     /// Allocate + sort + dedup an AttrRange without wrapping it in an
@@ -3152,7 +3244,7 @@ pub const ObjectHeap = struct {
         const pos_range = try self.appendAttrPositions(positions);
         errdefer self.releaseAttrPositions(pos_range);
         self.sortAttrPositions(pos_range);
-        return self.noteNamed(self.commitObjectSlot(pending, .{ .attrs = .{ .range = range, .positions = AttrPositions.fromRange(pos_range) } }), name, sig);
+        return self.noteNamed(self.commitObjectSlot(pending, Object.initAttrs(range, AttrPositions.fromRange(pos_range))), name, sig);
     }
 
     /// AoS-input convenience for builders that accumulate temporary
@@ -3169,7 +3261,7 @@ pub const ObjectHeap = struct {
         const range = try self.appendAttrEntries(context);
         errdefer self.releaseAttrs(range);
         try self.sortAndDedupAttrs(range);
-        return self.noteNamed(self.commitObjectSlot(pending, .{ .context_string = .{ .text = text, .context = range } }), name, sig);
+        return self.noteNamed(self.commitObjectSlot(pending, Object.initContextString(text, range)), name, sig);
     }
 
     /// Publish a copy of an existing sorted view as a fresh attrset.
@@ -3194,7 +3286,7 @@ pub const ObjectHeap = struct {
         }
         errdefer self.releaseAttrs(range);
         try self.sortAndDedupAttrs(range);
-        return self.noteNamed(self.commitObjectSlot(pending, .{ .context_string = .{ .text = text, .context = range } }), name, sig);
+        return self.noteNamed(self.commitObjectSlot(pending, Object.initContextString(text, range)), name, sig);
     }
 
     pub fn addMergedAttrs(self: *ObjectHeap, left_id: ObjectId, right_id: ObjectId) !ObjectId {
@@ -3273,7 +3365,7 @@ pub const ObjectHeap = struct {
             self.abortObjectSlot(pending);
             return id;
         };
-        return self.noteNamed(self.commitObjectSlot(pending, .{ .attrs = .{ .range = range, .positions = AttrPositions.fromRange(positions) } }), name, sig);
+        return self.noteNamed(self.commitObjectSlot(pending, Object.initAttrs(range, AttrPositions.fromRange(positions))), name, sig);
     }
 
     pub fn addAttrsFromStackPairs(self: *ObjectHeap, pairs: []const Value) !ObjectId {
@@ -3309,7 +3401,7 @@ pub const ObjectHeap = struct {
             .unordered => try self.sortAndDedupAttrs(range),
         }
         std.debug.assert(positionsSortedByName(self.attrPositionsEntries(positions)));
-        return self.commitObjectSlot(pending, .{ .attrs = .{ .range = range, .positions = positions } });
+        return self.commitObjectSlot(pending, Object.initAttrs(range, positions));
     }
 
     /// `attrs_new_named_srt`: names are in ascending order with no duplicates.
@@ -3400,7 +3492,7 @@ pub const ObjectHeap = struct {
             try self.sortAndDedupAttrs(range);
         }
 
-        if (positions.len == 0) return self.commitObjectSlot(pending, .{ .attrs = .{ .range = range } });
+        if (positions.len == 0) return self.commitObjectSlot(pending, Object.initAttrs(range, .none));
 
         // Positions arrive pre-sorted by name: the only producer is the
         // compiler's `emitBuildAttrs`, which bakes them sorted. No
@@ -3408,7 +3500,7 @@ pub const ObjectHeap = struct {
         std.debug.assert(positionsSortedByName(positions));
         const pos_range = try self.appendAttrPositions(positions);
         errdefer self.releaseAttrPositions(pos_range);
-        return self.commitObjectSlot(pending, .{ .attrs = .{ .range = range, .positions = AttrPositions.fromRange(pos_range) } });
+        return self.commitObjectSlot(pending, Object.initAttrs(range, AttrPositions.fromRange(pos_range)));
     }
 
     fn attrNamesSortedUnique(names: []const InternId) bool {
@@ -3434,10 +3526,7 @@ pub const ObjectHeap = struct {
         const pending = try self.beginObjectSlot();
         errdefer self.abortObjectSlot(pending);
         const range = try self.appendValues(upvalues);
-        return self.noteNamed(self.commitObjectSlot(pending, .{ .closure = .{
-            .chunk_id = chunk_id,
-            .upvalues = range,
-        } }), name, sig);
+        return self.noteNamed(self.commitObjectSlot(pending, Object.initClosure(chunk_id, range)), name, sig);
     }
 
     pub inline fn addBuiltinClosure(self: *ObjectHeap, builtin_id: u16, args: []const Value) !ObjectId {
@@ -3456,14 +3545,11 @@ pub const ObjectHeap = struct {
         const pending = try self.beginObjectSlot();
         errdefer self.abortObjectSlot(pending);
         const range = try self.appendValues(args);
-        return self.commitObjectSlot(pending, .{ .builtin_closure = .{
-            .builtin_id = builtin_id,
-            .args = range,
-        } });
+        return self.commitObjectSlot(pending, Object.initBuiltinClosure(builtin_id, range));
     }
 
     pub fn addThunk(self: *ObjectHeap, thunk: Thunk) !ObjectId {
-        return self.add(.{ .thunk = thunk });
+        return self.add(Object.initThunk(thunk));
     }
 
     /// Build a partial-application object from `func` (an arity>1 closure
@@ -3484,14 +3570,11 @@ pub const ObjectHeap = struct {
         const pending = try self.beginObjectSlot();
         errdefer self.abortObjectSlot(pending);
         const range = try self.appendValues(args);
-        return self.commitObjectSlot(pending, .{ .partial_app = .{
-            .func = func,
-            .args = range,
-        } });
+        return self.commitObjectSlot(pending, Object.initPartialApp(func, range));
     }
 
     pub fn addBoxedInt(self: *ObjectHeap, v: i64) !ObjectId {
-        return self.add(.{ .boxed_int = v });
+        return self.add(Object.initBoxedInt(v));
     }
 
     /// Copy `text` into the GC-able byte store and wrap it in a
@@ -3502,10 +3585,7 @@ pub const ObjectHeap = struct {
     }
 
     /// `addHeapString` over pre-sliced parts (concat results), copied
-    /// directly into the byte store — no temp assembly buffer. Parts may
-    /// themselves borrow heap-string bytes: byte-store growth never moves
-    /// existing segments and allocation is not a GC safepoint, so the
-    /// input slices stay valid throughout.
+    /// directly into the byte store — no temp assembly buffer.
     pub fn addHeapStringParts(self: *ObjectHeap, parts: []const []const u8, total: u32) !ObjectId {
         var sig: u64 = 0;
         if (self.incremental) |inc| {
@@ -3513,8 +3593,8 @@ pub const ObjectHeap = struct {
             for (parts) |s| h.update(s);
             sig = h.final() | 1;
             if (inc.lookupString(sig)) |id| {
-                const want: std.meta.Tag(Object) = if (total <= InlineStringObject.capacity) .heap_string_inline else .heap_string;
-                if (std.meta.activeTag(self.objects.get(id).*) == want) {
+                const want: ObjectTag = if (total <= InlineStringObject.capacity) .heap_string_inline else .heap_string;
+                if (self.objects.get(id).tag() == want) {
                     _ = inc.reused.fetchAdd(1, .monotonic);
                     return id;
                 }
@@ -3531,13 +3611,13 @@ pub const ObjectHeap = struct {
     fn addHeapStringPartsFresh(self: *ObjectHeap, parts: []const []const u8, total: u32) !ObjectId {
         // Short text lives inline in the slot: one allocation, no range.
         if (total <= InlineStringObject.capacity) {
-            var obj: InlineStringObject = .{ .len = @intCast(total), .text = undefined };
+            var obj: InlineStringObject = .{ .len = @intCast(total), .text = @splat(0) };
             var off: usize = 0;
             for (parts) |s| {
                 @memcpy(obj.text[off..][0..s.len], s);
                 off += s.len;
             }
-            return self.add(.{ .heap_string_inline = obj });
+            return self.add(Object.initInlineString(obj));
         }
         const pending = try self.beginObjectSlot();
         errdefer self.abortObjectSlot(pending);
@@ -3548,28 +3628,22 @@ pub const ObjectHeap = struct {
             @memcpy(dst[off..][0..s.len], s);
             off += s.len;
         }
-        return self.commitObjectSlot(pending, .{ .heap_string = .{ .bytes = range, .text_len = total } });
+        return self.commitObjectSlot(pending, Object.initHeapString(range, total));
     }
 
-    /// Borrow a heap string's bytes. Same lifetime contract as
-    /// `materializeAttrs`: valid while the owning value is rooted, and only
-    /// until the next GC safepoint — code that forces/allocates while
-    /// holding the slice must re-fetch (or copy/intern for retention).
     pub fn getHeapString(self: *const ObjectHeap, id: ObjectId) ![]const u8 {
-        // Inline text is sliced through the STORE pointer (stable
-        // addresses), never a by-value union copy — same contract as
-        // thunk inline upvalues.
         const obj = self.get(id);
-        return switch (obj.*) {
-            .heap_string => |hs| self.bytes.slice(hs.bytes)[0..hs.text_len],
+        return switch (obj.tag()) {
+            .heap_string => self.bytes.slice(obj.heap_string.bytes)[0..obj.heap_string.text_len],
             .heap_string_inline => obj.heap_string_inline.slice(),
             else => error.InvalidObjectType,
         };
     }
 
     pub fn getBoxedInt(self: *const ObjectHeap, id: ObjectId) !i64 {
-        return switch (self.get(id).*) {
-            .boxed_int => |*v| v.*,
+        const obj = self.get(id);
+        return switch (obj.tag()) {
+            .boxed_int => obj.boxed_int.value,
             else => error.InvalidObjectType,
         };
     }
@@ -3578,24 +3652,16 @@ pub const ObjectHeap = struct {
         return self.addBytecodeThunkKeyed(chunk_id, upvalues, 0);
     }
 
-    /// `addBytecodeThunk`, mixing `name_key` into the incremental nominal name
-    /// so keyed builders (like `mapAttrs`) don't shift sibling names when one
-    /// entry is inserted or removed.
     pub fn addBytecodeThunkKeyed(self: *ObjectHeap, chunk_id: ChunkId, upvalues: []const Value, name_key: u64) !ObjectId {
         if (self.incremental != null) return self.addBytecodeThunkNamed(chunk_id, upvalues, name_key);
-        // Inline-storage thunks (<= inline_capacity upvalues) need no
-        // `values`-store allocation — `initBytecode` copies them into the
-        // thunk. Only wider captures spill to a stable slice.
         if (upvalues.len <= BytecodeThunk.inline_capacity)
-            return self.add(.{ .thunk = Thunk.initBytecode(chunk_id, upvalues) });
+            return self.add(Object.initThunk(Thunk.initBytecode(chunk_id, upvalues)));
         const pending = try self.beginObjectSlot();
         errdefer self.abortObjectSlot(pending);
         const range = try self.appendValues(upvalues);
-        return self.commitObjectSlot(pending, .{ .thunk = Thunk.initBytecodeSpilled(chunk_id, @intCast(upvalues.len), range.segment, range.offset) });
+        return self.commitObjectSlot(pending, Object.initThunk(Thunk.initBytecodeSpilled(chunk_id, @intCast(upvalues.len), range.segment, range.offset)));
     }
 
-    /// `addBytecodeThunk` under incremental evaluation: named, reused, or
-    /// updated in place.
     fn addBytecodeThunkNamed(self: *ObjectHeap, chunk_id: ChunkId, upvalues: []const Value, name_key: u64) !ObjectId {
         var name: u64 = 0;
         var sig: u64 = 0;
@@ -3609,25 +3675,23 @@ pub const ObjectHeap = struct {
         if (upvalues.len <= BytecodeThunk.inline_capacity) {
             const t = Thunk.initBytecode(chunk_id, upvalues);
             if (update) |id| if (self.installUpdate(id, t, sig)) return id;
-            return self.noteNamedThunk(try self.add(.{ .thunk = t }), name, sig);
+            return self.noteNamedThunk(try self.add(Object.initThunk(t)), name, sig);
         }
         const range = try self.appendValues(upvalues);
         const t = Thunk.initBytecodeSpilled(chunk_id, @intCast(upvalues.len), range.segment, range.offset);
         if (update) |id| if (self.installUpdate(id, t, sig)) return id;
         const pending = try self.beginObjectSlot();
-        return self.noteNamedThunk(self.commitObjectSlot(pending, .{ .thunk = t }), name, sig);
+        return self.noteNamedThunk(self.commitObjectSlot(pending, Object.initThunk(t)), name, sig);
     }
 
-    /// A deferred-compile thunk (lazy per-attr compilation). Same inline
-    /// (<= inline_capacity) vs. spilled-slice storage split as `addBytecodeThunk`.
     pub fn addDeferredThunk(self: *ObjectHeap, deferred_id: u32, env: []const Value) !ObjectId {
         if (self.incremental == null) {
             if (env.len <= DeferredThunk.inline_capacity)
-                return self.add(.{ .thunk = Thunk.initDeferred(deferred_id, env) });
+                return self.add(Object.initThunk(Thunk.initDeferred(deferred_id, env)));
             const pending = try self.beginObjectSlot();
             errdefer self.abortObjectSlot(pending);
             const range = try self.appendValues(env);
-            return self.commitObjectSlot(pending, .{ .thunk = Thunk.initDeferredSpilled(deferred_id, @intCast(env.len), range.segment, range.offset) });
+            return self.commitObjectSlot(pending, Object.initThunk(Thunk.initDeferredSpilled(deferred_id, @intCast(env.len), range.segment, range.offset)));
         }
         var name: u64 = 0;
         var sig: u64 = 0;
@@ -3640,21 +3704,17 @@ pub const ObjectHeap = struct {
         if (env.len <= DeferredThunk.inline_capacity) {
             const t = Thunk.initDeferred(deferred_id, env);
             if (update) |id| if (self.installUpdate(id, t, sig)) return id;
-            return self.noteNamedThunk(try self.add(.{ .thunk = t }), name, sig);
+            return self.noteNamedThunk(try self.add(Object.initThunk(t)), name, sig);
         }
         const range = try self.appendValues(env);
         const t = Thunk.initDeferredSpilled(deferred_id, @intCast(env.len), range.segment, range.offset);
         if (update) |id| if (self.installUpdate(id, t, sig)) return id;
         const pending = try self.beginObjectSlot();
-        return self.noteNamedThunk(self.commitObjectSlot(pending, .{ .thunk = t }), name, sig);
+        return self.noteNamedThunk(self.commitObjectSlot(pending, Object.initThunk(t)), name, sig);
     }
 
-    /// Wrap `value` in a pre-resolved, undemanded thunk. Used by the
-    /// compiler to make eagerly-built attrsets/lists/lambdas appear
-    /// lazy to renderers (XML) while skipping the chunk-registration
-    /// + bytecode-dispatch roundtrip of a real lazy thunk.
     pub fn addLazyShell(self: *ObjectHeap, value: Value) !ObjectId {
-        return self.add(.{ .thunk = Thunk.initLazyShell(value) });
+        return self.add(Object.initThunk(Thunk.initLazyShell(value)));
     }
 
     pub fn beginBytecodeThunk(self: *ObjectHeap, chunk_id: ChunkId, upvalue_count: usize) !PendingBytecodeThunk {
@@ -3676,8 +3736,8 @@ pub const ObjectHeap = struct {
         const upvalues = self.values.slice(pending.range);
         if (self.incremental == null) {
             if (upvalues.len <= BytecodeThunk.inline_capacity)
-                return self.commitObjectSlot(pending.object, .{ .thunk = Thunk.initBytecode(pending.chunk_id, upvalues) });
-            return self.commitObjectSlot(pending.object, .{ .thunk = Thunk.initBytecodeSpilled(pending.chunk_id, @intCast(upvalues.len), pending.range.segment, pending.range.offset) });
+                return self.commitObjectSlot(pending.object, Object.initThunk(Thunk.initBytecode(pending.chunk_id, upvalues)));
+            return self.commitObjectSlot(pending.object, Object.initThunk(Thunk.initBytecodeSpilled(pending.chunk_id, @intCast(upvalues.len), pending.range.segment, pending.range.offset)));
         }
         var name: u64 = 0;
         var sig: u64 = 0;
@@ -3698,7 +3758,7 @@ pub const ObjectHeap = struct {
             self.abortObjectSlot(pending.object);
             return id;
         };
-        return self.noteNamedThunk(self.commitObjectSlot(pending.object, .{ .thunk = t }), name, sig);
+        return self.noteNamedThunk(self.commitObjectSlot(pending.object, Object.initThunk(t)), name, sig);
     }
 
     /// Return a thunk target's spilled captures once evaluation has unwound
@@ -3873,14 +3933,10 @@ pub const ObjectHeap = struct {
     /// once per dynamic key. Heap ranges retain single-owner semantics and are
     /// materialized below.
     pub fn mergeAttrPositionsStrict(self: *ObjectHeap, left_id: ObjectId, right_id: ObjectId) !AttrPositions {
-        const left_positions = switch (self.get(left_id).*) {
-            .attrs => |*a| a.positions,
-            else => AttrPositions.none,
-        };
-        const right_positions = switch (self.get(right_id).*) {
-            .attrs => |*a| a.positions,
-            else => AttrPositions.none,
-        };
+        const lobj = self.get(left_id);
+        const left_positions = if (lobj.tag() == .attrs) lobj.attrs.attrPositions() else AttrPositions.none;
+        const robj = self.get(right_id);
+        const right_positions = if (robj.tag() == .attrs) robj.attrs.attrPositions() else AttrPositions.none;
         if (right_positions.len == 0 and left_positions.isBorrowed()) return left_positions;
         if (left_positions.len == 0 and right_positions.isBorrowed()) return right_positions;
 
@@ -3942,18 +3998,12 @@ pub const ObjectHeap = struct {
             .offset = pending.range.offset,
             .len = actual,
         };
-        return self.commitObjectSlot(object, .{ .attrs = .{ .range = trimmed, .positions = positions } });
+        return self.commitObjectSlot(object, Object.initAttrs(trimmed, positions));
     }
 
-    /// Borrow an attrset's source-position entries (empty slice when it
-    /// has none or `id` is not an attrset). Pointer capture: `id` may be a
-    /// live `attrs_merge` node whose `flattened` CAS a by-value union read
-    /// would race.
     fn attrPositionsSlice(self: *const ObjectHeap, id: ObjectId) []const AttrPosEntry {
-        return switch (self.get(id).*) {
-            .attrs => |*a| self.attrPositionsEntries(a.positions),
-            else => &.{},
-        };
+        const obj = self.get(id);
+        return if (obj.tag() == .attrs) self.attrPositionsEntries(obj.attrs.attrPositions()) else &.{};
     }
 };
 

@@ -473,7 +473,7 @@ pub fn buildAttrSet(intern: *InternTable, heap: *ObjectHeap, nix_path: []const N
         .value = Value.attrs(self_slot.id),
     });
     const attr_range = try heap.prepareAttrsRange(entries.items);
-    const self_id = heap.commitObjectSlot(self_slot, .{ .attrs = .{ .range = attr_range } });
+    const self_id = heap.commitObjectSlot(self_slot, heap_mod.Object.initAttrs(attr_range, .none));
     return Value.attrs(self_id);
 }
 

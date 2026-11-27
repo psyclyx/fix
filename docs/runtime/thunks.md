@@ -17,24 +17,25 @@ They are required to preserve the value produced by ordinary demand.
 
 ## Representation
 
-Large evaluations can keep millions of thunks live, so thunk-only metadata stays on `Thunk` while the reusable synchronization primitive remains small. On the current 64-bit layout a `Future` is 16 bytes and a production (`ReleaseFast`) `Thunk` is **40 bytes** — a comptime assert in `heap.zig` pins it exactly, which is what keeps the containing `Object` at 48. Safety builds retain an active-union tag and allow up to 80; a size test enforces the outer bounds. Two ideas keep unrelated future users from paying for evaluator state and keep the thunk payload bounded:
+Large evaluations can keep millions of thunks live, so `Future`, `Thunk`, and the containing `Object` are packed to **exact 32 bytes** (2 objects per 64-byte cache line, 128 objects per 4 KB page, zero cache-line or page straddling, `id << 5` indexing) across every non-prof build mode (`Debug`, `ReleaseSafe`, `ReleaseFast`, `ReleaseSmall`) — pinned by comptime assertions in `heap.zig` and `thunk.zig`. Three ideas make this fit without reducing `BytecodeThunk.inline_capacity` (still 2) or `InlineStringObject.capacity` (still 30):
 
-- **Separated responsibilities.** `Future` owns only state, claimer identity, and waiters. `Thunk` adds `demanded`, the `TargetKind` discriminant, and optional profiling fields. Imports, realization claims, and I/O futures therefore do not carry thunk scheduling metadata.
-- **`target` XOR `result` overlap.** The `Payload` is a bare 24-byte union: `.target` (what to evaluate) is the live arm while unresolved/evaluating; `.result` (the resolved `Value`, or a `FailureRef`'s bits) is live once terminal. They are *never both live* — the body reads `target`, then the resolver overwrites the same bytes with `result`. So resolving costs no growth. `future.state` is the discriminant that says which arm is live.
+- **Single-word 8-byte `Future` + striped parking table.** `Future` is an 8-byte `extern struct { raw: u64 }` packing the immutable embedder tag byte (`0..7`, `ObjectTag.thunk = 5` inside `Object`), `FutureState` (`8..11`), thunk flags (`12..17`: `demanded`, 3-bit `TargetKind`, `has_effects`, `footprint`), `flag_waiters` (`18`), and the 32-bit `ClaimerId` (`32..63`). Parked waiters live out-of-line in a 256-bucket, 64-byte-padded global striped parking table (`parking_buckets`), touched only when `flag_waiters` is set.
+- **Zero-sized profiling hook.** `-Dprof-main` fields live in `ThunkProf`, which collapses to a zero-sized `extern struct {}` in normal builds.
+- **`target` XOR `result` overlap.** The `Payload` is a bare 24-byte `extern union`: `.target` (what to evaluate) is the live arm while unresolved/evaluating; `.result` (the resolved `Value`, or a `FailureRef`'s bits) is live once terminal. They are *never both live* — the body reads `target`, then the resolver overwrites the same bytes with `result`. `future.stateField()` is the discriminant that says which arm is live.
 
 ```
-Thunk
-  future: Future
-    state:        atomic u32   // FutureState FSM (the discriminant)
-    claimer:      atomic u32   // ClaimerId of the evaluating fiber
-    waiters:      atomic usize // waiter-head pointer + low-bit spin lock
-  demanded:       atomic u8    // observed by a real caller? (vs speculation)
-  target_kind:    TargetKind
-  profiling:      zero-sized unless its build probe is enabled
-  payload: union {             // bare union — state selects the arm
-    target: ThunkTarget,       //   live while unresolved/evaluating
-    result: Value,             //   live once resolved/errored
-  }
+Thunk (32 bytes, align 8 — 2 per 64-byte cache line)
+  future: Future (8 bytes)
+    raw: u64
+      bits  0..7   embedder tag (ObjectTag.thunk = 5 in heap Object)
+      bits  8..11  FutureState FSM (the discriminant; 0xD = GC poison)
+      bits 12..17  flags: demanded | target_kind (3b) | has_effects | footprint
+      bit  18      flag_waiters (any waiter parked in parking_buckets)
+      bits 32..63  ClaimerId of the evaluating fiber (0 otherwise)
+  payload: extern union (24 bytes, bare — state selects the arm)
+    target: ThunkTarget        // live while unresolved/evaluating
+    result: Value              // live once resolved/errored
+  prof: ThunkProf              // zero-sized unless -Dprof-main is enabled
 ```
 
 `FailureRef` is a one-word handle into the engine-owned immutable failure
@@ -82,22 +83,21 @@ the computation rather than the OS thread.
 
 ## Waiter list & wake
 
-A `.busy` caller enrolls a `Waiter` and yields its worker (so the worker runs other fibers meanwhile). `enrollWaiter` takes the low-bit lock packed into the atomic waiter-head word and **re-checks state under the lock**: if the thunk already left `.evaluating`, it returns `false` and the caller re-loops `tryClaim` instead of parking (closing the enroll-vs-resolve race). Otherwise it prepends to the waiter list.
+A `.busy` caller enrolls a `Waiter` and yields its worker (so the worker runs other fibers meanwhile). `enrollWaiter` hashes the `Future` address into `parking_buckets` (256 cache-line-padded spin-locked buckets), takes the bucket lock, and atomically checks `state == .evaluating` and sets `flag_waiters` via CAS on `Future.raw`: if the future already left `.evaluating`, it unlocks and returns `false` so the caller re-loops `tryClaim` instead of parking. Otherwise it prepends the waiter (tagged with `parked_on = @intFromPtr(self)`) to the bucket list and unlocks.
 
-The resolver (`publish` / `publishErrored` / `reset` / `blackhole`) writes the result, release-stores the terminal state, then re-takes the lock, drains the list to a local, releases, and calls each `wake_fn` **outside** the lock (a slow wake must not block other resolvers draining unrelated futures). Each `wake_fn` recovers its fiber via `@fieldParentPtr` and enqueues it on its home-worker ready queue (ready fibers are then stealable by any worker — see [workers](../parallel/workers.md)).
+The resolver (`publish` / `publishWithFlags` / `publishErrored` / `reset` / `blackhole`) writes the result and executes a **single `acq_rel` CAS** on `Future.raw` that simultaneously writes the new state, clears the claimer and `flag_waiters`, optionally folds in `flag_demanded`, and reads whether `flag_waiters` was set. On the uncontended path (`flag_waiters == 0`), it touches **zero bucket locks** and performs **one** atomic RMW total — because state and `flag_waiters` live in the same 64-bit word, there is no store-buffer reordering seam between them. When `flag_waiters` was set, the cold path locks the bucket, unlinks every waiter matching `@intFromPtr(self)` to a local list, unlocks, and calls each `wake_fn` **outside** the lock. Each `wake_fn` recovers its fiber via `@fieldParentPtr` and enqueues it on its home-worker ready queue (ready fibers are then stealable by any worker — see [workers](../parallel/workers.md)).
 
 ```
 memory model
-  resolver:  store result (plain)              // payload write
-             claimer.store(INVALID, release)
-             state.store(terminal, release)     // publishes the result write
-             ── lock waiter word, drain, unlock, wake_fn each (outside lock)
-  claimer:   state.load(acquire) == terminal    // observes the result write
+  resolver:  store result (plain)                          // payload write
+             CAS raw: (evaluating, claimer, w?) → (terminal, 0, 0) [acq_rel]
+             if w == 1: lock bucket, unlink self's waiters, unlock, wake_fn each
+  claimer:   raw = load(acquire); state == terminal        // observes result write
              read payload.result
-  blackhole: claimer.store(release) / load(acquire)  // pairs for the id compare
+  blackhole: claimer packed in the same raw word as state  // atomic acquire read
 ```
 
-The result store *happens-before* the state release-store; a reader that acquire-loads the terminal state is guaranteed to see the published payload. The `claimer` store/load are their own release/acquire pair so the blackhole id-compare never reads a stale claimer.
+The result store *happens-before* the `acq_rel` CAS on `raw`; a reader that acquire-loads `raw` and sees a terminal state is guaranteed to see the published payload. In single-worker (`--workers=1`) mode, `tryClaimSolo`, `publishSoloWithFlags`, and `markDemandedSolo` use plain monotonic loads/stores on `raw` with zero atomic RMWs.
 
 ## Forcing — the hot path
 

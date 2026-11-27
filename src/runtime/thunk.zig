@@ -189,20 +189,21 @@ pub const DeferredThunk = extern struct {
 ///     forced and the result becomes the thunk's resolved value. This is
 ///     how the compiler models recursive let-binding cells.
 /// Frameless lazy attr access. Forcing selects `name` from `base` directly.
-pub const AttrAccess = struct {
+pub const AttrAccess = extern struct {
     base: Value,
     name: types.InternId,
+    _pad: u32 = 0,
 };
 
 /// Discriminant for `ThunkTarget`. Stored beside the generic future rather
 /// than in the bare target union, avoiding the union's alignment padding.
 pub const TargetKind = enum(u8) { closure, bytecode, pass_through, attr_access, deferred };
 
-/// Bare (untagged) union — the active arm is named by `Thunk.target_kind`, set
-/// at construction and immutable thereafter (a target is never
-/// mutated after creation except by `publishCellBinding`, which keeps
-/// the same `pass_through` kind).
-pub const ThunkTarget = union {
+/// Bare (untagged) extern union — the active arm is named by `Thunk.targetKind()`,
+/// set at construction and immutable thereafter (a target is never mutated after
+/// creation except by `publishCellBinding`, which keeps the same `pass_through`
+/// kind). `extern union` pins the exact 24-byte layout across every build mode.
+pub const ThunkTarget = extern union {
     closure: Value,
     bytecode: BytecodeThunk,
     pass_through: Value,
@@ -231,94 +232,97 @@ pub const ForceOutcome = union(enum) {
 /// `future.state` is the discriminant. `demanded` (on this thunk)
 /// distinguishes a real observation from speculative pre-forcing so
 /// lazy renderers can keep speculation invisible.
-pub const Thunk = struct {
-    future: Future,
-    /// Whether a real caller observed this thunk's resolution. Speculative
-    /// forcing must remain invisible to lazy renderers.
-    /// Engine-owned demand-effect group (0 = none). Written by the claiming
-    /// fiber before it release-publishes a resolved/errored state and therefore
-    /// safely read after the corresponding acquire-load. A raw u32 keeps the
-    /// runtime module independent of the expression engine's effect store and
-    /// fits in the struct's existing alignment hole in production builds.
-    /// `-Dprof-main` probe state; all fields are zero-sized in normal builds.
-    created_tsc: CreatedTsc,
-    created_demand: CreatedDemand = initCreatedDemand(),
-    demanded_old: CreatedDemand = initCreatedDemand(),
-    spec_disp: SpecDisp = initSpecDisp(),
-    payload: Payload,
+const ThunkProf = if (created_tsc_enabled) extern struct {
+    created_tsc: u64 = 0,
+    created_demand: bool = false,
+    demanded_old: bool = false,
+    spec_disp: u8 = 0,
+    _pad: [5]u8 = @splat(0),
+} else extern struct {};
 
-    /// Bare (untagged) union: `future.state` is the only discriminant.
-    /// `.resolved`/`.errored` → read `result`; any other state → `target`.
-    pub const Payload = union {
-        /// Resolved Value, or (when `.errored`) the `FailureRef` bits
-        /// reinterpreted through `Value.bits`.
-        result: Value,
-        target: ThunkTarget,
-    };
+/// Bare (untagged) extern union: `future.stateField()` is the only discriminant.
+/// `.resolved`/`.errored` → read `result`; any other state → `target`.
+pub const ThunkPayload = extern union {
+    /// Resolved Value, or (when `.errored`) the `FailureRef` bits
+    /// reinterpreted through `Value.bits`.
+    result: Value,
+    target: ThunkTarget,
+};
+
+pub const Thunk = extern struct {
+    future: Future,
+    payload: Payload,
+    prof: ThunkProf = .{},
+
+    pub const Payload = ThunkPayload;
 
     fn initWithFuture(future_cell: Future, kind: TargetKind, payload: Payload) Thunk {
-        // Fold the target kind into the state word's flag bits at birth
-        // (pre-publication, so the plain read-modify-write is race-free).
+        // Stamp both the immutable ObjectTag.thunk byte (bits 0..7) and
+        // target kind bits at birth (pre-publication, race-free).
         var f = future_cell;
-        const raw = f.state.load(.monotonic);
-        f.state = .init(raw | (@as(u32, @intFromEnum(kind)) << future.flag_kind_shift));
+        const raw = f.loadRaw(.monotonic);
+        f.raw = (raw & ~future.tag_mask) |
+            @as(u64, @intFromEnum(types.ObjectTag.thunk)) |
+            (@as(u64, @intFromEnum(kind)) << future.flag_kind_shift);
         return .{
             .future = f,
-            .created_tsc = nowCreatedTsc(),
             .payload = payload,
+            .prof = if (comptime created_tsc_enabled) .{ .created_tsc = nowCreatedTsc() } else .{},
         };
     }
 
     pub fn init(closure: Value) Thunk {
-        return initWithFuture(Future.init(), .closure, .{ .target = .{ .closure = closure } });
+        var p = std.mem.zeroes(Payload);
+        p.target = .{ .closure = closure };
+        return initWithFuture(Future.init(), .closure, p);
     }
 
     /// Inline bytecode thunk. Wider captures use `initBytecodeSpilled` so the
     /// owning heap can reclaim their stable value-store range on resolution.
     pub fn initBytecode(chunk_id: ChunkId, upvalues: []const Value) Thunk {
         std.debug.assert(upvalues.len <= BytecodeThunk.inline_capacity);
-        var storage: BytecodeThunk.Storage = undefined;
-        var arr: [BytecodeThunk.inline_capacity]Value = undefined;
+        var arr: [BytecodeThunk.inline_capacity]Value = @splat(Value.null_val);
         @memcpy(arr[0..upvalues.len], upvalues);
-        storage = .{ .inline_vals = arr };
         return initWithFuture(Future.init(), .bytecode, .{ .target = .{ .bytecode = .{
             .chunk_id = chunk_id,
             .upvalue_count = @intCast(upvalues.len),
-            .storage = storage,
+            .storage = .{ .inline_vals = arr },
         } } });
     }
 
     pub fn initBytecodeSpilled(chunk_id: ChunkId, upvalue_count: u32, segment: u32, offset: u32) Thunk {
         std.debug.assert(upvalue_count > BytecodeThunk.inline_capacity);
-        return initWithFuture(Future.init(), .bytecode, .{ .target = .{ .bytecode = .{
+        var p = std.mem.zeroes(Payload);
+        p.target = .{ .bytecode = .{
             .chunk_id = chunk_id,
             .upvalue_count = upvalue_count,
             .storage = .{ .spilled = .{ .segment = segment, .offset = offset } },
-        } } });
+        } };
+        return initWithFuture(Future.init(), .bytecode, p);
     }
 
     /// Inline deferred-compile thunk (see `DeferredThunk`). Wider
     /// environments use `initDeferredSpilled`.
     pub fn initDeferred(deferred_id: u32, env: []const Value) Thunk {
         std.debug.assert(env.len <= DeferredThunk.inline_capacity);
-        var storage: DeferredThunk.Storage = undefined;
-        var arr: [DeferredThunk.inline_capacity]Value = undefined;
+        var arr: [DeferredThunk.inline_capacity]Value = @splat(Value.null_val);
         @memcpy(arr[0..env.len], env);
-        storage = .{ .inline_vals = arr };
         return initWithFuture(Future.init(), .deferred, .{ .target = .{ .deferred = .{
             .deferred_id = deferred_id,
             .env_count = @intCast(env.len),
-            .storage = storage,
+            .storage = .{ .inline_vals = arr },
         } } });
     }
 
     pub fn initDeferredSpilled(deferred_id: u32, env_count: u32, segment: u32, offset: u32) Thunk {
         std.debug.assert(env_count > DeferredThunk.inline_capacity);
-        return initWithFuture(Future.init(), .deferred, .{ .target = .{ .deferred = .{
+        var p = std.mem.zeroes(Payload);
+        p.target = .{ .deferred = .{
             .deferred_id = deferred_id,
             .env_count = env_count,
             .storage = .{ .spilled = .{ .segment = segment, .offset = offset } },
-        } } });
+        } };
+        return initWithFuture(Future.init(), .deferred, p);
     }
 
     /// Value-store range owned by the still-live target arm. Resolved/errored
@@ -333,137 +337,107 @@ pub const Thunk = struct {
         };
     }
 
-    /// A frameless attr-access thunk (see `AttrAccess`). Forcing computes
-    /// `getAttrValue(base, name)` with no frame/dispatch.
+    /// A frameless attr-access thunk (see `AttrAccess`).
     pub fn initAttrAccess(base: Value, name: types.InternId) Thunk {
-        return initWithFuture(Future.init(), .attr_access, .{ .target = .{ .attr_access = .{ .base = base, .name = name } } });
+        var p = std.mem.zeroes(Payload);
+        p.target = .{ .attr_access = .{ .base = base, .name = name } };
+        return initWithFuture(Future.init(), .attr_access, p);
     }
 
-    /// A "cell" thunk: holds a Value to be forced lazily. Used by
-    /// `builtins.deepSeq`-style memoisation and by `cell_new` where
-    /// the wrapped value is known at construction time.
+    /// A "cell" thunk: holds a Value to be forced lazily.
     pub fn initPassThrough(value: Value) Thunk {
-        return initWithFuture(Future.init(), .pass_through, .{ .target = .{ .pass_through = value } });
+        var p = std.mem.zeroes(Payload);
+        p.target = .{ .pass_through = value };
+        return initWithFuture(Future.init(), .pass_through, p);
     }
 
-    /// Pre-resolved "lazy shell" thunk: wraps a value that's already
-    /// computed but should still appear unevaluated to lazy renderers.
-    /// Forces in O(1) (resolved fast path), prints `<unevaluated />`
-    /// in XML lazy mode until a real consumer marks it demanded.
-    ///
-    /// Used by the compiler when an eager-buildable shape (list /
-    /// attrset / lambda) sits in a context where the value is
-    /// observably lazy (attrset entry, list item) — we skip the
-    /// chunk-registration + bytecode-dispatch roundtrip and just
-    /// wrap the already-built shell. Born `.resolved` with `result`
-    /// already live, so there is no target.
+    /// Pre-resolved "lazy shell" thunk.
     pub fn initLazyShell(value: Value) Thunk {
-        return initWithFuture(Future.initResolved(), .closure, .{ .result = value });
+        var p = std.mem.zeroes(Payload);
+        p.result = value;
+        return initWithFuture(Future.initResolved(), .closure, p);
     }
 
-    /// A "binding cell" thunk: created by `cell_init` for
-    /// recursive let bindings, BEFORE the RHS is computed. The cell is
-    /// born in `.evaluating` claimed by the creating fiber so any
-    /// concurrent force attempt sees BUSY and parks on the waiter list
-    /// instead of CAS-claiming the placeholder. The creating fiber
-    /// later publishes the real binding via `publishCellBinding(val)`,
-    /// which writes `target = pass_through(val)` and transitions back
-    /// to `.unresolved` (keeping pass_through laziness — the cell
-    /// forces `val` only when consumers actually force the cell).
-    /// Without the EVALUATING-on-init guard, a fiber could CAS-claim
-    /// the cell while it still wraps the placeholder null and resolve
-    /// the cell to null, freezing the binding before the creator could
-    /// publish.
+    /// A "binding cell" thunk for recursive let bindings.
     pub fn initBindingCell(claimer: ClaimerId) Thunk {
+        var p = std.mem.zeroes(Payload);
+        p.target = .{ .pass_through = Value.null_val };
         return initWithFuture(
             Future.initClaimed(claimer),
             .pass_through,
-            // Placeholder; never observed since no fiber can CAS-claim
-            // an `.evaluating` cell, and `publishCellBinding` overwrites
-            // `target` before transitioning back to `.unresolved`.
-            .{ .target = .{ .pass_through = Value.null_val } },
+            p,
         );
     }
 
     pub inline fn markDemanded(self: *Thunk) void {
-        const raw = self.future.state.load(.monotonic);
+        const raw = self.future.loadRaw(.monotonic);
         if (comptime future.protocol_checks) {
-            if (raw == future.poisoned_state)
+            if (future.isPoisonedRaw(raw))
                 @panic("markDemanded on a GC-swept thunk — stale reference held across a collection");
         }
         if (raw & future.flag_demanded == 0) {
             if (comptime created_tsc_enabled) {
-                self.demanded_old = (nowCreatedTsc() -| self.created_tsc) >= (1 << 21);
+                self.prof.demanded_old = (nowCreatedTsc() -| self.prof.created_tsc) >= (1 << 21);
             }
-            // fetchOr: never lost against a concurrent FSM transition (the
-            // transitions CAS-preserve flag bits) or another marker.
-            _ = self.future.state.fetchOr(future.flag_demanded, .release);
+            _ = self.future.fetchOrFlags(future.flag_demanded, .release);
+        }
+    }
+
+    pub inline fn markDemandedSolo(self: *Thunk) void {
+        const raw = self.future.loadRaw(.monotonic);
+        if (comptime future.protocol_checks) {
+            if (future.isPoisonedRaw(raw))
+                @panic("markDemandedSolo on a GC-swept thunk — stale reference held across a collection");
+        }
+        if (raw & future.flag_demanded == 0) {
+            if (comptime created_tsc_enabled) {
+                self.prof.demanded_old = (nowCreatedTsc() -| self.prof.created_tsc) >= (1 << 21);
+            }
+            self.future.setFlagsSolo(future.flag_demanded);
         }
     }
 
     pub inline fn isDemanded(self: *const Thunk) bool {
-        return self.future.state.load(.acquire) & future.flag_demanded != 0;
+        return self.future.loadRaw(.acquire) & future.flag_demanded != 0;
     }
 
-    /// Set the has-effect-group flag (claim-owner only, pre-publication of
-    /// the resolve — concurrent markDemanded is the only racer, handled by
-    /// the same fetchOr discipline).
     pub inline fn markHasEffects(self: *Thunk) void {
-        _ = self.future.state.fetchOr(future.flag_has_effects, .release);
+        _ = self.future.fetchOrFlags(future.flag_has_effects, .release);
     }
 
-    /// Set the has-footprint flag (claim-owner only, pre-publication; see
-    /// `future.flag_footprint`).
+    pub inline fn clearHasEffects(self: *Thunk) void {
+        self.future.clearHasEffects();
+    }
+
     pub inline fn markHasFootprint(self: *Thunk) void {
-        _ = self.future.state.fetchOr(future.flag_footprint, .release);
+        _ = self.future.fetchOrFlags(future.flag_footprint, .release);
+    }
+
+    pub inline fn hasFootprint(self: *const Thunk) bool {
+        return self.future.loadRaw(.acquire) & future.flag_footprint != 0;
     }
 
     pub inline fn hasEffects(self: *const Thunk) bool {
-        return self.future.state.load(.acquire) & future.flag_has_effects != 0;
+        return self.future.loadRaw(.acquire) & future.flag_has_effects != 0;
     }
 
-    /// Non-claiming peek at whether the thunk is still evaluating. See
-    /// `Future.isEvaluating`.
     pub inline fn isEvaluating(self: *const Thunk) bool {
         return self.future.isEvaluating();
     }
 
-    /// The active arm of the bare `payload.target` union. Only meaningful
-    /// while the thunk is unresolved/evaluating (the states in which
-    /// `target` is the live union arm).
     pub inline fn targetKind(self: *const Thunk) TargetKind {
-        return @enumFromInt((self.future.state.load(.monotonic) & future.flag_kind_mask) >> future.flag_kind_shift);
+        return @enumFromInt((self.future.loadRaw(.monotonic) & future.flag_kind_mask) >> future.flag_kind_shift);
     }
 
     pub inline fn noteSpecSubmitted(self: *Thunk, admitted: bool) void {
-        if (comptime created_tsc_enabled) self.spec_disp = if (admitted) 1 else 2;
+        if (comptime created_tsc_enabled) self.prof.spec_disp = if (admitted) 1 else 2;
     }
 
     pub inline fn specDispValue(self: *const Thunk) u8 {
-        return if (comptime created_tsc_enabled) self.spec_disp else 0;
+        return if (comptime created_tsc_enabled) self.prof.spec_disp else 0;
     }
 
-    /// Racy-benign read of the target arm's leading bytes, reinterpreted as
-    /// `T`, WITHOUT tripping the bare-union active-field safety check. The
-    /// `.closure`/`.bytecode` arms both begin at offset 0 of the payload
-    /// (closure = `Value`, bytecode = `BytecodeThunk{ chunk_id, ... }`), so a
-    /// raw reinterpret of `&payload` reads that arm's first field directly.
-    ///
-    /// Callers gate on a racy `state == unresolved` load (target arm live),
-    /// but a concurrent resolve can flip the payload to `.result` between that
-    /// check and this read — so the result may be stale/garbage. Every caller
-    /// must bound-guard it (a stale chunk id → `registry.slot` returns null; a
-    /// stale closure Value → `getBuiltinClosure` bounds-guards). Reading the
-    /// raw storage is what release already does once the safety tag is elided;
-    /// this makes Debug/ReleaseSafe match that intended semantics instead of
-    /// panicking on the stale union arm.
-    ///
-    /// The load is one monotonic atomic word, so it cannot tear; staleness is
-    /// the only hazard. This is the project's single sanctioned
-    /// unsynchronized reader: the conflicting `resolve` store is the hottest
-    /// publish in the interpreter and cannot become atomic without splitting
-    /// the safety-checked union write or growing the size-critical thunk, so
-    /// `test/tsan.supp` suppresses exactly this pair by this function's name.
+    /// Racy-benign read of the target arm's leading bytes (see `test/tsan.supp`).
     /// Deliberately NOT inline, so the suppression stays scoped to this read.
     pub fn targetLeadingRacy(self: *const Thunk, comptime T: type) T {
         comptime std.debug.assert(@sizeOf(T) <= @sizeOf(u64));
@@ -475,35 +449,18 @@ pub const Thunk = struct {
         return leading.*;
     }
 
-    /// Publish a binding cell's value (see `initBindingCell`). Writes
-    /// `target = pass_through(value)` and transitions `.evaluating →
-    /// .unresolved` so the next force runs the normal pass_through
-    /// path. Ordering: the plain write to `target` is published by the
-    /// release-store inside `future.reset`, which pairs with
-    /// `tryClaim`'s acquire-load. The cell never reached `.resolved`,
-    /// so the `target` arm of the union is still the live one.
     pub fn publishCellBinding(self: *Thunk, value: Value) void {
         self.payload = .{ .target = .{ .pass_through = value } };
         self.future.reset();
     }
 
-    /// `publishCellBinding` on the single-worker path (skips the waiter
-    /// mutex when nobody parked on the cell). See `Future.resetSolo`.
     pub fn publishCellBindingSolo(self: *Thunk, value: Value) void {
         self.payload = .{ .target = .{ .pass_through = value } };
         self.future.resetSolo();
     }
 
-    // Delegators to the embedded Future. The hot ones are `inline` so
-    // the force path has no extra call frame. The value-carrying ones
-    // (`tryForce`, `resolve`, `markErrored`) read/write the local
-    // `payload` union — the Future itself is value-less.
-
     pub inline fn tryForce(self: *Thunk, claimer: ClaimerId) ForceOutcome {
         return switch (self.future.tryClaim(claimer)) {
-            // The state acquire-load inside `tryClaim` pairs with the
-            // release-store in `publish`/`publishErrored`, so the
-            // `payload` reads below observe the published arm.
             .already_resolved => .{ .already_resolved = self.payload.result },
             .errored => .{ .errored = self.cachedFailure() },
             .claimed => .claimed,
@@ -512,9 +469,6 @@ pub const Thunk = struct {
         };
     }
 
-    /// `tryForce` on the single-worker (`--workers=1`) claim path: plain
-    /// load/store claim instead of the CAS. See `Future.tryClaimSolo` for
-    /// the solo-ness contract.
     pub inline fn tryForceSolo(self: *Thunk, claimer: ClaimerId) ForceOutcome {
         return switch (self.future.tryClaimSolo(claimer)) {
             .already_resolved => .{ .already_resolved = self.payload.result },
@@ -529,36 +483,47 @@ pub const Thunk = struct {
         return self.future.enrollWaiter(waiter);
     }
 
-    /// Publish `value` as the resolved result, overwriting the `target`
-    /// arm, then transition to `.resolved`.
     pub inline fn resolve(self: *Thunk, value: Value) void {
-        self.payload = .{ .result = value };
-        self.future.publish();
+        self.resolveDemanded(value, false);
     }
 
-    /// `resolve` on the single-worker publish path (skips the waiter-list
-    /// mutex when nobody enrolled). See `Future.publishSolo`.
+    pub inline fn resolveDemanded(self: *Thunk, value: Value, demanded: bool) void {
+        self.payload = .{ .result = value };
+        if (demanded) {
+            if (comptime created_tsc_enabled) {
+                self.prof.demanded_old = (nowCreatedTsc() -| self.prof.created_tsc) >= (1 << 21);
+            }
+            self.future.publishWithFlags(future.flag_demanded);
+        } else {
+            self.future.publish();
+        }
+    }
+
     pub inline fn resolveSolo(self: *Thunk, value: Value) void {
-        self.payload = .{ .result = value };
-        self.future.publishSolo();
+        self.resolveSoloDemanded(value, false);
     }
 
-    /// Incremental re-arm (runtime/incremental.zig): put back the retained
-    /// evaluation target of a resolved/errored thunk so the next force
-    /// recomputes it. World stopped.
+    pub inline fn resolveSoloDemanded(self: *Thunk, value: Value, demanded: bool) void {
+        self.payload = .{ .result = value };
+        if (demanded) {
+            if (comptime created_tsc_enabled) {
+                self.prof.demanded_old = (nowCreatedTsc() -| self.prof.created_tsc) >= (1 << 21);
+            }
+            self.future.publishSoloWithFlags(future.flag_demanded);
+        } else {
+            self.future.publishSolo();
+        }
+    }
+
     pub fn rearmQuiescent(self: *Thunk, target: ThunkTarget) void {
         self.payload = .{ .target = target };
         self.future.rearmQuiescent();
     }
 
     pub fn reset(self: *Thunk) void {
-        // Transient retry: `target` is still the live arm (a transient
-        // failure never wrote `result`), so just re-arm the future.
         self.future.reset();
     }
 
-    /// Stash the `FailureRef` in the result slot (overwriting `target`)
-    /// and transition to `.errored`.
     pub fn markErrored(self: *Thunk, failure_ref: FailureRef) void {
         self.payload = .{ .result = .{ .bits = failure_ref.rawBits() } };
         self.future.publishErrored();
@@ -572,23 +537,23 @@ pub const Thunk = struct {
         self.future.blackhole();
     }
 
-    /// Identity equality. Two thunks are the same object iff they live at
-    /// the same heap slot — there is no structural notion of thunk equality.
     pub fn idEq(self: *const Thunk, other: *const Thunk) bool {
         return self == other;
     }
 };
 
+comptime {
+    if (!created_tsc_enabled) {
+        std.debug.assert(@sizeOf(Thunk) == 32);
+        std.debug.assert(@alignOf(Thunk) == 8);
+        std.debug.assert(@offsetOf(Thunk, "future") == 0);
+        std.debug.assert(@offsetOf(Thunk, "payload") == 8);
+    }
+}
+
 test "thunk layout stays compact" {
     if (created_tsc_enabled) return;
-    // Debug/ReleaseSafe retain Zig's active-arm safety tag for the bare target
-    // union. ReleaseFast/ReleaseSmall intentionally elide it: targetKind plus
-    // Future.state are the production discriminants (see targetLeadingRacy).
-    const budget: usize = switch (builtin.mode) {
-        .Debug, .ReleaseSafe => 80,
-        .ReleaseFast, .ReleaseSmall => 56,
-    };
-    try std.testing.expect(@sizeOf(Thunk) <= budget);
+    try std.testing.expectEqual(@as(usize, 32), @sizeOf(Thunk));
 }
 
 test "thunk: cross-worker enroll + resolve signals waiter" {

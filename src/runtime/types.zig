@@ -56,3 +56,20 @@ pub const ConstIdx = u16;
 /// An index into the evaluator object heap.
 pub const ObjectId = u32;
 pub const no_object_id: ObjectId = std.math.maxInt(ObjectId);
+
+/// Tag stored in byte 0 of every 32-byte heap `Object` slot (immutable after
+/// publication). `.list == 0` so zero-filled free slots decode as inert empty
+/// lists in heap images.
+pub const ObjectTag = enum(u8) {
+    list = 0,
+    attrs = 1,
+    merge_attrs = 2,
+    closure = 3,
+    builtin_closure = 4,
+    thunk = 5,
+    context_string = 6,
+    boxed_int = 7,
+    partial_app = 8,
+    heap_string = 9,
+    heap_string_inline = 10,
+};

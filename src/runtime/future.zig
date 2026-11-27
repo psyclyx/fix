@@ -1,16 +1,38 @@
 //! Generic lock-free one-shot claim cell used by thunks, imports, realization
-//! claims, and asynchronous I/O: a state word, claimer id, and waiter list.
+//! claims, and asynchronous I/O: an 8-byte atomic word (`Future.raw`) backed
+//! by a cache-line-striped out-of-line waiter parking table.
 //!
-//! A `Future` is claimed once — the first fiber to CAS the state word
-//! from `.unresolved` to `.evaluating` runs the work; every other fiber
-//! enrolls a `Waiter` and yields until the claimer publishes a terminal
-//! state (`.resolved` / `.errored` / `.blackhole`) or resets it. The
-//! embedder owns the result payload; the `Future` owns only the
-//! transition protocol and the parking list. All state transitions
-//! follow release-acquire pairs so a plain result store made before
-//! `publish` is visible to any reader that acquire-loads the terminal
-//! state via `tryClaim`. This is the concurrency core — the atomic
-//! orderings here are load-bearing.
+//! A `Future` is claimed once — the first fiber to CAS the word from
+//! `.unresolved` to `.evaluating` (installing its `ClaimerId` in the same
+//! atomic 64-bit CAS) runs the work; every other fiber enrolls a `Waiter`
+//! via `enrollWaiter` and yields until the claimer publishes a terminal state
+//! (`.resolved` / `.errored` / `.blackhole`) or resets it.
+//!
+//! Layout of `Future.raw` (64 bits, 8 bytes total — lets a 32-byte `Object`
+//! carry `Future` + 24-byte `Thunk.Payload` and pack 2 objects per 64-byte
+//! cache line with zero loss of inline upvalue capacity):
+//!   - bits  0.. 7: immutable embedder tag (`0` standalone, `ObjectTag.thunk`
+//!                  when embedded at offset 0 of a heap `Object`). Preserved
+//!                  by every transition and flag operation.
+//!   - bits  8..11: `FutureState` FSM field (`0..4`; `0xD` = GC-swept poison).
+//!   - bits 12..17: per-thunk flags orthogonal to the FSM (`demanded`,
+//!                  3-bit `target_kind`, `has_effects`, `footprint`).
+//!   - bit      18: `flag_waiters` (set iff waiters may be parked in the
+//!                  striped `parking_buckets` table for this `Future`).
+//!   - bits 19..31: reserved (0).
+//!   - bits 32..63: `ClaimerId` (`u32`, valid only while `state == .evaluating`).
+//!
+//! Memory model:
+//!   - Because `state`, `claimer`, and `flag_waiters` live in the SAME 64-bit
+//!     atomic word, uncontended `publish` is ONE `acq_rel` CAS (instead of a
+//!     state CAS plus a separate `seq_cst` waiters RMW), and the store-buffer
+//!     lost-wakeup gap (`FutureWaitTSO`) is structurally impossible: `enrollWaiter`
+//!     acquires the bucket lock and CAS-sets `flag_waiters` on `self.raw` only
+//!     while `state == .evaluating`. In `self.raw`'s single modification order,
+//!     either enrollment's CAS precedes publication's CAS (so publication sees
+//!     `flag_waiters == 1`, takes the bucket lock after enrollment finishes, and
+//!     drains the waiter) or publication's CAS precedes enrollment's CAS (so
+//!     enrollment observes the non-evaluating state and returns `false`).
 
 const std = @import("std");
 const builtin = @import("builtin");
@@ -18,31 +40,36 @@ const sync = @import("base").sync;
 
 pub const protocol_checks = builtin.mode == .Debug or builtin.mode == .ReleaseSafe;
 
-/// `state` is a u32 so it's the right shape for futex-style ops if we
-/// ever need them. The low byte encodes the lifecycle (`FutureState`);
-/// the rest is zero.
-/// State-word layout: the LOW BYTE is the FutureState FSM field — the
-/// protocol the FutureWait TLA models pin is that byte alone. The high
-/// bits carry per-thunk flags ORTHOGONAL to the protocol (demanded /
-/// target-kind / has-effect-group, packed here so `Thunk` sheds its
-/// separate flag word: 8 bytes × every heap object). Every transition
-/// preserves the flag bits via CAS, so a concurrent `markDemanded` is
-/// never lost; flag reads/writes are single-bit atomics on the same word.
-/// The GC-swept sentinel remains a FULL-WORD compare: a live word's low
-/// byte is always a valid FutureState, and the sentinel's (0x0D) is not,
-/// so no flag combination can collide with it.
-pub const state_field_mask: u32 = 0xFF;
-pub const flag_demanded: u32 = 1 << 8;
-pub const flag_kind_shift: u5 = 9;
-pub const flag_kind_mask: u32 = 0b111 << flag_kind_shift;
-pub const flag_has_effects: u32 = 1 << 12;
+pub const tag_mask: u64 = 0xFF;
+pub const state_shift: u6 = 8;
+pub const state_field_mask: u64 = @as(u64, 0xF) << state_shift;
+
+pub const flag_demanded: u64 = @as(u64, 1) << 12;
+pub const flag_kind_shift: u6 = 13;
+pub const flag_kind_mask: u64 = @as(u64, 0b111) << flag_kind_shift;
+pub const flag_has_effects: u64 = @as(u64, 1) << 16;
 /// Incremental evaluation: the outcome read a mutable input (its footprint is
 /// nonzero), so observers must charge that footprint. Lets the resolved fast
 /// path test this and `flag_has_effects` with one mask.
-pub const flag_footprint: u32 = 1 << 13;
+pub const flag_footprint: u64 = @as(u64, 1) << 17;
+pub const flag_waiters: u64 = @as(u64, 1) << 18;
 
-pub inline fn stateFieldRaw(raw: u32) u32 {
-    return raw & state_field_mask;
+pub const claimer_shift: u6 = 32;
+
+/// Bits preserved across FSM transitions (`publish`, `publishErrored`,
+/// `reset`, `blackhole`, `tryClaim`): immutable embedder tag + thunk flags.
+const preserve_mask: u64 = tag_mask | flag_demanded | flag_kind_mask | flag_has_effects | flag_footprint;
+
+/// State-nibble value stamped by GC-debug sweep poisoning (never collides with
+/// any valid `FutureState` 0..4).
+pub const poisoned_state_field: u32 = 0xD;
+
+pub inline fn stateFieldRaw(raw: u64) u32 {
+    return @intCast((raw >> state_shift) & 0xF);
+}
+
+pub inline fn isPoisonedRaw(raw: u64) bool {
+    return stateFieldRaw(raw) == poisoned_state_field;
 }
 
 pub const FutureState = enum(u32) {
@@ -55,19 +82,9 @@ pub const FutureState = enum(u32) {
     errored = 4,
 };
 
-/// Detector sentinel (GC-debug builds): the sweep stamps a swept thunk's
-/// state word with this so a stale claim through a raw pointer — captured
-/// before a park and never re-checked against the alloc bitmap — traps at
-/// the exact deref instead of silently reading the retained slot.
-pub const poisoned_state: u32 = 0xDEAD_F00D;
-
 /// Identity of whoever is currently claiming a thunk. Each fiber is
 /// assigned a globally unique 32-bit id at allocation time (from the
-/// scheduler's `next_fiber_id` counter). The claimer is just that id.
-///
-/// Blackhole detection compares ids directly: same fiber re-entering
-/// its own evaluation = real recursion; different fiber on any worker
-/// = must wait. Migration does not change the id.
+/// scheduler's `next_fiber_id` counter).
 pub const ClaimerId = u32;
 pub const invalid_claimer: ClaimerId = std.math.maxInt(ClaimerId);
 
@@ -76,170 +93,163 @@ pub fn makeClaimer(fiber_id: u32) ClaimerId {
 }
 
 /// Lightweight linked-list node used to enroll fibers on a future's
-/// waiter list. The future owns the list; the embedding struct (a
-/// FiberSlot in worker.zig) supplies `wake_fn`, which is invoked when
-/// the future resolves/resets/blackholes. `wake_fn` typically marks
-/// the parent slot resumable and nudges its owning worker.
-///
-/// Embedders use `@fieldParentPtr("waiter", w)` inside `wake_fn` to
-/// recover the parent. The Future is intentionally agnostic about
-/// what the parent is — it just walks pointers.
+/// parking bucket. Embedders use `@fieldParentPtr("waiter", w)` inside
+/// `wake_fn` to recover the parent fiber/context.
 pub const Waiter = struct {
     next: ?*Waiter = null,
     wake_fn: *const fn (*Waiter) void,
-    /// Debug/safe-build ownership bit for the embedding contract: one waiter
-    /// node may be enrolled on at most one Future at a time. Release-fast
-    /// builds keep the original zero-overhead representation.
+    /// Address of the `Future` this waiter is parked on (0 when idle).
+    parked_on: usize = 0,
+    /// Debug/safe-build ownership bit: one waiter node may be enrolled on at
+    /// most one Future at a time.
     enrolled: if (protocol_checks) std.atomic.Value(u8) else void = if (protocol_checks) .init(0) else {},
 };
 
-/// Bare outcome of a claim attempt — no payload. The embedder
-/// (`Thunk`/`ImportEntry`) owns its typed result/error storage and
-/// reads it itself once `tryClaim` reports a terminal state. Keeping
-/// the value out of `Future` lets `Thunk` overlap its resolved
-/// `result` with its still-unresolved `target` (never live at once),
-/// shrinking the hottest, most-numerous heap object.
 pub const ClaimResult = enum { already_resolved, claimed, blackhole, busy, errored };
 
-/// Shared claim+wait state machine. Thunks, imports, realization claims, and
-/// I/O fibers embed one. A `Future` owns a five-state lifecycle, a claimer id,
-/// and a fiber waiter list. It deliberately does NOT
-/// own the result — the embedding struct stores its own typed result
-/// (a `Value`, a `FailureRef`, or in `Thunk`'s case a `result`/`target`
-/// union) and reads/writes it around the state transitions. Keeping the
-/// result out of `Future` lets `Thunk` overlap its resolved value with
-/// its unresolved target (never live at once), shrinking the hottest,
-/// most-numerous heap object.
-///
-/// `tryClaim` is the central method. The first caller to observe
-/// `.unresolved` CAS-claims to `.evaluating` and gets `.claimed` — it
-/// must compute the work, write the embedder's result slot, then call
-/// exactly one of `publish`, `publishErrored`, `reset`, or `blackhole`.
-/// Other callers see `.busy` and enroll a `Waiter` via `enrollWaiter`.
-///
-/// Memory model: the embedder writes its result slot with a plain store
-/// BEFORE calling `publish`/`publishErrored`; the release-store of
-/// `state` inside those methods publishes that write to any reader that
-/// acquire-loads the terminal state via `tryClaim`.
-pub const Future = struct {
-    state: std.atomic.Value(u32),
-    claimer: std.atomic.Value(ClaimerId),
-    /// Singly-linked list of fibers parked on this future, packed with
-    /// its lock into ONE word (8 bytes instead of pointer + mutex — the
-    /// Future rides in every thunk, so the word is worth 2.3GB on a
-    /// whole-nixpkgs eval): 0 = empty/unlocked, LSB set = locked (Waiter
-    /// is 8-aligned, so the bit is free), else the head pointer. The
-    /// critical sections serialize exactly as the mutex version did;
-    /// empty in the common (uncontended) case where the claimer resolves
-    /// before any other fiber tries to force.
-    waiters: std.atomic.Value(usize),
+const parking_bucket_bits: u6 = 8;
+const parking_bucket_shift: u6 = @intCast(64 - @as(u7, parking_bucket_bits));
+const parking_bucket_count: usize = 1 << parking_bucket_bits;
+
+const ParkingBucket = struct {
+    mu: sync.SpinMutex = .{},
+    head: ?*Waiter = null,
+    _pad: [64 - @sizeOf(sync.SpinMutex) - @sizeOf(?*Waiter)]u8 = @splat(0),
+
+    comptime {
+        std.debug.assert(@sizeOf(ParkingBucket) == 64);
+    }
+};
+
+var parking_buckets: [parking_bucket_count]ParkingBucket align(64) = @splat(.{});
+
+inline fn bucketFor(key: usize) *ParkingBucket {
+    // Shift out 32-byte object alignment bits, then Fibonacci-hash into 256 buckets.
+    const h: u64 = (@as(u64, key) >> 5) *% 0x9e37_79b9_7f4a_7c15;
+    return &parking_buckets[@intCast(h >> parking_bucket_shift)];
+}
+
+/// Shared 8-byte claim+wait state machine (`extern struct` so `Thunk` and
+/// `Object` pack 2-per-64B cache line in every build mode).
+pub const Future = extern struct {
+    raw: u64,
+
+    comptime {
+        std.debug.assert(@sizeOf(Future) == 8);
+        std.debug.assert(@alignOf(Future) == 8);
+    }
+
     pub fn init() Future {
-        return .{
-            .state = .init(@intFromEnum(FutureState.unresolved)),
-            .claimer = .init(invalid_claimer),
-            .waiters = .init(0),
-        };
+        return initTagged(0);
+    }
+
+    pub fn initTagged(tag: u8) Future {
+        return .{ .raw = @as(u64, tag) | (@as(u64, @intFromEnum(FutureState.unresolved)) << state_shift) };
     }
 
     /// Construct a Future born in `.resolved`. The embedder writes its own
     /// result slot before making the future reachable.
     pub fn initResolved() Future {
-        return .{
-            .state = .init(@intFromEnum(FutureState.resolved)),
-            .claimer = .init(invalid_claimer),
-            .waiters = .init(0),
-        };
+        return initResolvedTagged(0);
+    }
+
+    pub fn initResolvedTagged(tag: u8) Future {
+        return .{ .raw = @as(u64, tag) | (@as(u64, @intFromEnum(FutureState.resolved)) << state_shift) };
     }
 
     /// Construct a Future born in `.evaluating` claimed by `claimer`.
-    /// Used by `Thunk.initBindingCell` so a concurrent force attempt
-    /// sees BUSY and parks instead of CAS-claiming a placeholder.
     pub fn initClaimed(claimer: ClaimerId) Future {
+        return initClaimedTagged(0, claimer);
+    }
+
+    pub fn initClaimedTagged(tag: u8, claimer: ClaimerId) Future {
         return .{
-            .state = .init(@intFromEnum(FutureState.evaluating)),
-            .claimer = .init(claimer),
-            .waiters = .init(0),
+            .raw = @as(u64, tag) |
+                (@as(u64, @intFromEnum(FutureState.evaluating)) << state_shift) |
+                (@as(u64, claimer) << claimer_shift),
         };
     }
 
+    pub inline fn loadRaw(self: *const Future, comptime order: std.builtin.AtomicOrder) u64 {
+        return @atomicLoad(u64, &self.raw, order);
+    }
+
+    pub inline fn fetchOrFlags(self: *Future, flags: u64, comptime order: std.builtin.AtomicOrder) u64 {
+        return @atomicRmw(u64, &self.raw, .Or, flags, order);
+    }
+
+    pub inline fn setFlagsSolo(self: *Future, flags: u64) void {
+        @atomicStore(u64, &self.raw, self.loadRaw(.monotonic) | flags, .monotonic);
+    }
+
+    pub inline fn clearHasEffects(self: *Future) void {
+        _ = @atomicRmw(u64, &self.raw, .And, ~flag_has_effects, .monotonic);
+    }
+
+    /// Stamp the GC-debug poison sentinel while preserving the immutable tag byte.
+    pub inline fn poison(self: *Future) void {
+        const cur = self.loadRaw(.monotonic);
+        const poisoned = (cur & tag_mask) |
+            (@as(u64, poisoned_state_field) << state_shift) |
+            (@as(u64, 0xDEAD_F00D) << claimer_shift);
+        @atomicStore(u64, &self.raw, poisoned, .monotonic);
+    }
+
+    pub inline fn isPoisoned(self: *const Future) bool {
+        return isPoisonedRaw(self.loadRaw(.monotonic));
+    }
+
+    pub inline fn hasWaiters(self: *const Future) bool {
+        return (self.loadRaw(.monotonic) & flag_waiters) != 0;
+    }
+
+    pub inline fn claimerId(self: *const Future) ClaimerId {
+        return @truncate(self.loadRaw(.monotonic) >> claimer_shift);
+    }
+
     /// Non-claiming peek: is this future still being evaluated by *someone*?
-    /// A single acquire-load, no CAS — safe to poll from a waiter that wants
-    /// to spin briefly before committing to enroll+suspend (see
-    /// `force.zig`'s `.busy` spin-before-enroll). A `false` return means the
-    /// state left `.evaluating` (resolved / errored / reset); the caller
-    /// should re-`tryClaim` to observe the terminal state.
     pub inline fn isEvaluating(self: *const Future) bool {
-        return stateFieldRaw(self.state.load(.acquire)) == @intFromEnum(FutureState.evaluating);
+        return stateFieldRaw(self.loadRaw(.acquire)) == @intFromEnum(FutureState.evaluating);
     }
 
-    /// Masked read of the FSM field (flags stripped). Use for every
-    /// comparison against FutureState values; comparing the raw word
-    /// breaks silently once any flag bit is set.
+    /// Masked read of the FSM field (tag and flags stripped).
     pub inline fn stateField(self: *const Future, comptime order: std.builtin.AtomicOrder) FutureState {
-        return @enumFromInt(stateFieldRaw(self.state.load(order)));
+        return @enumFromInt(stateFieldRaw(self.loadRaw(order)));
     }
 
-    /// Flag-preserving FSM transition: CAS keeps the high flag bits intact
-    /// so a concurrent `markDemanded` (fetchOr on the same word) is never
-    /// lost. Uncontended cost is one extra load over the old plain store.
-    inline fn transition(self: *Future, new_state: FutureState, comptime order: std.builtin.AtomicOrder) void {
-        var cur = self.state.load(.monotonic);
-        while (true) {
-            const next = (cur & ~state_field_mask) | @intFromEnum(new_state);
-            cur = self.state.cmpxchgWeak(cur, next, order, .monotonic) orelse return;
-        }
+    /// Atomically transition from `expected_raw` (observed by caller) to
+    /// `.evaluating` owned by `claimer`. Used by `installUpdate` / `reclaimCell`.
+    pub fn tryClaimExpected(self: *Future, expected_raw: u64, claimer: ClaimerId) bool {
+        const next = (expected_raw & preserve_mask) |
+            (@as(u64, @intFromEnum(FutureState.evaluating)) << state_shift) |
+            (@as(u64, claimer) << claimer_shift);
+        return @cmpxchgStrong(u64, &self.raw, expected_raw, next, .acquire, .monotonic) == null;
     }
 
-    /// Solo-mode flag-preserving transition (plain read-modify-store; see
-    /// `tryClaimSolo` for the single-thread contract).
-    inline fn transitionSolo(self: *Future, new_state: FutureState) void {
-        const cur = self.state.load(.monotonic);
-        self.state.store((cur & ~state_field_mask) | @intFromEnum(new_state), .monotonic);
-    }
-
-    /// Try to claim this future for evaluation by `claimer`. Returns a
-    /// bare outcome tag; on `.already_resolved`/`.errored` the caller
-    /// reads the value/error from the embedder's own result slot.
-    ///   - `.already_resolved`: the result is published; read the
-    ///     embedder's result slot.
-    ///   - `.claimed`: this caller has claimed; must compute, write the
-    ///     embedder's result, then call `publish`, `publishErrored`,
-    ///     `reset`, or `blackhole`.
-    ///   - `.blackhole`: the SAME claim identity is already evaluating —
-    ///     real recursion (a fiber re-entering itself).
-    ///   - `.busy`: a different claim identity is evaluating; caller
-    ///     must enroll on the waiter list and yield.
-    ///   - `.errored`: the body ran and failed deterministically; caller
-    ///     should re-raise the cached error.
+    /// Try to claim this future for evaluation by `claimer`.
     pub fn tryClaim(self: *Future, claimer: ClaimerId) ClaimResult {
         while (true) {
-            const raw = self.state.load(.acquire);
+            const raw = self.loadRaw(.acquire);
+            const s_raw = stateFieldRaw(raw);
             if (comptime protocol_checks) {
-                if (raw == poisoned_state)
+                if (s_raw == poisoned_state_field)
                     @panic("Future.tryClaim on a GC-swept object — stale reference held across a collection (missing root)");
             }
-            const s: FutureState = @enumFromInt(stateFieldRaw(raw));
+            const s: FutureState = @enumFromInt(s_raw);
             switch (s) {
                 .resolved => return .already_resolved,
                 .blackhole => return .blackhole,
                 .errored => return .errored,
                 .unresolved => {
-                    // Full-word expected: carries the flag bits read above,
-                    // so a racing markDemanded just retries the loop.
-                    const prev = self.state.cmpxchgWeak(
-                        raw,
-                        (raw & ~state_field_mask) | @intFromEnum(FutureState.evaluating),
-                        .acquire,
-                        .monotonic,
-                    );
-                    if (prev == null) {
-                        self.claimer.store(claimer, .release);
+                    const next = (raw & preserve_mask) |
+                        (@as(u64, @intFromEnum(FutureState.evaluating)) << state_shift) |
+                        (@as(u64, claimer) << claimer_shift);
+                    if (@cmpxchgWeak(u64, &self.raw, raw, next, .acquire, .monotonic) == null)
                         return .claimed;
-                    }
                     continue;
                 },
                 .evaluating => {
-                    const c = self.claimer.load(.acquire);
+                    const c: ClaimerId = @truncate(raw >> claimer_shift);
                     if (c == claimer) return .blackhole;
                     return .busy;
                 },
@@ -247,181 +257,175 @@ pub const Future = struct {
         }
     }
 
-    /// `tryClaim` for a single-worker process (`--workers=1`): exactly one
-    /// OS thread touches thunk futures, so the claim CAS — a full fence +
-    /// serialized RMW on x86, paid once per claimed force — degenerates to a
-    /// plain load/store pair. Fibers on that one thread interleave only at
-    /// yield points, never inside this function, so the read-check-write is
-    /// atomic with respect to every other future user. Blackhole detection
-    /// (same-claimer re-entry) is unchanged. The caller owns the solo-ness
-    /// proof (`VM.solo`, derived from `Scheduler.worker_count == 1` before
-    /// any helper could exist); mixing solo and atomic calls on one thread
-    /// is fine — plain and atomic accesses to the same word are ordered by
-    /// program order there.
+    /// `tryClaim` for a single-worker process (`--workers=1`): single monotonic
+    /// load and store, no CAS.
     pub fn tryClaimSolo(self: *Future, claimer: ClaimerId) ClaimResult {
-        // `.monotonic` compiles to plain mov on x86 — the win is dropping
-        // the CAS, not the atomic qualifier. Staying atomic keeps any
-        // overlooked cross-thread observer (a future sampler, a debug
-        // walker) merely stale instead of racy.
-        const raw = self.state.load(.monotonic);
+        const raw = self.loadRaw(.monotonic);
+        const s_raw = stateFieldRaw(raw);
         if (comptime protocol_checks) {
-            if (raw == poisoned_state)
+            if (s_raw == poisoned_state_field)
                 @panic("Future.tryClaimSolo on a GC-swept object — stale reference held across a collection (missing root)");
         }
-        switch (@as(FutureState, @enumFromInt(stateFieldRaw(raw)))) {
+        switch (@as(FutureState, @enumFromInt(s_raw))) {
             .resolved => return .already_resolved,
             .blackhole => return .blackhole,
             .errored => return .errored,
             .unresolved => {
-                self.state.store((raw & ~state_field_mask) | @intFromEnum(FutureState.evaluating), .monotonic);
-                self.claimer.store(claimer, .monotonic);
+                const next = (raw & preserve_mask) |
+                    (@as(u64, @intFromEnum(FutureState.evaluating)) << state_shift) |
+                    (@as(u64, claimer) << claimer_shift);
+                @atomicStore(u64, &self.raw, next, .monotonic);
                 return .claimed;
             },
-            .evaluating => return if (self.claimer.load(.monotonic) == claimer) .blackhole else .busy,
+            .evaluating => {
+                const c: ClaimerId = @truncate(raw >> claimer_shift);
+                return if (c == claimer) .blackhole else .busy;
+            },
         }
     }
 
-    /// `publish` for a single-worker process: plain stores, and the waiter
-    /// drain skips the waiter-word RMW when nobody ever enrolled (the
-    /// overwhelmingly common case — enrollment means some same-thread fiber
-    /// observed `.busy` and parked, and its list push is plainly visible
-    /// here). Same solo-ness contract as `tryClaimSolo`.
-    pub fn publishSolo(self: *Future) void {
-        self.claimer.store(invalid_claimer, .monotonic);
-        self.transitionSolo(.resolved);
-        if (self.waiters.load(.monotonic) != 0) self.wakeFiberWaiters();
+    /// `publish` for a single-worker process: one load + one store, waking
+    /// parked waiters only if `flag_waiters` is set.
+    pub inline fn publishSolo(self: *Future) void {
+        self.publishSoloWithFlags(0);
     }
 
-    /// `reset` for a single-worker process — see `publishSolo` for the
-    /// contract. Used by the binding-cell publish (`cell_set` runs once per
-    /// recursive let binding, which pays the waiter-mutex RMW otherwise).
+    /// `publishSolo` while atomically ORing `extra_flags` (e.g. `flag_demanded`)
+    /// into the same word.
+    pub inline fn publishSoloWithFlags(self: *Future, extra_flags: u64) void {
+        const cur = self.loadRaw(.monotonic);
+        const next = (cur & preserve_mask) | (@as(u64, @intFromEnum(FutureState.resolved)) << state_shift) | extra_flags;
+        @atomicStore(u64, &self.raw, next, .monotonic);
+        if (cur & flag_waiters != 0) {
+            @branchHint(.unlikely);
+            self.wakeBucketWaiters();
+        }
+    }
+
+    /// `reset` for a single-worker process.
     pub fn resetSolo(self: *Future) void {
-        self.claimer.store(invalid_claimer, .monotonic);
-        self.transitionSolo(.unresolved);
-        if (self.waiters.load(.monotonic) != 0) self.wakeFiberWaiters();
+        const cur = self.loadRaw(.monotonic);
+        const next = (cur & preserve_mask) | (@as(u64, @intFromEnum(FutureState.unresolved)) << state_shift);
+        @atomicStore(u64, &self.raw, next, .monotonic);
+        if (cur & flag_waiters != 0) {
+            @branchHint(.unlikely);
+            self.wakeBucketWaiters();
+        }
     }
 
-    /// Enroll a fiber waiter on this future. Returns true if the waiter
-    /// was added to the list (caller should yield and wait for `wake_fn`).
-    /// Returns false if the future left `.evaluating` between the caller's
-    /// `tryForce` and now — caller should re-loop `tryForce` instead.
-    ///
-    /// Ordering: we re-check `state` under the lock so that any caller
-    /// that observes `.evaluating` and enrolls is guaranteed to be drained
-    /// by the resolver, which takes the same lock after publishing the
-    /// new state.
+    /// Enroll a fiber waiter on this future. Returns true if enrolled (caller
+    /// should yield), or false if the future left `.evaluating` before the
+    /// waiter bit could be observed/set.
     pub fn enrollWaiter(self: *Future, waiter: *Waiter) bool {
-        comptime std.debug.assert(@alignOf(Waiter) >= 2); // LSB is the lock bit
-        // Lock the waiters word (spin: enroll and wake critical sections
-        // are a few instructions).
-        var head: usize = undefined;
+        const key = @intFromPtr(self);
+        const bucket = bucketFor(key);
+        bucket.mu.lock();
+
+        // Under the bucket lock, atomically check `state == .evaluating` and
+        // ensure `flag_waiters` is set on `self.raw`.
+        var raw = self.loadRaw(.acquire);
         while (true) {
-            head = self.waiters.load(.monotonic);
-            if (head & 1 != 0) {
-                std.atomic.spinLoopHint();
-                continue;
+            if (stateFieldRaw(raw) != @intFromEnum(FutureState.evaluating)) {
+                bucket.mu.unlock();
+                return false;
             }
-            if (self.waiters.cmpxchgWeak(head, head | 1, .seq_cst, .monotonic) == null) break;
+            if (raw & flag_waiters != 0) break;
+            raw = @cmpxchgWeak(u64, &self.raw, raw, raw | flag_waiters, .acq_rel, .acquire) orelse break;
         }
-        // Re-check under the lock, exactly as the mutex version: any
-        // caller that observes `.evaluating` here is guaranteed to be
-        // drained by the resolver, whose wake performs a seq_cst RMW on
-        // the same word after publishing the new state — the two RMWs are
-        // totally ordered, so either the resolver sees our lock bit (and
-        // waits for the push) or we see its published state here (seq_cst
-        // pairs with the resolver's barrier; see wakeFiberWaiters).
-        const s: FutureState = @enumFromInt(stateFieldRaw(self.state.load(.seq_cst)));
-        if (s != .evaluating) {
-            self.waiters.store(head, .release); // unlock, list unchanged
-            return false;
-        }
+
         if (comptime protocol_checks) {
             if (waiter.enrolled.swap(1, .acq_rel) != 0)
                 @panic("Future waiter enrolled more than once");
         }
-        waiter.next = if (head == 0) null else @ptrFromInt(head);
-        self.waiters.store(@intFromPtr(waiter), .release); // push + unlock
+        waiter.parked_on = key;
+        waiter.next = bucket.head;
+        bucket.head = waiter;
+        bucket.mu.unlock();
         return true;
     }
 
-    /// Publish the embedder's already-written result and wake all
-    /// enrolled fiber waiters. The caller MUST have stored its result
-    /// slot before this call; the release-store of `state` publishes it.
+    /// Single-CAS state transition + wake. Uncontended path performs exactly
+    /// ONE atomic RMW (`acq_rel` CAS) and touches zero bucket locks.
+    inline fn transitionAndWakeWithFlags(self: *Future, new_state: FutureState, extra_flags: u64) void {
+        var cur = self.loadRaw(.monotonic);
+        while (true) {
+            const next = (cur & preserve_mask) | (@as(u64, @intFromEnum(new_state)) << state_shift) | extra_flags;
+            if (@cmpxchgWeak(u64, &self.raw, cur, next, .acq_rel, .monotonic)) |actual| {
+                cur = actual;
+                continue;
+            }
+            if (cur & flag_waiters != 0) {
+                @branchHint(.unlikely);
+                self.wakeBucketWaiters();
+            }
+            return;
+        }
+    }
+
+    inline fn transitionAndWake(self: *Future, new_state: FutureState) void {
+        self.transitionAndWakeWithFlags(new_state, 0);
+    }
+
+    /// Publish the embedder's already-written result and wake all enrolled
+    /// fiber waiters.
     pub fn publish(self: *Future) void {
-        self.claimer.store(invalid_claimer, .release);
-        self.transition(.resolved, .release);
-        self.wakeFiberWaiters();
+        self.transitionAndWakeWithFlags(.resolved, 0);
+    }
+
+    /// Publish the embedder's already-written result while setting
+    /// `extra_flags` (e.g. `flag_demanded`) in the same atomic CAS.
+    pub fn publishWithFlags(self: *Future, extra_flags: u64) void {
+        self.transitionAndWakeWithFlags(.resolved, extra_flags);
     }
 
     /// Incremental re-arm: return a terminal (resolved/errored) future to
-    /// `.unresolved`, keeping only the target-kind bits. Quiescent callers
-    /// only (no claimer, no waiters): the engine holds the world stopped.
+    /// `.unresolved`, keeping only the immutable embedder tag and target-kind
+    /// bits. Quiescent callers only (no claimer, no waiters).
     pub fn rearmQuiescent(self: *Future) void {
-        std.debug.assert(self.waiters.load(.monotonic) == 0);
-        const raw = self.state.load(.monotonic);
-        self.claimer.store(invalid_claimer, .monotonic);
-        self.state.store((raw & flag_kind_mask) | @intFromEnum(FutureState.unresolved), .release);
+        const raw = self.loadRaw(.monotonic);
+        std.debug.assert(raw & flag_waiters == 0);
+        const next = (raw & (tag_mask | flag_kind_mask)) | (@as(u64, @intFromEnum(FutureState.unresolved)) << state_shift);
+        @atomicStore(u64, &self.raw, next, .release);
     }
 
     /// Drop back to `.unresolved` and wake waiters so they can retry.
-    /// Use only for *transient* errors (out-of-memory, stack overflow,
-    /// scheduler contention) — deterministic failures should go through
-    /// `publishErrored` instead. The embedder's `target` is left intact
-    /// (a transient failure never overwrote it with a result).
     pub fn reset(self: *Future) void {
-        self.claimer.store(invalid_claimer, .monotonic);
-        self.transition(.unresolved, .release);
-        self.wakeFiberWaiters();
+        self.transitionAndWake(.unresolved);
     }
 
-    /// Publish a deterministic body failure and wake waiters. The
-    /// embedder has already stashed its failure handle in the result slot.
-    /// The handle's immutable record, if any, is owned out-of-band by the
-    /// engine rather than by this future.
+    /// Publish a deterministic body failure and wake waiters.
     pub fn publishErrored(self: *Future) void {
-        self.claimer.store(invalid_claimer, .monotonic);
-        self.transition(.errored, .release);
-        self.wakeFiberWaiters();
+        self.transitionAndWake(.errored);
     }
 
-    /// Mark this future as a blackhole. Wakes waiters so they observe
-    /// the new state and return an error.
+    /// Mark this future as a blackhole and wake waiters.
     pub fn blackhole(self: *Future) void {
-        self.claimer.store(invalid_claimer, .monotonic);
-        self.transition(.blackhole, .release);
-        self.wakeFiberWaiters();
+        self.transitionAndWake(.blackhole);
     }
 
-    /// Drain the waiter list under the lock, then call each waiter's
-    /// `wake_fn` outside the lock so a slow wake doesn't block other
-    /// resolvers waiting to drain their own (different) futures' lists.
-    fn wakeFiberWaiters(self: *Future) void {
-        // The empty-check MUST be an RMW, not a plain load: the caller
-        // just release-stored the new `state`, and a plain load may
-        // execute while that store still sits in the store buffer — an
-        // enroller then locks the word, re-checks `state`, reads the
-        // STALE value, and parks forever (the mutex version was immune
-        // because even its empty wake performed lock+unlock, giving the
-        // next enroller a synchronizes-with edge). A seq_cst no-op RMW is
-        // a full barrier AND totally ordered against the enroller's
-        // seq_cst lock CAS on this same word; it still costs less than
-        // the old mutex's lock+unlock pair.
-        var stolen: usize = self.waiters.fetchOr(0, .seq_cst);
-        while (true) {
-            if (stolen & 1 != 0) {
-                std.atomic.spinLoopHint();
-                stolen = self.waiters.load(.monotonic);
-                continue;
+    /// Cold path: unlink every waiter parked on `self` from its striped bucket
+    /// under the bucket lock, then invoke each `wake_fn` outside the lock.
+    noinline fn wakeBucketWaiters(self: *Future) void {
+        const key = @intFromPtr(self);
+        const bucket = bucketFor(key);
+        var to_wake: ?*Waiter = null;
+        {
+            bucket.mu.lock();
+            defer bucket.mu.unlock();
+            var link: *?*Waiter = &bucket.head;
+            while (link.*) |w| {
+                if (w.parked_on == key) {
+                    link.* = w.next;
+                    w.next = to_wake;
+                    w.parked_on = 0;
+                    to_wake = w;
+                } else {
+                    link = &w.next;
+                }
             }
-            if (stolen == 0) return;
-            if (self.waiters.cmpxchgWeak(stolen, 0, .acquire, .monotonic)) |actual| {
-                stolen = actual;
-                continue;
-            }
-            break;
         }
-        var head: ?*Waiter = @ptrFromInt(stolen);
-        while (head) |w| {
+        var cur = to_wake;
+        while (cur) |w| {
             const next = w.next;
             w.next = null;
             if (comptime protocol_checks) {
@@ -429,7 +433,7 @@ pub const Future = struct {
                     @panic("Future drained a waiter that was not enrolled");
             }
             w.wake_fn(w);
-            head = next;
+            cur = next;
         }
     }
 };

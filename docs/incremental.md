@@ -120,17 +120,18 @@ invalidates the token-keyed caches.
 
 ## Heap image (eval/image.zig, eval/image_delta.zig)
 
-The base image (format v13) is the engine's whole evaluated state, id-exact:
-objects (with free slots zeroed so mixed pages stay self-describing), side
-stores, free lists, compiled chunks, deferred bodies, the intern table,
-`NameTree`, import entries, incremental tables (footprints, levels, names,
-signatures, retained targets, dependency edges), and pre-built `memo`,
-`strings`, `base_reverse`, and `intern.base_lookup` indexes. Thunks use an
-extern-pinned layout with index-based spills (`spill_base`) rather than raw
-pointers, so object pages need zero relocation at load. It is keyed by the
-binary's build id and by everything that shapes the evaluation other than file
-contents (sources, selectors, arguments, working directory, search path,
-store, language policy); a rebuild of `fix` starts cold.
+The base image (format v14) is the engine's whole evaluated state, id-exact:
+32-byte objects (2 per cache line, 128 per 4 KB page, with free slots zeroed so
+mixed pages stay self-describing), side stores, free lists, compiled chunks,
+deferred bodies, the intern table, `NameTree`, import entries, incremental
+tables (footprints, levels, names, signatures, retained targets, dependency
+edges), and pre-built `memo`, `strings`, `base_reverse`, and `intern.base_lookup`
+indexes. Thunks and objects use an extern-pinned 32-byte layout with index-based
+spills (`spill_base`) rather than raw pointers, so object pages need zero
+relocation at load. It is keyed by the binary's build id and by everything that
+shapes the evaluation other than file contents (sources, selectors, arguments,
+working directory, search path, store, language policy); a rebuild of `fix`
+starts cold.
 
 - **Load.** `load()` maps the base image file once with `MAP_PRIVATE` and
   verifies only the header, footer cookie, exact file size, and metadata
@@ -173,22 +174,22 @@ Plain evaluation matches the pre-incremental-overhaul baseline within noise
 
 | Workload (filesystem) | plain median (best), RSS | `--incremental` cold (on-disk / sparse) | no-change median (best), RSS | hostname edit `e1` / steady-state `e2+` median (best), RSS | `bg_save` (`.delta`) | package edit (`+tree` / `+patch`), RSS | speedup (no-change / edit) |
 |---|---|---|---|---|---|---|---|
-| NixOS minimal, single file (OpenZFS `zstd-3`) | 633 ms (603 ms), 1.48 GB | 913 ms (331 MB / 2.15 GB) | **4.9 ms** (4.2 ms), **15 MB** | 63.6 ms / **26.7 ms** (24.1 ms), **66 MB** | **6 ms** (6.3 MB) | — | **128× / 23.7×** |
-| NixOS minimal, split module (OpenZFS `zstd-3`) | 611 ms (572 ms), 1.44 GB | 874 ms (326 MB / 2.10 GB) | **4.8 ms** (4.0 ms), **15 MB** | 50.3 ms / **24.1 ms** (21.5 ms), **62 MB** | **5 ms** (6.0 MB) | — | **127× / 25.3×** |
-| NixOS desktop, split module (OpenZFS `zstd-3`) | 843 ms (810 ms), 1.72 GB | 1,347 ms (453 MB / 2.97 GB) | **5.4 ms** (4.7 ms), **15 MB** | 121.1 ms / **27.5 ms** (26.7 ms), **78 MB** | **6 ms** (6.9 MB) | **132 ms** / **42.2 ms**, **110 / 103 MB** | **156× / 30.6×** |
-| NixOS + Home Manager (OpenZFS `zstd-3`) | 1,099 ms (973 ms), 1.70 GB | 1,596 ms (454 MB / 2.95 GB) | **6.7 ms** (6.3 ms), **15 MB** | 137.4 ms / **31.3 ms** (30.3 ms), **90 MB** | **8 ms** (8.2 MB) | **79.0 ms**, **99 MB** | **164× / 35.0×** |
-| NixOS desktop, split module (`tmpfs`) | 804 ms (779 ms), 1.72 GB | 1,278 ms (2.76 GB / 3.09 GB) | **5.7 ms** (5.0 ms), **15 MB** | 30.5 ms / **31.3 ms** (29.8 ms), **199 MB** | **9 ms** (7.5 MB) | **43.4 ms**, **360 MB** | **142× / 25.9×** |
+| NixOS minimal, single file (OpenZFS `zstd-3`) | 606 ms (567 ms), 1.22 GB | 943 ms (324 MB / 2.06 GB) | **4.9 ms** (4.3 ms), **16 MB** | 41.6 ms / **23.3 ms** (22.4 ms), **60 MB** | **6 ms** (6.1 MB) | — | **124× / 26.0×** |
+| NixOS minimal, split module (OpenZFS `zstd-3`) | 611 ms (572 ms), 1.22 GB | 957 ms (320 MB / 1.97 GB) | **5.0 ms** (4.3 ms), **16 MB** | 39.6 ms / **22.5 ms** (21.3 ms), **58 MB** | **5 ms** (5.8 MB) | — | **122× / 27.2×** |
+| NixOS desktop, split module (OpenZFS `zstd-3`) | 818 ms (798 ms), 1.60 GB | 1,321 ms (506 MB / 2.70 GB) | **5.4 ms** (4.6 ms), **16 MB** | 147 ms / **28.0 ms** (27.1 ms), **75 MB** | **6 ms** (6.7 MB) | **135 ms** / **42.2 ms**, **104 / 103 MB** | **151× / 29.2×** |
+| NixOS + Home Manager (OpenZFS `zstd-3`) | 1,038 ms (893 ms), 1.53 GB | 1,795 ms (471 MB / 2.92 GB) | **4.8 ms** (4.4 ms), **16 MB** | 152 ms / **32.9 ms** (30.8 ms), **84 MB** | **8 ms** (8.0 MB) | **86.5 ms**, **93 MB** | **216× / 31.6×** |
+| NixOS desktop, split module (`tmpfs`) | 804 ms (779 ms), 1.60 GB | 1,212 ms (2.49 GB / 2.69 GB) | **5.3 ms** (5.2 ms), **16 MB** | 29.3 ms / **30.2 ms** (27.7 ms), **185 MB** | **8 ms** (7.3 MB) | **44.4 ms**, **347 MB** | **152× / 26.6×** |
 
 - A NixOS hostname edit recomputes ~250–400 thunks (with only 3–27 pull-path
   verifications after nested level-order draining) and leaves millions of
-  untouched thunks unmapped in RSS: **62–90 MB** on OpenZFS vs **1.4–1.7 GB**
+  untouched thunks unmapped in RSS: **58–84 MB** on OpenZFS vs **1.2–1.6 GB**
   for plain evaluation (and 3.5 GB before zero-copy mapping).
 - Keeping the base image inode immutable across edits preserves warm
   working-set pages in the Linux VFS page cache even on OpenZFS with
   `compression=zstd-3`: only the first edit (`e1`) after a cold save or
-  compaction faults the working set from ARC (~50–137 ms); every subsequent
-  edit (`e2+`) pays **10–41 major faults** instead of 11,000–17,000 and
-  finishes in **24–31 ms** (**24–35× faster** than plain, matching `tmpfs`)
+  compaction faults the working set from ARC (~40–144 ms); every subsequent
+  edit (`e2+`) pays **10–40 major faults** instead of 11,000–17,000 and
+  finishes in **22.5–32.9 ms** (**26–32× faster** than plain, matching `tmpfs`)
   with a **5–8 ms** background `.delta` save (down from 3–4.6 s for a full
   rewrite). Across 60 cold→e1→e2 stress trials (30 minimal + 30 Home Manager)
   there were 0 latency spikes (`e2` max 27.8 ms / 49.9 ms).

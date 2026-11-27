@@ -354,10 +354,11 @@ fn writeAllFd(fd: c_int, data: []const u8) !void {
 /// is required (errored/uncommitted-effects thunk without a retained target).
 fn normalizeOneObject(allocator: std.mem.Allocator, heap: *ObjectHeap, inc: *inc_rt.Tables, id: types.ObjectId) !bool {
     const object = heap.rawObjectMut(id);
-    switch (object.*) {
-        .thunk => |*t| {
-            const raw = t.future.state.load(.monotonic);
-            if (raw == future_mod.poisoned_state) return true;
+    switch (object.tag()) {
+        .thunk => {
+            const t = &object.thunk;
+            const raw = t.future.loadRaw(.monotonic);
+            if (future_mod.isPoisonedRaw(raw)) return true;
             const state: future_mod.FutureState = @enumFromInt(future_mod.stateFieldRaw(raw));
             const uncommitted_effects = state == .resolved and
                 (raw & future_mod.flag_has_effects != 0) and
@@ -382,13 +383,13 @@ fn normalizeOneObject(allocator: std.mem.Allocator, heap: *ObjectHeap, inc: *inc
                         inc.clearEdges(allocator, id);
                         inc.footprints[id] = 0;
                     } else if (raw & future_mod.flag_has_effects != 0) {
-                        _ = t.future.state.fetchAnd(~future_mod.flag_has_effects, .monotonic);
+                        t.clearHasEffects();
                     }
                 },
                 .unresolved => {},
             }
         },
-        .attrs => |*a| try heap.internalizeAttrPositions(a),
+        .attrs => try heap.internalizeAttrPositions(&object.attrs),
         else => {},
     }
     return true;

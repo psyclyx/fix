@@ -577,7 +577,7 @@ pub const Pass = struct {
             const id = item.key;
             if (id >= heap.objectCount() or self.genOf(id) != item.gen) return true; // collected
             const object = heap.rawObject(id);
-            if (object.* != .thunk) return true;
+            if (object.tag() != .thunk) return true;
             const state = object.thunk.future.stateField(.acquire);
             if (state != .resolved and state != .errored) return true;
             const inc = heap.incremental.?;
@@ -703,7 +703,7 @@ pub const Pass = struct {
             if (!inc_rt.isEntryKey(key)) {
                 if (key < heap.objectCount()) {
                     const object = heap.rawObjectMut(key);
-                    if (object.* == .thunk) {
+                    if (object.tag() == .thunk) {
                         const t = &object.thunk;
                         const st = t.future.stateField(.acquire);
                         if ((st == .resolved or st == .errored) and inc.saved[key].valid) {
@@ -811,7 +811,7 @@ pub const Pass = struct {
                 const saved = &inc.saved[id];
                 if (!saved.valid) continue;
                 const object = heap.rawObjectMut(id);
-                if (object.* != .thunk) continue;
+                if (object.tag() != .thunk) continue;
                 const state = object.thunk.future.stateField(.acquire);
                 if (state != .resolved and state != .errored) continue;
                 self.stats.unvisited += 1;
@@ -829,7 +829,7 @@ pub const Pass = struct {
             const saved = &inc.saved[id];
             if (!saved.valid) continue;
             const object = heap.rawObjectMut(id);
-            if (object.* != .thunk) continue;
+            if (object.tag() != .thunk) continue;
             const state = object.thunk.future.stateField(.acquire);
             if (state != .resolved and state != .errored) continue;
             self.stats.unvisited += 1;
@@ -857,7 +857,7 @@ pub const Pass = struct {
 
     fn isThunkSuspect(self: *const Pass, id: types.ObjectId) bool {
         const object = self.engine.heap.rawObject(id);
-        if (object.* != .thunk) return false;
+        if (object.tag() != .thunk) return false;
         const state = object.thunk.future.stateField(.acquire);
         if (state != .resolved and state != .errored) return false;
         return self.engine.heap.incremental.?.isSuspect(id);
@@ -1046,7 +1046,7 @@ pub const Pass = struct {
                     // A collected dependency (slot recycled) can't be checked.
                     if (dep.id >= heap.objectCount() or self.genOf(dep.id) != dep.gen) return true;
                     const dep_object = heap.rawObject(dep.id);
-                    if (dep_object.* != .thunk) return true;
+                    if (dep_object.tag() != .thunk) return true;
                     // Re-armed since (an undemanded suspect of an earlier
                     // revision, or recomputing): its old value is gone.
                     const dep_state = dep_object.thunk.future.stateField(.acquire);
@@ -1058,7 +1058,7 @@ pub const Pass = struct {
                             try self.drainBeforeClean(vm, inc.levels[dep.id]);
                             if (dep.id >= heap.objectCount() or self.genOf(dep.id) != dep.gen) return true;
                             const dep_obj2 = heap.rawObject(dep.id);
-                            if (dep_obj2.* != .thunk) return true;
+                            if (dep_obj2.tag() != .thunk) return true;
                             const dep_st2 = dep_obj2.thunk.future.stateField(.acquire);
                             if (dep_st2 != .resolved and dep_st2 != .errored) return true;
                         }
@@ -1083,7 +1083,7 @@ pub const Pass = struct {
             switch (node) {
                 .thunk => |t| if (self.genOf(t.id) == t.gen) {
                     const object = self.engine.heap.rawObject(t.id);
-                    if (object.* == .thunk) {
+                    if (object.tag() == .thunk) {
                         const inc = self.engine.heap.incremental.?;
                         const add_fp = self.footprintOf(inc.edgesOf(t.id));
                         if ((inc.footprints[t.id] & add_fp) != add_fp) inc.footprints[t.id] |= add_fp;
@@ -1143,7 +1143,7 @@ pub const Pass = struct {
         });
         defer _ = self.active.pop();
         // Collected while its dependencies were verified: nothing holds it.
-        if (self.genOf(id) != gen or heap.rawObject(id).* != .thunk) return;
+        if (self.genOf(id) != gen or heap.rawObject(id).tag() != .thunk) return;
         const thunk = &heap.rawObjectMut(id).thunk;
         const saved = &inc.saved[id];
         Tables.clearBit(inc.updated, id);
@@ -1363,7 +1363,7 @@ pub const Pass = struct {
         while (cur.isThunk() and hops < 64) : (hops += 1) {
             const t = &heap.rawObject(cur.asObjectId()).thunk;
             if (t.future.stateField(.acquire) != .resolved) return cur;
-            if (t.future.state.load(.acquire) & future_mod.flag_footprint != 0) return cur;
+            if (t.hasFootprint()) return cur;
             cur = t.payload.result;
         }
         return cur;
@@ -1391,44 +1391,26 @@ pub const Pass = struct {
         if (!isObject(a) or !isObject(b)) return false;
         const oa = heap.rawObject(a.asObjectId());
         const ob = heap.rawObject(b.asObjectId());
-        return switch (oa.*) {
-            .list => |ra| switch (ob.*) {
-                .list => |rb| self.pushSlices(heap.valueSlice(ra), heap.valueSlice(rb)),
-                else => false,
-            },
+        const ta = oa.tag();
+        const tb = ob.tag();
+        return switch (ta) {
+            .list => if (tb == .list) self.pushSlices(heap.valueSlice(oa.list.range), heap.valueSlice(ob.list.range)) else false,
             .attrs, .merge_attrs => self.sameAttrs(a.asObjectId(), b.asObjectId()),
-            .closure => |ca| switch (ob.*) {
-                .closure => |cb| ca.chunk_id == cb.chunk_id and
-                    try self.pushSlices(heap.valueSlice(ca.upvalues), heap.valueSlice(cb.upvalues)),
-                else => false,
-            },
-            .builtin_closure => |ca| switch (ob.*) {
-                .builtin_closure => |cb| ca.builtin_id == cb.builtin_id and
-                    try self.pushSlices(heap.valueSlice(ca.args), heap.valueSlice(cb.args)),
-                else => false,
-            },
-            .partial_app => |*pa| switch (ob.*) {
-                .partial_app => |*pb| try self.pushPair(&pa.func, &pb.func) and
-                    try self.pushSlices(heap.valueSlice(pa.args), heap.valueSlice(pb.args)),
-                else => false,
-            },
-            .context_string => |sa| switch (ob.*) {
-                .context_string => |sb| sa.text == sb.text and sameNames(heap.contextNames(sa.context), heap.contextNames(sb.context)),
-                else => false,
-            },
-            .boxed_int => |ia| switch (ob.*) {
-                .boxed_int => |ib| ia == ib,
-                else => false,
-            },
+            .closure => tb == .closure and oa.closure.chunk_id == ob.closure.chunk_id and
+                try self.pushSlices(heap.valueSlice(oa.closure.upvalues), heap.valueSlice(ob.closure.upvalues)),
+            .builtin_closure => tb == .builtin_closure and oa.builtin_closure.builtin_id == ob.builtin_closure.builtin_id and
+                try self.pushSlices(heap.valueSlice(oa.builtin_closure.args), heap.valueSlice(ob.builtin_closure.args)),
+            .partial_app => tb == .partial_app and try self.pushPair(&oa.partial_app.func, &ob.partial_app.func) and
+                try self.pushSlices(heap.valueSlice(oa.partial_app.args), heap.valueSlice(ob.partial_app.args)),
+            .context_string => tb == .context_string and oa.context_string.text == ob.context_string.text and
+                sameNames(heap.contextNames(oa.context_string.context), heap.contextNames(ob.context_string.context)),
+            .boxed_int => tb == .boxed_int and oa.boxed_int.value == ob.boxed_int.value,
             .heap_string, .heap_string_inline => blk: {
-                const ta = heap.getHeapString(a.asObjectId()) catch break :blk false;
-                const tb = heap.getHeapString(b.asObjectId()) catch break :blk false;
-                break :blk std.mem.eql(u8, ta, tb);
+                const sa = heap.getHeapString(a.asObjectId()) catch break :blk false;
+                const sb = heap.getHeapString(b.asObjectId()) catch break :blk false;
+                break :blk std.mem.eql(u8, sa, sb);
             },
-            .thunk => |*ta| switch (ob.*) {
-                .thunk => |*tb| self.sameThunks(a.asObjectId(), ta, b.asObjectId(), tb),
-                else => false,
-            },
+            .thunk => if (tb == .thunk) self.sameThunks(a.asObjectId(), &oa.thunk, b.asObjectId(), &ob.thunk) else false,
         };
     }
 
@@ -1531,13 +1513,8 @@ fn samePositions(heap: *ObjectHeap, a: types.ObjectId, b: types.ObjectId) bool {
 
 fn positionsOf(heap: *ObjectHeap, id: types.ObjectId) []const heap_mod.AttrPosEntry {
     const object = heap.rawObject(id);
-    const attrs = switch (object.*) {
-        .attrs => |a| a,
-        // A layered merge's positions live in its leaves; compare none and
-        // let names/values decide (merges of equal layers have equal leaves).
-        else => return &.{},
-    };
-    return heap.attrPositionsEntries(attrs.positions);
+    if (object.tag() != .attrs) return &.{};
+    return heap.attrPositionsEntries(object.attrs.attrPositions());
 }
 
 test "raiseReaders handles diamond DAGs without false cycles and still detects real cycles" {

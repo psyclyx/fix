@@ -1218,9 +1218,20 @@ test "concurrency: detector poisons swept thunk state so stale claims trap" {
     const st = heap_collector.sweep(&heap, tr.mark_bits);
     try std.testing.expectEqual(@as(u64, 1), st.objects_freed);
 
-    const live_state = heap.getThunkAssumeValid(live_id).future.state.load(.monotonic);
-    try std.testing.expect(live_state != future_mod.poisoned_state);
-    try std.testing.expectEqual(future_mod.poisoned_state, dead_ptr.future.state.load(.monotonic));
+    try std.testing.expect(!heap.getThunkAssumeValid(live_id).future.isPoisoned());
+    try std.testing.expect(dead_ptr.future.isPoisoned());
+}
+
+fn testListRange(heap: *const ObjectHeap, id: ObjectId) heap_mod.ValueRange {
+    const obj = heap.get(id);
+    std.debug.assert(obj.tag() == .list);
+    return obj.list.range;
+}
+
+fn testAttrsRange(heap: *const ObjectHeap, id: ObjectId) heap_mod.AttrRange {
+    const obj = heap.get(id);
+    std.debug.assert(obj.tag() == .attrs);
+    return obj.attrs.attrRange();
 }
 
 test "gc range reuse splits a larger range and preserves the remainder" {
@@ -1239,10 +1250,7 @@ test "gc range reuse splits a larger range and preserves the remainder" {
         Value.int(60),
         Value.int(70),
     });
-    const dead_range = switch (heap.get(dead).*) {
-        .list => |range| range,
-        else => unreachable,
-    };
+    const dead_range = testListRange(&heap, dead);
 
     var tr = Tracer.init(allocator);
     defer tr.deinit();
@@ -1255,19 +1263,13 @@ test "gc range reuse splits a larger range and preserves the remainder" {
     // The len-3 request has no exact class, so it takes the prefix of the
     // reclaimed len-7 range. The len-4 request then consumes the remainder.
     const prefix = try heap.addList(&.{ Value.int(2), Value.int(3), Value.int(4) });
-    const prefix_range = switch (heap.get(prefix).*) {
-        .list => |range| range,
-        else => unreachable,
-    };
+    const prefix_range = testListRange(&heap, prefix);
     try std.testing.expectEqual(dead_range.segment, prefix_range.segment);
     try std.testing.expectEqual(dead_range.offset, prefix_range.offset);
     try std.testing.expectEqual(@as(u32, 3), prefix_range.len);
 
     const remainder = try heap.addList(&.{ Value.int(5), Value.int(6), Value.int(7), Value.int(8) });
-    const remainder_range = switch (heap.get(remainder).*) {
-        .list => |range| range,
-        else => unreachable,
-    };
+    const remainder_range = testListRange(&heap, remainder);
     try std.testing.expectEqual(dead_range.segment, remainder_range.segment);
     try std.testing.expectEqual(dead_range.offset + 3, remainder_range.offset);
     try std.testing.expectEqual(@as(u32, 4), remainder_range.len);
@@ -1304,16 +1306,10 @@ test "gc range best-fit preserves a larger class for a later request" {
     heap_collector.enableCollect(&heap, 0);
 
     const large = try heap.addList(&.{ Value.int(1), Value.int(2), Value.int(3), Value.int(4), Value.int(5), Value.int(6), Value.int(7) });
-    const large_range = switch (heap.get(large).*) {
-        .list => |range| range,
-        else => unreachable,
-    };
+    const large_range = testListRange(&heap, large);
     const live = try heap.addList(&.{Value.int(8)}); // separates the dead ranges
     const small = try heap.addList(&.{ Value.int(9), Value.int(10), Value.int(11), Value.int(12) });
-    const small_range = switch (heap.get(small).*) {
-        .list => |range| range,
-        else => unreachable,
-    };
+    const small_range = testListRange(&heap, small);
 
     var tr = Tracer.init(allocator);
     defer tr.deinit();
@@ -1325,18 +1321,12 @@ test "gc range best-fit preserves a larger class for a later request" {
     // A worst-fit fallback would split len 7 here and strand the later len-7
     // request. Best-fit consumes len 4 and leaves the scarce large class whole.
     const three = try heap.addList(&.{ Value.int(13), Value.int(14), Value.int(15) });
-    const three_range = switch (heap.get(three).*) {
-        .list => |range| range,
-        else => unreachable,
-    };
+    const three_range = testListRange(&heap, three);
     try std.testing.expectEqual(small_range.segment, three_range.segment);
     try std.testing.expectEqual(small_range.offset, three_range.offset);
 
     const seven = try heap.addList(&.{ Value.int(16), Value.int(17), Value.int(18), Value.int(19), Value.int(20), Value.int(21), Value.int(22) });
-    const seven_range = switch (heap.get(seven).*) {
-        .list => |range| range,
-        else => unreachable,
-    };
+    const seven_range = testListRange(&heap, seven);
     try std.testing.expectEqual(large_range.segment, seven_range.segment);
     try std.testing.expectEqual(large_range.offset, seven_range.offset);
 }
@@ -1363,10 +1353,7 @@ test "partially filled attr reservation returns its unowned tail" {
         .{ .name = 6, .value = Value.int(6) },
         .{ .name = 7, .value = Value.int(7) },
     });
-    const tail_range = switch (heap.get(tail_owner).*) {
-        .attrs => |attrs| attrs.range,
-        else => unreachable,
-    };
+    const tail_range = testAttrsRange(&heap, tail_owner);
     try std.testing.expectEqual(reserved.range.segment, tail_range.segment);
     try std.testing.expectEqual(reserved.range.offset + 2, tail_range.offset);
 }
@@ -1381,10 +1368,7 @@ test "range TLAB refill returns the abandoned tail" {
     defer allocator.free(first_values);
     @memset(first_values, Value.int(1));
     const first = try heap.addList(first_values);
-    const first_range = switch (heap.get(first).*) {
-        .list => |range| range,
-        else => unreachable,
-    };
+    const first_range = testListRange(&heap, first);
 
     const second_values = try allocator.alloc(Value, 200);
     defer allocator.free(second_values);
@@ -1402,10 +1386,7 @@ test "range TLAB refill returns the abandoned tail" {
     defer allocator.free(tail_values);
     @memset(tail_values, Value.int(3));
     const tail = try heap.addList(tail_values);
-    const tail_range = switch (heap.get(tail).*) {
-        .list => |range| range,
-        else => unreachable,
-    };
+    const tail_range = testListRange(&heap, tail);
     try std.testing.expectEqual(first_range.segment, tail_range.segment);
     try std.testing.expectEqual(first_range.offset + 8000, tail_range.offset);
 }
@@ -1419,14 +1400,8 @@ test "gc sweep coalesces consecutive adjacent dead ranges" {
     const live = try heap.addList(&.{Value.int(1)});
     const dead_a = try heap.addList(&.{ Value.int(2), Value.int(3) });
     const dead_b = try heap.addList(&.{ Value.int(4), Value.int(5), Value.int(6) });
-    const range_a = switch (heap.get(dead_a).*) {
-        .list => |range| range,
-        else => unreachable,
-    };
-    const range_b = switch (heap.get(dead_b).*) {
-        .list => |range| range,
-        else => unreachable,
-    };
+    const range_a = testListRange(&heap, dead_a);
+    const range_b = testListRange(&heap, dead_b);
     try std.testing.expectEqual(range_a.segment, range_b.segment);
     try std.testing.expectEqual(range_a.offset + range_a.len, range_b.offset);
 
@@ -1441,18 +1416,12 @@ test "gc sweep coalesces consecutive adjacent dead ranges" {
     // Neither dead object alone can satisfy len 4. Streaming sweep combines
     // their adjacent ranges to len 5; split reuse returns this prefix and tail.
     const prefix = try heap.addList(&.{ Value.int(7), Value.int(8), Value.int(9), Value.int(10) });
-    const prefix_range = switch (heap.get(prefix).*) {
-        .list => |range| range,
-        else => unreachable,
-    };
+    const prefix_range = testListRange(&heap, prefix);
     try std.testing.expectEqual(range_a.segment, prefix_range.segment);
     try std.testing.expectEqual(range_a.offset, prefix_range.offset);
 
     const tail = try heap.addList(&.{Value.int(11)});
-    const tail_range = switch (heap.get(tail).*) {
-        .list => |range| range,
-        else => unreachable,
-    };
+    const tail_range = testListRange(&heap, tail);
     try std.testing.expectEqual(range_a.segment, tail_range.segment);
     try std.testing.expectEqual(range_a.offset + 4, tail_range.offset);
 }
@@ -1469,14 +1438,8 @@ test "major coalescing joins adjacent ranges freed by different collections" {
 
     const dead_first = try heap.addList(&.{ Value.int(1), Value.int(2) });
     const live_first = try heap.addList(&.{ Value.int(3), Value.int(4), Value.int(5) });
-    const first_range = switch (heap.get(dead_first).*) {
-        .list => |range| range,
-        else => unreachable,
-    };
-    const second_range = switch (heap.get(live_first).*) {
-        .list => |range| range,
-        else => unreachable,
-    };
+    const first_range = testListRange(&heap, dead_first);
+    const second_range = testListRange(&heap, live_first);
     try std.testing.expectEqual(first_range.segment, second_range.segment);
     try std.testing.expectEqual(first_range.offset + first_range.len, second_range.offset);
 
@@ -1507,10 +1470,7 @@ test "major coalescing joins adjacent ranges freed by different collections" {
 
     const values_before = heap.values.count();
     const reused = try heap.addList(&.{ Value.int(6), Value.int(7), Value.int(8), Value.int(9), Value.int(10) });
-    const reused_range = switch (heap.get(reused).*) {
-        .list => |range| range,
-        else => unreachable,
-    };
+    const reused_range = testListRange(&heap, reused);
     try std.testing.expectEqual(first_range.segment, reused_range.segment);
     try std.testing.expectEqual(first_range.offset, reused_range.offset);
     try std.testing.expectEqual(values_before, heap.values.count());
@@ -1574,17 +1534,11 @@ test "minor sweep publishes every allocation worker's storage for reuse" {
 
     containers.worker_id.set(0, saved_worker.is_worker);
     const dead_0 = try heap.addList(&.{ Value.int(1), Value.int(2), Value.int(3) });
-    const range_0 = switch (heap.get(dead_0).*) {
-        .list => |range| range,
-        else => unreachable,
-    };
+    const range_0 = testListRange(&heap, dead_0);
 
     containers.worker_id.set(1, saved_worker.is_worker);
     const dead_1 = try heap.addList(&.{ Value.int(4), Value.int(5), Value.int(6) });
-    const range_1 = switch (heap.get(dead_1).*) {
-        .list => |range| range,
-        else => unreachable,
-    };
+    const range_1 = testListRange(&heap, dead_1);
 
     var tr = Tracer.init(allocator);
     defer tr.deinit();
@@ -1597,16 +1551,10 @@ test "minor sweep publishes every allocation worker's storage for reuse" {
     const objects_before = heap.objects.count();
     containers.worker_id.set(0, saved_worker.is_worker);
     const reused_0 = try heap.addList(&.{ Value.int(7), Value.int(8), Value.int(9) });
-    const reused_range_0 = switch (heap.get(reused_0).*) {
-        .list => |range| range,
-        else => unreachable,
-    };
+    const reused_range_0 = testListRange(&heap, reused_0);
     containers.worker_id.set(1, saved_worker.is_worker);
     const reused_1 = try heap.addList(&.{ Value.int(10), Value.int(11), Value.int(12) });
-    const reused_range_1 = switch (heap.get(reused_1).*) {
-        .list => |range| range,
-        else => unreachable,
-    };
+    const reused_range_1 = testListRange(&heap, reused_1);
     const reused_0_bits = (@as(u64, reused_range_0.segment) << 32) | reused_range_0.offset;
     const reused_1_bits = (@as(u64, reused_range_1.segment) << 32) | reused_range_1.offset;
     const range_0_bits = (@as(u64, range_0.segment) << 32) | range_0.offset;
@@ -1675,10 +1623,7 @@ test "resolved thunk returns its spilled capture range" {
     // Reuse claims it once the worker chunk is spent (as after a collection).
     heap.gcRetireRangeChunks();
     const list_id = try heap.addList(&.{ Value.int(4), Value.int(5), Value.int(6) });
-    const list_range = switch (heap.get(list_id).*) {
-        .list => |range| range,
-        else => unreachable,
-    };
+    const list_range = testListRange(&heap, list_id);
     try std.testing.expectEqual(spill.segment, list_range.segment);
     try std.testing.expectEqual(spill.offset, list_range.offset);
     try std.testing.expectEqual(@as(i64, 42), (try heap.getThunk(thunk_id)).payload.result.asInt());

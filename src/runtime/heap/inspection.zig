@@ -191,7 +191,7 @@ pub const ObjectInfo = union(enum) {
 };
 
 pub fn thunkInfo(thunk: *const Thunk) ThunkInfo {
-    const raw_state = future_mod.stateFieldRaw(thunk.future.state.load(.acquire));
+    const raw_state = future_mod.stateFieldRaw(thunk.future.loadRaw(.acquire));
     const state: ThunkState = @enumFromInt(@min(raw_state, @intFromEnum(ThunkState.errored)));
     const body: @TypeOf(@as(ThunkInfo, undefined).body) = switch (state) {
         .resolved => .{ .result = valueRef(thunk.payload.result) },
@@ -230,30 +230,31 @@ pub fn valueRef(value: Value) ValueRef {
 
 pub fn objectInfo(heap: anytype, snapshot: *const ObjectSnapshot, id: ObjectId) !ObjectInfo {
     if (!snapshot.isLive(id)) return error.InvalidObjectId;
-    return switch (heap.objects.get(id).*) {
-        .list => |range| .{ .list = .{ .len = range.len } },
-        .attrs => |attrs| .{ .attrs = .{
-            .len = attrs.range.len,
-            .positions = attrs.positions.len,
+    const obj = heap.objects.get(id);
+    return switch (obj.tag()) {
+        .list => .{ .list = .{ .len = obj.list.range.len } },
+        .attrs => .{ .attrs = .{
+            .len = obj.attrs.range_len,
+            .positions = obj.attrs.pos_len,
             .sibling_swept = heap.siblingSweepMarked(id),
         } },
-        .merge_attrs => |merge| .{ .merge_attrs = .{
-            .base = merge.base,
-            .overlay = merge.overlay,
-            .depth = merge.depth,
+        .merge_attrs => .{ .merge_attrs = .{
+            .base = obj.merge_attrs.base,
+            .overlay = obj.merge_attrs.overlay,
+            .depth = obj.merge_attrs.depth,
             .flattened = blk: {
-                const flattened = merge.flattened.load(.acquire);
+                const flattened = obj.merge_attrs.loadFlattened(.acquire);
                 break :blk if (flattened == std.math.maxInt(@TypeOf(flattened))) null else flattened;
             },
         } },
-        .closure => |closure| .{ .closure = .{ .chunk = closure.chunk_id, .upvalues = closure.upvalues.len } },
-        .builtin_closure => |closure| .{ .builtin_closure = .{ .builtin = closure.builtin_id, .args = closure.args.len } },
-        .thunk => |*thunk| .{ .thunk = thunkInfo(thunk) },
-        .context_string => |string| .{ .context_string = .{ .text = string.text, .context = string.context.len } },
-        .boxed_int => |integer| .{ .boxed_int = integer },
-        .partial_app => |partial| .{ .partial_app = .{ .function = valueRef(partial.func), .args = partial.args.len } },
-        .heap_string => |string| .{ .heap_string = .{ .len = string.text_len } },
-        .heap_string_inline => |string| .{ .heap_string = .{ .len = string.len } },
+        .closure => .{ .closure = .{ .chunk = obj.closure.chunk_id, .upvalues = obj.closure.upvalues.len } },
+        .builtin_closure => .{ .builtin_closure = .{ .builtin = obj.builtin_closure.builtin_id, .args = obj.builtin_closure.args.len } },
+        .thunk => .{ .thunk = thunkInfo(&obj.thunk) },
+        .context_string => .{ .context_string = .{ .text = obj.context_string.text, .context = obj.context_string.context.len } },
+        .boxed_int => .{ .boxed_int = obj.boxed_int.value },
+        .partial_app => .{ .partial_app = .{ .function = valueRef(obj.partial_app.func), .args = obj.partial_app.args.len } },
+        .heap_string => .{ .heap_string = .{ .len = obj.heap_string.text_len } },
+        .heap_string_inline => .{ .heap_string = .{ .len = obj.heap_string_inline.len } },
     };
 }
 
@@ -284,13 +285,15 @@ pub fn stats(heap: anytype) Stats {
             id = next - 1;
             continue :scan_obj;
         }
-        const variant: usize = switch (heap.objects.get(id).*) {
+        const obj = heap.objects.get(id);
+        const variant: usize = switch (obj.tag()) {
             .list => 0,
             .attrs => 1,
             .closure => 2,
             .builtin_closure => 3,
-            .thunk => |thunk| blk: {
-                const state: usize = @intCast(@min(future_mod.stateFieldRaw(thunk.future.state.load(.acquire)), 4));
+            .thunk => blk: {
+                const thunk = &obj.thunk;
+                const state: usize = @intCast(@min(future_mod.stateFieldRaw(thunk.future.loadRaw(.acquire)), 4));
                 result.thunk_states[state] += 1;
                 if (state == 2) {
                     if (thunk.isDemanded())
@@ -382,13 +385,15 @@ pub fn creationCensus(heap: anytype) void {
             id = next - 1;
             continue :scan;
         }
-        switch (heap.objects.get(id).*) {
-            .thunk => |thunk| {
-                const cell = &cells[if (thunk.created_demand) 0 else 1];
+        const obj = heap.objects.get(id);
+        switch (obj.tag()) {
+            .thunk => {
+                const thunk = &obj.thunk;
+                const cell = &cells[if (thunk.prof.created_demand) 0 else 1];
                 cell.count += 1;
-                const state = future_mod.stateFieldRaw(thunk.future.state.load(.acquire));
+                const state = future_mod.stateFieldRaw(thunk.future.loadRaw(.acquire));
                 if (thunk.isDemanded()) {
-                    if (thunk.demanded_old)
+                    if (thunk.prof.demanded_old)
                         cell.demanded_old += 1
                     else
                         cell.demanded_young += 1;
@@ -457,8 +462,9 @@ pub fn siblingCensus(heap: anytype) void {
             id = next - 1;
             continue :scan;
         }
-        const entries = switch (heap.objects.get(id).*) {
-            .attrs => |attrs| heap.attrs.slice(attrs.range),
+        const obj = heap.objects.get(id);
+        const entries = switch (obj.tag()) {
+            .attrs => heap.attrs.slice(obj.attrs.attrRange()),
             .merge_attrs => {
                 merge_attrs_count += 1;
                 continue :scan;
@@ -478,21 +484,20 @@ pub fn siblingCensus(heap: anytype) void {
         var unresolved: u64 = 0;
         for (entries) |entry_value| {
             if (!entry_value.isThunk()) continue;
-            switch (heap.objects.get(entry_value.asObjectId()).*) {
-                .thunk => |thunk| {
-                    members += 1;
-                    if (thunk.isDemanded()) {
-                        if (thunk.demanded_old)
-                            demanded_old += 1
-                        else
-                            demanded_young += 1;
-                    } else if (future_mod.stateFieldRaw(thunk.future.state.load(.acquire)) == 2) {
-                        spec_resolved += 1;
-                    } else {
-                        unresolved += 1;
-                    }
-                },
-                else => {},
+            const mobj = heap.objects.get(entry_value.asObjectId());
+            if (mobj.tag() == .thunk) {
+                const thunk = &mobj.thunk;
+                members += 1;
+                if (thunk.isDemanded()) {
+                    if (thunk.prof.demanded_old)
+                        demanded_old += 1
+                    else
+                        demanded_young += 1;
+                } else if (future_mod.stateFieldRaw(thunk.future.loadRaw(.acquire)) == 2) {
+                    spec_resolved += 1;
+                } else {
+                    unresolved += 1;
+                }
             }
         }
         if (demanded_old + demanded_young == 0) continue :scan;

@@ -92,7 +92,7 @@ pub fn StableSegments(comptime T: type, comptime params_in: anytype, comptime Vm
         pub const first_segment_size = params.first_segment_size;
         const first_log2: u6 = std.math.log2_int(u32, params.first_segment_size);
 
-        pub const Range = struct {
+        pub const Range = extern struct {
             segment: u32,
             offset: u32,
             len: u32,
@@ -853,7 +853,7 @@ pub fn FlatStore(comptime T: type, comptime params_in: anytype, comptime Vma: ty
         /// Range shape mirrors `StableSegments.Range` so the heap's TLAB
         /// code is store-agnostic. `segment` is always 0 here (one flat
         /// region); `offset` is the global id.
-        pub const Range = struct {
+        pub const Range = extern struct {
             segment: u32,
             offset: u32,
             len: u32,

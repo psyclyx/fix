@@ -272,7 +272,7 @@ pub inline fn forceValueImpl(self: *VM, value: Value, demand: bool) anyerror!Val
     // matched on `discriminant == .thunk`, so the object slot must be
     // a `Thunk`.
     const thunk = self.heap.getThunkAssumeValid(value.asObjectId());
-    const raw_state = thunk.future.state.load(.acquire);
+    const raw_state = thunk.future.loadRaw(.acquire);
     if (future_mod.stateFieldRaw(raw_state) == @intFromEnum(future_mod.FutureState.resolved)) {
         const real_demand = demand and !self.speculation.active;
         // One mask covers every outcome annotation a reader must honor.
@@ -289,10 +289,10 @@ pub inline fn forceValueImpl(self: *VM, value: Value, demand: bool) anyerror!Val
             if (comptime prof.enabled) {
                 if (self.workerId() == 0) {
                     prof_census.fv_resolved += 1;
-                    if (!thunk.isDemanded()) prof_census.disc.resolved_ahead += 1;
+                    if (raw_state & future_mod.flag_demanded == 0) prof_census.disc.resolved_ahead += 1;
                 }
             }
-            thunk.markDemanded();
+            if (raw_state & future_mod.flag_demanded == 0) markDemandedDispatch(self, thunk);
         }
         const r = thunk.payload.result;
         // A resolved thunk should hold WHNF, but a tail `call`/functor/builtin
@@ -323,7 +323,7 @@ pub fn verifySuspect(self: *VM, thunk_id: types.ObjectId) !bool {
 
 /// Cold half of the resolved fast path: charge the outcome's footprint
 /// (incremental evaluation) and commit or propagate its effect group.
-noinline fn observeOutcomeFlags(self: *VM, thunk_id: types.ObjectId, raw_state: u32, demand: bool) !void {
+noinline fn observeOutcomeFlags(self: *VM, thunk_id: types.ObjectId, raw_state: u64, demand: bool) !void {
     if (raw_state & future_mod.flag_footprint != 0) incObserve(self, thunk_id);
     if (raw_state & future_mod.flag_has_effects != 0)
         try observeEffectGroup(self, self.heap.effect_groups.of(thunk_id), demand);
@@ -339,12 +339,13 @@ fn derefForwarder(self: *VM, start: Value, demand: bool) anyerror!Value {
     var r = start;
     while (r.isThunk()) {
         const t = self.heap.getThunkAssumeValid(r.asObjectId());
-        if (@intFromEnum(t.future.stateField(.acquire)) != @intFromEnum(future_mod.FutureState.resolved))
+        const raw = t.future.loadRaw(.acquire);
+        if (future_mod.stateFieldRaw(raw) != @intFromEnum(future_mod.FutureState.resolved))
             return forceValueImpl(self, r, demand);
         if (self.incremental) |inc| if (inc.isSuspect(r.asObjectId())) return forceValueImpl(self, r, demand);
         incObserve(self, r.asObjectId());
-        if (t.hasEffects()) try observeEffectGroup(self, self.heap.effect_groups.of(r.asObjectId()), demand and !self.speculation.active);
-        if (demand) t.markDemanded();
+        if (raw & future_mod.flag_has_effects != 0) try observeEffectGroup(self, self.heap.effect_groups.of(r.asObjectId()), demand and !self.speculation.active);
+        if (demand and (raw & future_mod.flag_demanded == 0)) markDemandedDispatch(self, t);
         r = t.payload.result;
     }
     return r;
@@ -691,11 +692,15 @@ inline fn tryForceDispatch(self: *VM, thunk: *Thunk) thunk_mod.ForceOutcome {
 }
 
 /// Resolve dispatch, symmetric with `tryForceDispatch` (the solo publish
-/// skips the waiter-list mutex when no fiber ever enrolled). Failure paths
-/// (`reset`/`markErrored`) stay on the atomic variants — cold, and plain +
-/// atomic accesses on one thread are ordered by program order anyway.
-inline fn resolveDispatch(self: *VM, thunk: *Thunk, value: Value) void {
-    if (self.solo) thunk.resolveSolo(value) else thunk.resolve(value);
+/// skips atomic RMWs, and both fold `flag_demanded` into the same word write).
+/// Failure paths (`reset`/`markErrored`) stay on the atomic variants — cold,
+/// and plain + atomic accesses on one thread are ordered by program order.
+inline fn resolveDispatch(self: *VM, thunk: *Thunk, value: Value, demanded: bool) void {
+    if (self.solo) thunk.resolveSoloDemanded(value, demanded) else thunk.resolveDemanded(value, demanded);
+}
+
+inline fn markDemandedDispatch(self: *VM, thunk: *Thunk) void {
+    if (self.solo) thunk.markDemandedSolo() else thunk.markDemanded();
 }
 
 // --- incremental evaluation (runtime/incremental.zig) ----------------------
@@ -829,7 +834,7 @@ pub fn forceThunkImpl(self: *VM, thunk_val: Value, demand: bool) anyerror!Value 
                     incObserve(self, thunk_id);
                 }
                 if (thunk.hasEffects()) try observeEffectGroup(self, self.heap.effect_groups.of(thunk_id), real_demand);
-                if (real_demand) thunk.markDemanded();
+                if (real_demand) markDemandedDispatch(self, thunk);
                 return if (v.isThunk()) try derefForwarder(self, v, real_demand) else v;
             },
             .blackhole => {
@@ -842,7 +847,7 @@ pub fn forceThunkImpl(self: *VM, thunk_val: Value, demand: bool) anyerror!Value 
                 };
                 incObserve(self, thunk_id);
                 if (thunk.hasEffects()) try observeEffectGroup(self, self.heap.effect_groups.of(thunk_id), real_demand);
-                if (real_demand) thunk.markDemanded();
+                if (real_demand) markDemandedDispatch(self, thunk);
                 self.executionContext().install(failure);
                 if (real_demand)
                     vm_errors.captureDemandErrorTrace(self, failure.err()) catch {};
@@ -876,11 +881,11 @@ fn forceClaimedThunkAs(comptime tracked: bool, self: *VM, thunk: *Thunk, thunk_i
             prof_census.disc.claimed_by_main += 1;
             prof_census.recordCoverage(
                 thunk.specDispValue(),
-                thunk.created_tsc,
+                thunk.prof.created_tsc,
                 @intFromEnum(thunk.targetKind()),
             );
             age_t = prof.ageForceBegin(
-                thunk.created_tsc,
+                thunk.prof.created_tsc,
                 @intFromEnum(thunk.targetKind()),
                 pathKey(self, &thunk.payload.target, thunk.targetKind()),
             );
@@ -995,7 +1000,7 @@ fn forceClaimedThunkAs(comptime tracked: bool, self: *VM, thunk: *Thunk, thunk_i
             return whnf;
         },
     }
-    resolveDispatch(self, thunk, whnf);
+    resolveDispatch(self, thunk, whnf, real_demand);
     self.heap.gcRecordEdge(thunk_id, whnf);
     if (memo_key) |key| {
         if (comptime prof.enabled) {
@@ -1016,7 +1021,6 @@ fn forceClaimedThunkAs(comptime tracked: bool, self: *VM, thunk: *Thunk, thunk_i
     }
     recordResolve(self, thunk_id, whnf);
     trace_log.forceExit(self.vm_trace, self.workerId(), thunk_id, true);
-    if (real_demand) thunk.markDemanded();
     return whnf;
 }
 
@@ -1096,10 +1100,9 @@ fn reuseMemoizedThunk(
     if (comptime prof.enabled) {
         if (self.workerId() == 0) prof_census.memo_hits += 1;
     }
-    resolveDispatch(self, thunk, slot.value);
+    resolveDispatch(self, thunk, slot.value, demand);
     self.heap.gcRecordEdge(thunk_id, slot.value);
     recordResolve(self, thunk_id, slot.value);
-    if (demand) thunk.markDemanded();
     return slot.value;
 }
 
@@ -1169,7 +1172,7 @@ fn waitForBusyThunk(self: *VM, thunk: *Thunk, thunk_id: types.ObjectId, demand: 
         !thunk.isDemanded())
     {
         thunk.markDemanded();
-        self.workers.promoteFiber(thunk.future.claimer.load(.monotonic));
+        self.workers.promoteFiber(thunk.future.claimerId());
     }
 
     var spins: u32 = 0;

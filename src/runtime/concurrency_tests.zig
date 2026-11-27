@@ -126,7 +126,7 @@ test "concurrency: publish after enrollment wakes every waiter exactly once" {
 
     try std.testing.expectEqual(@as(u32, waiter_count), enrolled_count.load(.acquire));
     try std.testing.expectEqual(@as(u32, waiter_count), wake_count.load(.acquire));
-    try std.testing.expect(future.waiters.load(.monotonic) == 0);
+    try std.testing.expect(!future.hasWaiters());
     for (waiters) |waiter| try std.testing.expect(waiter.waiter.next == null);
 }
 
@@ -173,4 +173,88 @@ test "concurrency: release publication makes payload visible after wake" {
     reader_joined = true;
 
     try std.testing.expectEqual(@as(u64, 0xfeed_beef_dead_cafe), observed.load(.acquire));
+}
+
+test "concurrency: bucket-colliding futures wake independently without lost wakeups" {
+    // Allocate enough adjacent futures to guarantee parking-bucket collisions
+    // across 256 buckets, then hammer concurrent enroll vs publish/reset.
+    const count = 512;
+    const allocator = std.testing.allocator;
+    const futures = try allocator.alloc(Future, count);
+    defer allocator.free(futures);
+    for (futures) |*f| f.* = Future.initClaimed(1);
+
+    const Waker = struct {
+        waiter: Waiter,
+        woken: std.atomic.Value(u32) = .init(0),
+        fn wake(w: *Waiter) void {
+            const self: *@This() = @fieldParentPtr("waiter", w);
+            _ = self.woken.fetchAdd(1, .acq_rel);
+        }
+    };
+    const wakers = try allocator.alloc(Waker, count);
+    defer allocator.free(wakers);
+    for (wakers) |*w| w.* = .{ .waiter = .{ .wake_fn = Waker.wake } };
+
+    // Enroll a waiter on every future first (several share each bucket).
+    for (futures, wakers) |*f, *w| {
+        try std.testing.expect(f.enrollWaiter(&w.waiter));
+    }
+
+    // Publish even futures first: ONLY even waiters should wake.
+    var i: usize = 0;
+    while (i < count) : (i += 2) futures[i].publish();
+    for (wakers, 0..) |*w, idx| {
+        const want: u32 = if (idx % 2 == 0) 1 else 0;
+        try std.testing.expectEqual(want, w.woken.load(.acquire));
+    }
+
+    // Publish odd futures next: every remaining waiter wakes exactly once.
+    i = 1;
+    while (i < count) : (i += 2) futures[i].publish();
+    for (wakers) |*w| {
+        try std.testing.expectEqual(@as(u32, 1), w.woken.load(.acquire));
+        try std.testing.expect(w.waiter.next == null);
+    }
+}
+
+test "concurrency: tight enroll-vs-publish race never strands a waiter" {
+    const rounds = 4000;
+    const WaiterBox = struct {
+        waiter: Waiter,
+        woken: std.atomic.Value(u32) = .init(0),
+        fn wake(w: *Waiter) void {
+            const self: *@This() = @fieldParentPtr("waiter", w);
+            self.woken.store(1, .release);
+        }
+    };
+    const Shared = struct {
+        future: Future = Future.init(),
+        round: std.atomic.Value(u32) = .init(0),
+        done: std.atomic.Value(u32) = .init(0),
+    };
+    var shared: Shared = .{};
+    const Enroller = struct {
+        fn run(s: *Shared) void {
+            var cur_round: u32 = 1;
+            while (cur_round <= rounds) : (cur_round += 1) {
+                while (s.round.load(.acquire) < cur_round) std.atomic.spinLoopHint();
+                var wb: WaiterBox = .{ .waiter = .{ .wake_fn = WaiterBox.wake } };
+                if (s.future.enrollWaiter(&wb.waiter)) {
+                    while (wb.woken.load(.acquire) == 0) std.atomic.spinLoopHint();
+                }
+                s.done.store(cur_round, .release);
+            }
+        }
+    };
+    var t = try std.Thread.spawn(.{}, Enroller.run, .{&shared});
+    defer t.join();
+    var r: u32 = 1;
+    while (r <= rounds) : (r += 1) {
+        shared.future = Future.initClaimed(1);
+        shared.round.store(r, .release);
+        if (r & 3 == 0) std.atomic.spinLoopHint();
+        shared.future.publish();
+        while (shared.done.load(.acquire) < r) std.atomic.spinLoopHint();
+    }
 }

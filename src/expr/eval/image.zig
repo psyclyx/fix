@@ -54,7 +54,7 @@ const page_size: usize = std.heap.page_size_min;
 const magic: [4]u8 = "FIXI".*;
 const footer_magic: [4]u8 = "END!".*;
 pub const checksum_seed: u64 = 0x1a6e_c4ec;
-const format_version: u32 = 13;
+const format_version: u32 = 14;
 
 pub const BaseSegLayout = struct {
     present: bool = false,
@@ -715,10 +715,11 @@ fn normalizeForSave(engine: *Engine) !void {
         while (id < count) : (id += 1) {
             if (free.isSet(id)) continue;
             const object = heap.rawObjectMut(id);
-            switch (object.*) {
-                .thunk => |*t| {
-                    const raw = t.future.state.load(.monotonic);
-                    if (raw == future_mod.poisoned_state) continue;
+            switch (object.tag()) {
+                .thunk => {
+                    const t = &object.thunk;
+                    const raw = t.future.loadRaw(.monotonic);
+                    if (future_mod.isPoisonedRaw(raw)) continue;
                     const state: future_mod.FutureState = @enumFromInt(future_mod.stateFieldRaw(raw));
                     const uncommitted_effects = state == .resolved and
                         (raw & future_mod.flag_has_effects != 0) and
@@ -755,13 +756,13 @@ fn normalizeForSave(engine: *Engine) !void {
                                 inc.edge_refs[id] = .{};
                                 inc.footprints[id] = 0;
                             } else if (raw & future_mod.flag_has_effects != 0) {
-                                _ = t.future.state.fetchAnd(~future_mod.flag_has_effects, .monotonic);
+                                t.clearHasEffects();
                             }
                         },
                         .unresolved => {},
                     }
                 },
-                .attrs => |*a| try heap.internalizeAttrPositions(a),
+                .attrs => try heap.internalizeAttrPositions(&object.attrs),
                 else => {},
             }
         }
@@ -1407,7 +1408,7 @@ fn writeIncremental(
     defer live_thunks.deinit(a);
     var total_edges: u64 = 0;
     for (objects, 0..) |*object, i| {
-        if (!free.isSet(i) and object.* == .thunk) {
+        if (!free.isSet(i) and object.tag() == .thunk) {
             live_thunks.set(i);
             total_edges += inc.edge_refs[i].len;
         }
@@ -1600,7 +1601,7 @@ fn readEdges(in: *MetaIn, allocator: std.mem.Allocator, out: *std.ArrayListUnman
 fn reencodeEdge(heap: *ObjectHeap, inc: *inc_rt.Tables, free: *const std.DynamicBitSetUnmanaged, edge: u64) u64 {
     return switch (inc_rt.decodeEdge(edge)) {
         .thunk => |dep| if (dep.id < heap.objectCount() and !free.isSet(dep.id) and
-            (inc.gens[dep.id] & ((1 << 30) - 1)) == dep.gen and heap.rawObject(dep.id).* == .thunk)
+            (inc.gens[dep.id] & ((1 << 30) - 1)) == dep.gen and heap.rawObject(dep.id).tag() == .thunk)
             inc_rt.thunkEdge(dep.id, 0)
         else
             dead_edge,
@@ -1656,7 +1657,7 @@ pub fn writeImportsDelta(
                 .thunk => |dep| blk: {
                     const tail_is_free = dep.id >= base_objects_count and dep.id < live_n and tail_free.isSet(dep.id - base_objects_count);
                     if (dep.id < live_n and !tail_is_free and
-                        (inc.gens[dep.id] & ((1 << 30) - 1)) == dep.gen and heap.rawObject(dep.id).* == .thunk)
+                        (inc.gens[dep.id] & ((1 << 30) - 1)) == dep.gen and heap.rawObject(dep.id).tag() == .thunk)
                         break :blk inc_rt.thunkEdge(dep.id, 0);
                     break :blk dead_edge;
                 },

@@ -25,32 +25,33 @@ pub fn walkObject(
 ) Sink.Error!void {
     try sink.objectSlot();
     const object = heap.objects.get(id);
-    switch (object.*) {
-        .list => |range| try sink.valueRange(heap, range),
-        .attrs => |attrs| {
-            try sink.attrRange(heap, attrs.range);
-            try sink.attrPositions(attrs.positions);
+    switch (object.tag()) {
+        .list => try sink.valueRange(heap, object.list.range),
+        .attrs => {
+            try sink.attrRange(heap, object.attrs.attrRange());
+            try sink.attrPositions(object.attrs.attrPositions());
         },
-        .merge_attrs => |merge| {
+        .merge_attrs => {
+            const merge = &object.merge_attrs;
             try sink.object(heap, merge.base);
             try sink.object(heap, merge.overlay);
-            const flattened = merge.flattened.load(.acquire);
+            const flattened = merge.loadFlattened(.acquire);
             if (flattened != heap_mod.no_flattened_attrs)
                 try sink.object(heap, flattened);
         },
-        .closure => |closure| {
-            try sink.chunk(closure.chunk_id);
-            try sink.valueRange(heap, closure.upvalues);
+        .closure => {
+            try sink.chunk(object.closure.chunk_id);
+            try sink.valueRange(heap, object.closure.upvalues);
         },
-        .builtin_closure => |closure| try sink.valueRange(heap, closure.args),
-        .partial_app => |partial| {
-            try sink.value(heap, partial.func);
-            try sink.valueRange(heap, partial.args);
+        .builtin_closure => try sink.valueRange(heap, object.builtin_closure.args),
+        .partial_app => {
+            try sink.value(heap, object.partial_app.func);
+            try sink.valueRange(heap, object.partial_app.args);
         },
-        .context_string => |string| try sink.attrRange(heap, string.context),
-        .thunk => |*thunk| try walkThunk(Sink, sink, heap, id, thunk),
+        .context_string => try sink.attrRange(heap, object.context_string.context),
+        .thunk => try walkThunk(Sink, sink, heap, id, &object.thunk),
         // Live-byte accounting for string text, for sinks that tally it.
-        .heap_string => |string| if (comptime @hasDecl(Sink, "stringBytes")) sink.stringBytes(string.bytes.len),
+        .heap_string => if (comptime @hasDecl(Sink, "stringBytes")) sink.stringBytes(object.heap_string.bytes.len),
         .boxed_int, .heap_string_inline => {},
     }
 }
@@ -62,8 +63,8 @@ fn walkThunk(
     id: ObjectId,
     thunk: *const thunk_mod.Thunk,
 ) Sink.Error!void {
-    const raw_state = thunk.future.state.load(.acquire);
-    if (raw_state == future_mod.poisoned_state) {
+    const raw_state = thunk.future.loadRaw(.acquire);
+    if (future_mod.isPoisonedRaw(raw_state)) {
         if (comptime heap_mod.gc_debug)
             @panic("gc: tracing a swept thunk -- a live object still references it (stale edge / missed root)");
         return;
@@ -120,7 +121,7 @@ pub inline fn walkDependencies(
         .thunk => |dep| {
             if (dep.id >= heap.objects.count()) continue;
             if (inc.gens[dep.id] & ((1 << 30) - 1) != dep.gen) continue;
-            if (heap.objects.get(dep.id).* != .thunk) continue;
+            if (heap.objects.get(dep.id).tag() != .thunk) continue;
             try sink.value(heap, Value.thunk(dep.id));
         },
         else => {},

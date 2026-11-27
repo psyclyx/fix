@@ -31,23 +31,25 @@ returns dead slots and ranges to worker-local lists. At a stop-the-world
 boundary, unused local entries are moved to shared overflow; a worker refills
 its local list from that overflow in batches.
 
-## `Object` union
+## `Object` union (32 bytes, 2 per cache line)
+
+`Object` is a **32-byte `extern union`** (align 8, 2 objects per 64-byte cache line, 128 per 4 KB page, zero cache-line splits, `id << 5` indexing) across every non-prof build mode. Every arm stores its immutable `ObjectTag` (`u8`, `.list = 0`) at byte 0 (for `.thunk`, bits `0..7` of `Future.raw`); `Object.tag()` reads byte 0 via a monotonic 64-bit load so concurrent `Future` atomics stay TSan-clean at zero runtime cost. Zeroed free slots naturally decode as inert empty `.list` (`tag = 0`).
 
 ```
-list          ValueRange
-attrs         AttrsObject { range: AttrRange, positions: AttrPosRange }
-merge_attrs   MergeAttrsObject { base, overlay: ObjectId, depth, flattened(atomic) }
-closure       { chunk_id: ChunkId, upvalues: ValueRange }
-builtin_closure { builtin_id: u16, args: ValueRange }
-thunk         Thunk                     // see thunks.md
-context_string { text: InternId, context: AttrRange }
-boxed_int     i64                       // out-of-i48 escape; see values.md
-partial_app   { func: Value, args: ValueRange }
-heap_string   { bytes: ByteRange, text_len: u32 }
-heap_string_inline { len: u8, text: [30]u8 }
+list               { tag, range: ValueRange }
+attrs              AttrsObject { tag, range_segment: u8, pos_kind, pos_len, range_offset, range_len, pos_storage }
+merge_attrs        MergeAttrsObject { tag, depth, base, overlay: ObjectId, flattened_raw(atomic) }
+closure            { tag, chunk_id: ChunkId, upvalues: ValueRange }
+builtin_closure    { tag, builtin_id: u16, args: ValueRange }
+thunk              Thunk                     // 32B: 8B Future + 24B Payload (see thunks.md)
+context_string     { tag, text: InternId, context: AttrRange }
+boxed_int          { tag, value: i64 }       // out-of-i48 escape; see values.md
+partial_app        { tag, args: ValueRange, func: Value }
+heap_string        { tag, text_len: u32, bytes: ByteRange }
+heap_string_inline { tag, len: u8, text: [30]u8 }
 ```
 
-Source positions live inside the `attrs` variant rather than in every object. `positions.len == 0` means "none" and is never sliced.
+Source positions live inside the `attrs` variant rather than in every object (`pos_kind == .none` means no positions; `.inline_pos` holds a single source span inline; `.range` points into `attr_positions`).
 
 ## Attrsets: structure-of-arrays, sorted, binary-searched, dup-rejecting
 

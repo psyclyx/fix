@@ -105,9 +105,10 @@ inline fn cachedAttrLookup(self: *VM, obj_id: types.ObjectId, name_id: InternId)
             prof_census.attr_cache_misses += 1;
             // Attr-lookup size census: bucket this compulsory binary
             // search by the set's entry count.
-            switch (self.heap.get(obj_id).*) {
-                .attrs => |*a| {
-                    const n: u64 = a.range.len;
+            const obj = self.heap.get(obj_id);
+            switch (obj.tag()) {
+                .attrs => {
+                    const n: u64 = obj.attrs.range_len;
                     const k: usize = @min(prof_census.allocation_buckets - 1, std.math.log2_int(u64, @max(2, n) - 1));
                     prof_census.al_size[k] += 1;
                     prof_census.al_probes[k] += if (n <= 1) 1 else std.math.log2_int(u64, n) + 1;
