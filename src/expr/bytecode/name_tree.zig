@@ -24,7 +24,7 @@ pub const NameId = u32;
 pub const root_name_id: NameId = 0;
 
 pub const NameTree = struct {
-    const Node = struct {
+    pub const Node = extern struct {
         parent: NameId,
         segment: types.InternId,
         /// A synthetic segment (λ, `(apply)`, node-tag) joins with `·` so the
@@ -40,12 +40,25 @@ pub const NameTree = struct {
         segment: types.InternId,
         synthetic: bool,
     };
-    const Store = segments.StableSegments(Node, .{ .first_segment_size = 64 }, @import("runtime").mem_tag.vma);
+    pub const Store = segments.StableSegments(Node, .{ .first_segment_size = 64 }, @import("runtime").mem_tag.vma);
 
     nodes: Store = .empty,
 
     pub fn deinit(self: *NameTree, allocator: std.mem.Allocator) void {
         self.nodes.deinit(allocator);
+    }
+
+    pub fn restoreMapped(
+        self: *NameTree,
+        allocator: std.mem.Allocator,
+        n: u32,
+        fd: std.posix.fd_t,
+        mapped_file: []const u8,
+        segs: []const Store.SegmentMapInfo,
+    ) !void {
+        if (self.nodes.count() != 0) return error.InvalidMapping;
+        for (segs) |info| try self.nodes.mapSegmentFromFile(allocator, fd, mapped_file, info);
+        self.nodes.setLoadedCount(n);
     }
 
     /// Intern a child name `parent`/`segment`. Returns its `NameId`.

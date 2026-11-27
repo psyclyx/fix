@@ -155,6 +155,10 @@ pub fn StableSegments(comptime T: type, comptime params_in: anytype, comptime Vm
         // no-SIGBUS/no-data-loss argument). All zero/false when the feature
         // is off or a segment came from the allocator.
         seg_owned: [segment_count]bool = @splat(false),
+        /// True for segments backed by direct mmap (e.g. MAP_PRIVATE heap image
+        /// overlays), which must always be unmapped in `deinit` regardless of
+        /// `overlay_enabled`.
+        seg_mapped: [segment_count]bool = @splat(false),
         seg_huge_frontier: [segment_count]usize = @splat(0),
         seg_huge_off: [segment_count]bool = @splat(false),
         /// Ordinary-page counterpart to the hugetlb frontier. When a segment
@@ -171,6 +175,13 @@ pub fn StableSegments(comptime T: type, comptime params_in: anytype, comptime Vm
 
         pub const empty: Self = .{};
 
+        pub const SegmentMapInfo = extern struct {
+            segment: u32,
+            len_slots: u32,
+            p1_off: u64,
+            p2_off: u64,
+        };
+
         pub fn setHugePolicy(self: *Self, policy: ?*hugetlb.Policy) void {
             self.huge_policy = policy;
         }
@@ -178,14 +189,16 @@ pub fn StableSegments(comptime T: type, comptime params_in: anytype, comptime Vm
         pub fn deinit(self: *Self, allocator: std.mem.Allocator) void {
             for (&self.segments, 0..) |*atom, i| {
                 const ptr = atom.load(.monotonic) orelse continue;
-                if (overlay_enabled and self.seg_owned[i]) {
+                if ((overlay_enabled and self.seg_owned[i]) or self.seg_mapped[i]) {
                     if (comptime params.vma_tag != null) Vma.unregisterRegion(@ptrCast(ptr));
                     const bytes: [*]align(page_size_min) u8 = @ptrCast(@alignCast(ptr));
-                    // One munmap covers the hugetlb-prefix + normal-tail VMAs;
+                    // One munmap covers the hugetlb/file-prefix + normal-tail VMAs;
                     // only the accounting needs to know the hugetlb share.
-                    std.posix.munmap(bytes[0..segmentBytes(@intCast(i))]);
+                    const map_bytes = std.mem.alignForward(usize, segmentBytes(@intCast(i)), page_size_min);
+                    std.posix.munmap(bytes[0..map_bytes]);
                     if (self.seg_huge_frontier[i] > 0) hugetlb.noteUnmapped(self.seg_huge_frontier[i]);
                     self.seg_owned[i] = false;
+                    self.seg_mapped[i] = false;
                     self.seg_huge_frontier[i] = 0;
                     self.seg_huge_off[i] = false;
                 } else if (comptime paired_enabled) {
@@ -201,6 +214,109 @@ pub fn StableSegments(comptime T: type, comptime params_in: anytype, comptime Vm
                 self.seg_populate_off[i] = false;
             }
             self.cursor.store(0, .monotonic);
+        }
+
+        pub fn segmentCap(segment: u32) u32 {
+            return segmentCapacity(segment);
+        }
+
+        pub fn canMapSegment(segment: u32) bool {
+            const cap = segmentCapacity(segment);
+            const p1_bytes = @as(usize, cap) * @sizeOf(T);
+            const total_bytes = segmentBytes(segment);
+            return (p1_bytes % page_size_min == 0) and (total_bytes % page_size_min == 0);
+        }
+
+        /// Restore segment `info.segment` from a page-aligned file mapping (for
+        /// heap image load). Large page-aligned segments reserve an anonymous
+        /// NORESERVE region and overlay `MAP_PRIVATE | MAP_FIXED` file slices
+        /// over the populated prefix of Plane 1 (and Plane 2 when paired);
+        /// tiny sub-page segments copy straight from `mapped_file`.
+        pub fn mapSegmentFromFile(
+            self: *Self,
+            allocator: std.mem.Allocator,
+            fd: std.posix.fd_t,
+            mapped_file: []const u8,
+            info: SegmentMapInfo,
+        ) !void {
+            if (info.segment >= segment_count) return error.InvalidMapping;
+            if (self.segments[info.segment].load(.monotonic) != null) return error.InvalidMapping;
+            const cap = segmentCapacity(info.segment);
+            if (info.len_slots > cap) return error.InvalidMapping;
+
+            if (canMapSegment(info.segment)) {
+                const total_bytes = segmentBytes(info.segment);
+                const mem = std.posix.mmap(
+                    null,
+                    total_bytes,
+                    .{ .READ = true, .WRITE = true },
+                    .{ .TYPE = .PRIVATE, .ANONYMOUS = true, .NORESERVE = true },
+                    -1,
+                    0,
+                ) catch return error.OutOfMemory;
+                errdefer std.posix.munmap(mem);
+
+                if (info.len_slots > 0) {
+                    const p1_map = std.mem.alignForward(usize, @as(usize, info.len_slots) * @sizeOf(T), page_size_min);
+                    if (info.p1_off % page_size_min != 0 or info.p1_off + p1_map > mapped_file.len) return error.InvalidMapping;
+                    _ = std.posix.mmap(
+                        mem.ptr,
+                        p1_map,
+                        .{ .READ = true, .WRITE = true },
+                        .{ .TYPE = .PRIVATE, .FIXED = true },
+                        fd,
+                        @intCast(info.p1_off),
+                    ) catch return error.OutOfMemory;
+
+                    if (comptime paired_enabled) {
+                        const p2_base: [*]align(page_size_min) u8 = @alignCast(mem.ptr + @as(usize, cap) * @sizeOf(T));
+                        const p2_map = std.mem.alignForward(usize, @as(usize, info.len_slots) * @sizeOf(Paired), page_size_min);
+                        if (info.p2_off % page_size_min != 0 or info.p2_off + p2_map > mapped_file.len) return error.InvalidMapping;
+                        _ = std.posix.mmap(
+                            p2_base,
+                            p2_map,
+                            .{ .READ = true, .WRITE = true },
+                            .{ .TYPE = .PRIVATE, .FIXED = true },
+                            fd,
+                            @intCast(info.p2_off),
+                        ) catch return error.OutOfMemory;
+                    }
+                }
+                const seg_ptr: [*]T = @ptrCast(@alignCast(mem.ptr));
+                if (comptime params.vma_tag) |tag| Vma.registerRegion(@ptrCast(seg_ptr), total_bytes, tag);
+                self.seg_mapped[info.segment] = true;
+                self.seg_huge_off[info.segment] = true;
+                self.seg_populate_off[info.segment] = true;
+                self.segments[info.segment].store(seg_ptr, .release);
+                return;
+            }
+
+            try self.ensureSegment(allocator, info.segment);
+            if (info.len_slots > 0) {
+                const p1_bytes = @as(usize, info.len_slots) * @sizeOf(T);
+                if (info.p1_off + p1_bytes > mapped_file.len) return error.InvalidMapping;
+                const dst1 = self.sliceMut(.{ .segment = info.segment, .offset = 0, .len = info.len_slots });
+                @memcpy(std.mem.sliceAsBytes(dst1), mapped_file[@intCast(info.p1_off)..][0..p1_bytes]);
+                if (comptime paired_enabled) {
+                    const p2_bytes = @as(usize, info.len_slots) * @sizeOf(Paired);
+                    if (info.p2_off + p2_bytes > mapped_file.len) return error.InvalidMapping;
+                    const dst2 = self.sliceSecondMut(.{ .segment = info.segment, .offset = 0, .len = info.len_slots });
+                    @memcpy(std.mem.sliceAsBytes(dst2), mapped_file[@intCast(info.p2_off)..][0..p2_bytes]);
+                }
+            }
+        }
+
+        pub fn setLoadedCursor(self: *Self, segment: u32, used: u32) void {
+            self.cursor.store(packCursor(segment, used), .release);
+        }
+
+        pub fn setLoadedCount(self: *Self, n: u32) void {
+            if (n == 0) {
+                self.cursor.store(0, .release);
+                return;
+            }
+            const last = locationOf(n - 1);
+            self.cursor.store(packCursor(last.segment, last.offset + 1), .release);
         }
 
         /// Find and back one range while `write_mu` is held, without advancing
@@ -822,6 +938,30 @@ pub fn FlatStore(comptime T: type, comptime params_in: anytype, comptime Vma: ty
             self.huge_frontier = 0;
             self.huge_grow_off = true;
             self.cursor.store(0, .monotonic);
+        }
+
+        /// Overlay `[0, alignForward(count_in * @sizeOf(T), page_size_min))`
+        /// with a `MAP_PRIVATE | MAP_FIXED` file mapping from `fd` at page-aligned
+        /// `file_offset`, disabling future hugetlb prefix overlays so loaded
+        /// slots can never be wiped.
+        pub fn mapFromFile(self: *Self, fd: std.posix.fd_t, file_offset: u64, file_size: usize, count_in: u32) !void {
+            if (self.cursor.load(.monotonic) != 0) return error.InvalidMapping;
+            if (count_in > params.max_slots) return error.InvalidMapping;
+            if (count_in == 0) return;
+            const map_len = std.mem.alignForward(usize, @as(usize, count_in) * @sizeOf(T), page_size_min);
+            if (file_offset % page_size_min != 0 or file_offset + map_len > file_size or map_len > byte_count)
+                return error.InvalidMapping;
+            const dst: [*]align(page_size_min) u8 = @ptrCast(@alignCast(self.base));
+            _ = std.posix.mmap(
+                dst,
+                map_len,
+                .{ .READ = true, .WRITE = true },
+                .{ .TYPE = .PRIVATE, .FIXED = true },
+                fd,
+                @intCast(file_offset),
+            ) catch return error.OutOfMemory;
+            self.huge_grow_off = true;
+            self.cursor.store(count_in, .release);
         }
 
         /// Reserve `len` consecutive slots. `allocator` ignored (see

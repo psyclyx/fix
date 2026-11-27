@@ -555,3 +555,105 @@ test "incremental: speculative undemanded trace does not leak on revision or ima
         try testing.expectEqual(@as(usize, 1), capture.count);
     }
 }
+
+test "image: rejects truncated, wrong-cookie, and corrupt-metadata images cleanly" {
+    var p = try Project.init();
+    defer p.deinit();
+    try p.write("a.nix", "{ x = import ./b.nix; }");
+    try p.write("b.nix", "42");
+    const source = try p.importSource(testing.allocator, "a.nix");
+    defer testing.allocator.free(source);
+    const image_path = try std.fs.path.join(testing.allocator, &.{ p.root, "state.img" });
+    defer testing.allocator.free(image_path);
+
+    const out = try imageStep(source, image_path, 0, false);
+    defer testing.allocator.free(out);
+    try testing.expectEqualStrings("{ x = 42; }", out);
+
+    const orig = try std.Io.Dir.cwd().readFileAlloc(io, image_path, testing.allocator, .limited(64 << 20));
+    defer testing.allocator.free(orig);
+
+    // 1. Truncated image -> .mismatch
+    {
+        const bad_path = try std.fs.path.join(testing.allocator, &.{ p.root, "trunc.img" });
+        defer testing.allocator.free(bad_path);
+        try std.Io.Dir.cwd().writeFile(io, .{ .sub_path = bad_path, .data = orig[0 .. orig.len - 8] });
+        var ev = try Engine.init(testing.allocator, .{ .worker_count = 0 });
+        defer ev.deinit();
+        ev.setFileIo(io);
+        try ev.enableIncremental();
+        try testing.expectEqual(.mismatch, try ev.loadImage(bad_path, source));
+    }
+
+    // 2. Flipped footer cookie -> .mismatch
+    {
+        const bad_path = try std.fs.path.join(testing.allocator, &.{ p.root, "cookie.img" });
+        defer testing.allocator.free(bad_path);
+        const dup = try testing.allocator.dupe(u8, orig);
+        defer testing.allocator.free(dup);
+        dup[dup.len - 16] ^= 0xff;
+        try std.Io.Dir.cwd().writeFile(io, .{ .sub_path = bad_path, .data = dup });
+        var ev = try Engine.init(testing.allocator, .{ .worker_count = 0 });
+        defer ev.deinit();
+        ev.setFileIo(io);
+        try ev.enableIncremental();
+        try testing.expectEqual(.mismatch, try ev.loadImage(bad_path, source));
+    }
+
+    // 3. Flipped metadata byte -> checksum .mismatch
+    {
+        const bad_path = try std.fs.path.join(testing.allocator, &.{ p.root, "meta.img" });
+        defer testing.allocator.free(bad_path);
+        const dup = try testing.allocator.dupe(u8, orig);
+        defer testing.allocator.free(dup);
+        dup[dup.len - 20] ^= 0x55;
+        try std.Io.Dir.cwd().writeFile(io, .{ .sub_path = bad_path, .data = dup });
+        var ev = try Engine.init(testing.allocator, .{ .worker_count = 0 });
+        defer ev.deinit();
+        ev.setFileIo(io);
+        try ev.enableIncremental();
+        try testing.expectEqual(.mismatch, try ev.loadImage(bad_path, source));
+    }
+}
+
+test "image: resumed run survives major GC and multi-generation re-save" {
+    var p = try Project.init();
+    defer p.deinit();
+    try p.write("a.nix", "let b = import ./b.nix; in { n = b.n; sum = builtins.foldl' (x: y: x + y) 0 (builtins.genList (i: i + b.n) 200); }");
+    try p.write("b.nix", "{ n = 1; }");
+    const source = try p.importSource(testing.allocator, "a.nix");
+    defer testing.allocator.free(source);
+    const image_path = try std.fs.path.join(testing.allocator, &.{ p.root, "gc.img" });
+    defer testing.allocator.free(image_path);
+
+    // Gen 1: cold eval -> save
+    {
+        const out = try imageStep(source, image_path, 2, false);
+        defer testing.allocator.free(out);
+        try testing.expectEqualStrings("{ n = 1; sum = 20100; }", out);
+    }
+    // Gen 2: reload -> edit -> force major GC -> re-save
+    try p.write("b.nix", "{ n = 2; }");
+    {
+        var ev = try Engine.init(testing.allocator, .{ .worker_count = 2 });
+        defer ev.deinit();
+        ev.setFileIo(io);
+        try ev.enableIncremental();
+        try testing.expectEqual(.loaded, try ev.loadImage(image_path, source));
+        _ = try ev.beginRevision();
+        const out = try render(&ev, source);
+        defer testing.allocator.free(out);
+        try testing.expectEqualStrings("{ n = 2; sum = 20300; }", out);
+        // Trigger both arming and a real major GC over the mapped image!
+        _ = ev.collectMajorNow();
+        _ = ev.collectMajorNow();
+        try ev.saveImage(image_path, source);
+    }
+    // Gen 3: reload image saved after major GC -> edit again -> verify parity
+    try p.write("b.nix", "{ n = 3; }");
+    {
+        const out = try imageStep(source, image_path, 2, true);
+        defer testing.allocator.free(out);
+        try testing.expectEqualStrings("{ n = 3; sum = 20500; }", out);
+    }
+}

@@ -91,9 +91,84 @@ pub const ChunkRegistry = struct {
         map: std.AutoHashMapUnmanaged(u64, ?*DedupCandidate) = .empty,
     };
 
+    /// Flat read-only open-addressing slot for deduplicating chunks loaded
+    /// from a `MAP_PRIVATE` heap image without eagerly indexing 100K+ chunks.
+    pub const BaseDedupSlot = extern struct {
+        hash32: u32 = 0,
+        id_plus1: ChunkId = 0,
+    };
+
+    /// Fixed-size ABI-pinned chunk record stored in a heap image so chunks can
+    /// be inspected (`chunkView`) and lazily materialized (`get`/`slot`) with
+    /// zero-copy slices directly into `image_blob`.
+    pub const ChunkRecord = extern struct {
+        name: name_tree_mod.NameId,
+        local_count: u16,
+        arity: u16,
+        strict_params: u8,
+        flags: u8,
+        strict_via_upvalue: u16,
+        trivial_kind: u8,
+        lambda_kind: u8,
+        trivial_u16_a: u16,
+        trivial_u16_b: u16,
+        trivial_u32: u32,
+        trivial_u64: u64,
+        strict_forced_upvalues: u64,
+        strict_deep_upvalues: u64,
+        body_span_file: types.InternId,
+        body_span_offset: u32,
+        body_span_len: u32,
+        body_span_line: u32,
+        body_span_column: u32,
+        lambda_bind_name: types.InternId,
+        code_off: u64,
+        code_len: u32,
+        constants_len: u32,
+        constants_off: u64,
+        function_args_off: u64,
+        function_args_len: u32,
+        function_arg_pos_len: u32,
+        function_arg_pos_off: u64,
+        attr_pos_off: u64,
+        attr_pos_len: u32,
+        attr_names_len: u32,
+        attr_names_off: u64,
+        capture_bytes_off: u64,
+        capture_bytes_len: u32,
+        source_map_len: u32,
+        source_map_off: u64,
+
+        pub const flag_body_is_substantial: u8 = 1 << 0;
+        pub const flag_spec_band_small: u8 = 1 << 1;
+        pub const flag_strict_param: u8 = 1 << 2;
+        pub const flag_has_strict_via_upvalue: u8 = 1 << 3;
+        pub const flag_has_body_span: u8 = 1 << 4;
+        pub const flag_body_span_has_file: u8 = 1 << 5;
+        pub const flag_lambda_has_bind: u8 = 1 << 6;
+        pub const flag_lambda_ellipsis: u8 = 1 << 7;
+    };
+
+    const ImageChunkPair = struct {
+        slot: ChunkSlot,
+        chunk: Chunk,
+    };
+
     allocator: std.mem.Allocator,
     chunks: Store,
     well_known: WellKnownChunks,
+    /// Chunks `[0, image_chunk_count)` are served lazily from the retained
+    /// `MAP_PRIVATE` heap image (`image_records` + `image_blob`); `chunks`
+    /// holds ids starting at `image_chunk_count` (0 on plain eval).
+    image_chunk_count: ChunkId = 0,
+    image_records: []const ChunkRecord = &.{},
+    image_blob: []const u8 = &.{},
+    image_slots: []std.atomic.Value(?*ChunkSlot) = &.{},
+    image_dedup: []const BaseDedupSlot = &.{},
+    image_dedup_mask: usize = 0,
+    /// Subset of image chunks `[0, image_chunk_count)` whose `constants` contain
+    /// at least one heap reference, so major GC skips untouched pure chunks.
+    image_heap_const_chunks: []const ChunkId = &.{},
     /// Always-on qualified-name tree (see `name_tree.zig`). The compiler
     /// populates it; each `ChunkSlot.name` indexes into it. Unlike the
     /// `capture_names` sidecar below, this is cheap and thread-safe, so names
@@ -215,6 +290,19 @@ pub const ChunkRegistry = struct {
     }
 
     pub fn deinit(self: *ChunkRegistry) void {
+        if (self.image_slots.len != 0) {
+            for (self.image_slots) |*atom| {
+                if (atom.load(.monotonic)) |slot_ptr| {
+                    const pair: *ImageChunkPair = @fieldParentPtr("slot", slot_ptr);
+                    // Slices borrow `image_blob`; only destroy the materialized pair.
+                    self.allocator.destroy(pair);
+                }
+            }
+            const bytes = std.mem.alignForward(usize, self.image_slots.len * @sizeOf(std.atomic.Value(?*ChunkSlot)), std.heap.page_size_min);
+            const ptr: [*]align(std.heap.page_size_min) u8 = @ptrCast(@alignCast(self.image_slots.ptr));
+            std.posix.munmap(ptr[0..bytes]);
+            self.image_slots = &.{};
+        }
         var id: u32 = 0;
         const total = self.chunks.count();
         while (id < total) : (id += 1) {
@@ -481,6 +569,9 @@ pub const ChunkRegistry = struct {
     pub fn registerDeduped(self: *ChunkRegistry, chunk: Chunk, name: name_tree_mod.NameId) !RegisterResult {
         if (self.unindexed_end.load(.acquire) != 0) try self.indexLoaded();
         const h = contentHash(&chunk);
+        if (self.baseDedupLookup(h, &chunk)) |existing_id| {
+            return .{ .id = existing_id, .reused = true, .new_id = null };
+        }
         const shard = &self.dedup_shards[@as(usize, @intCast(h >> 58))];
 
         // Snapshot the immutable candidate chain under the shard lock, then do
@@ -525,6 +616,309 @@ pub const ChunkRegistry = struct {
         gop.value_ptr.* = new_candidate;
         if (!self.solo) shard.mu.unlock();
         return .{ .id = id, .reused = false, .new_id = id };
+    }
+
+    fn baseDedupLookup(self: *const ChunkRegistry, h: u64, chunk: *const Chunk) ?ChunkId {
+        if (self.image_dedup.len == 0) return null;
+        const tag: u32 = @truncate(h >> 32);
+        var pos: usize = @truncate(h & self.image_dedup_mask);
+        while (true) : (pos = (pos + 1) & self.image_dedup_mask) {
+            const entry = self.image_dedup[pos];
+            if (entry.id_plus1 == 0) return null;
+            if (entry.hash32 != tag) continue;
+            const id = entry.id_plus1 - 1;
+            if (id < self.image_chunk_count) {
+                const view = self.chunkView(id) orelse continue;
+                if (contentEql(&view, chunk)) return id;
+            }
+        }
+    }
+
+    fn sliceFromBlob(comptime T: type, blob: []const u8, off: u64, len: u32) error{ImageCorrupt}![]T {
+        if (len == 0) return &.{};
+        const byte_len = @as(usize, len) * @sizeOf(T);
+        if (off % @alignOf(T) != 0 or off > blob.len or byte_len > blob.len - @as(usize, @intCast(off)))
+            return error.ImageCorrupt;
+        const ptr: [*]T = @ptrCast(@alignCast(@constCast(blob[@intCast(off)..].ptr)));
+        return ptr[0..len];
+    }
+
+    /// Decode a persisted `ChunkRecord` into a stack-local `Chunk` whose slices
+    /// borrow directly from `blob` (zero heap allocation, zero copy).
+    pub fn decodeRecord(rec: *const ChunkRecord, blob: []const u8) error{ImageCorrupt}!Chunk {
+        const trivial: TrivialBody = switch (rec.trivial_kind) {
+            0 => .none,
+            1 => .{ .identity_upvalue = rec.trivial_u16_a },
+            2 => .{ .closure_zero = rec.trivial_u32 },
+            3 => .{ .closure_captures = .{
+                .closure_chunk_id = rec.trivial_u32,
+                .inner_descriptors_offset = rec.trivial_u16_a,
+                .inner_descriptors_len = rec.trivial_u16_b,
+            } },
+            4 => .builtins,
+            5 => .{ .literal = .{ .bits = rec.trivial_u64 } },
+            6 => .{ .attr_access = .{ .upvalue_index = rec.trivial_u16_a, .name = rec.trivial_u16_b } },
+            else => return error.ImageCorrupt,
+        };
+        const lambda_pattern: LambdaPattern = switch (rec.lambda_kind) {
+            0 => .none,
+            1 => .{ .var_pat = rec.lambda_bind_name },
+            2 => .{ .attrs_pat = .{
+                .bind_name = rec.lambda_bind_name,
+                .has_bind = (rec.flags & ChunkRecord.flag_lambda_has_bind) != 0,
+                .ellipsis = (rec.flags & ChunkRecord.flag_lambda_ellipsis) != 0,
+            } },
+            else => return error.ImageCorrupt,
+        };
+        const body_span: ?Chunk.SourceSpan = if ((rec.flags & ChunkRecord.flag_has_body_span) != 0) .{
+            .file = if ((rec.flags & ChunkRecord.flag_body_span_has_file) != 0) rec.body_span_file else null,
+            .offset = rec.body_span_offset,
+            .len = rec.body_span_len,
+            .line = rec.body_span_line,
+            .column = rec.body_span_column,
+        } else null;
+        return .{
+            .code = try sliceFromBlob(u8, blob, rec.code_off, rec.code_len),
+            .constants = try sliceFromBlob(Value, blob, rec.constants_off, rec.constants_len),
+            .local_count = rec.local_count,
+            .arity = rec.arity,
+            .strict_params = rec.strict_params,
+            .scheduling = .{
+                .body_is_substantial = (rec.flags & ChunkRecord.flag_body_is_substantial) != 0,
+                .spec_band_small = (rec.flags & ChunkRecord.flag_spec_band_small) != 0,
+                .strictness = .{
+                    .forced_upvalues = rec.strict_forced_upvalues,
+                    .deep_upvalues = rec.strict_deep_upvalues,
+                },
+                .trivial = trivial,
+                .strict_param = (rec.flags & ChunkRecord.flag_strict_param) != 0,
+                .strict_via_upvalue = if ((rec.flags & ChunkRecord.flag_has_strict_via_upvalue) != 0) rec.strict_via_upvalue else null,
+            },
+            .function_args = try sliceFromBlob(@import("runtime").heap.AttrEntry, blob, rec.function_args_off, rec.function_args_len),
+            .function_arg_pos = try sliceFromBlob(@import("runtime").heap.AttrPosEntry, blob, rec.function_arg_pos_off, rec.function_arg_pos_len),
+            .attr_pos = try sliceFromBlob(@import("runtime").heap.AttrPosEntry, blob, rec.attr_pos_off, rec.attr_pos_len),
+            .attr_names = try sliceFromBlob(types.InternId, blob, rec.attr_names_off, rec.attr_names_len),
+            .capture_bytes = try sliceFromBlob(u8, blob, rec.capture_bytes_off, rec.capture_bytes_len),
+            .source_map = try sliceFromBlob(Chunk.SourceMapEntry, blob, rec.source_map_off, rec.source_map_len),
+            .body_span = body_span,
+            .lambda_pattern = lambda_pattern,
+        };
+    }
+
+    /// Encode `chunk` and its `name` into a `ChunkRecord` whose slice offsets
+    /// have already been placed in `blob`.
+    pub fn encodeRecord(
+        chunk: *const Chunk,
+        name: name_tree_mod.NameId,
+        code_off: u64,
+        constants_off: u64,
+        function_args_off: u64,
+        function_arg_pos_off: u64,
+        attr_pos_off: u64,
+        attr_names_off: u64,
+        capture_bytes_off: u64,
+        source_map_off: u64,
+    ) ChunkRecord {
+        var flags: u8 = 0;
+        if (chunk.scheduling.body_is_substantial) flags |= ChunkRecord.flag_body_is_substantial;
+        if (chunk.scheduling.spec_band_small) flags |= ChunkRecord.flag_spec_band_small;
+        if (chunk.scheduling.strict_param) flags |= ChunkRecord.flag_strict_param;
+        if (chunk.scheduling.strict_via_upvalue != null) flags |= ChunkRecord.flag_has_strict_via_upvalue;
+        if (chunk.body_span != null) flags |= ChunkRecord.flag_has_body_span;
+        if (chunk.body_span) |bs| if (bs.file != null) {
+            flags |= ChunkRecord.flag_body_span_has_file;
+        };
+        var trivial_kind: u8 = 0;
+        var trivial_u16_a: u16 = 0;
+        var trivial_u16_b: u16 = 0;
+        var trivial_u32: u32 = 0;
+        var trivial_u64: u64 = 0;
+        switch (chunk.scheduling.trivial) {
+            .none => trivial_kind = 0,
+            .identity_upvalue => |idx| {
+                trivial_kind = 1;
+                trivial_u16_a = idx;
+            },
+            .closure_zero => |cid| {
+                trivial_kind = 2;
+                trivial_u32 = cid;
+            },
+            .closure_captures => |cc| {
+                trivial_kind = 3;
+                trivial_u32 = cc.closure_chunk_id;
+                trivial_u16_a = cc.inner_descriptors_offset;
+                trivial_u16_b = cc.inner_descriptors_len;
+            },
+            .builtins => trivial_kind = 4,
+            .literal => |v| {
+                trivial_kind = 5;
+                trivial_u64 = v.bits;
+            },
+            .attr_access => |aa| {
+                trivial_kind = 6;
+                trivial_u16_a = aa.upvalue_index;
+                trivial_u16_b = aa.name;
+            },
+        }
+        var lambda_kind: u8 = 0;
+        var lambda_bind_name: types.InternId = 0;
+        switch (chunk.lambda_pattern) {
+            .none => lambda_kind = 0,
+            .var_pat => |id| {
+                lambda_kind = 1;
+                lambda_bind_name = id;
+            },
+            .attrs_pat => |ap| {
+                lambda_kind = 2;
+                lambda_bind_name = ap.bind_name;
+                if (ap.has_bind) flags |= ChunkRecord.flag_lambda_has_bind;
+                if (ap.ellipsis) flags |= ChunkRecord.flag_lambda_ellipsis;
+            },
+        }
+        return .{
+            .name = name,
+            .local_count = chunk.local_count,
+            .arity = chunk.arity,
+            .strict_params = chunk.strict_params,
+            .flags = flags,
+            .strict_via_upvalue = chunk.scheduling.strict_via_upvalue orelse 0,
+            .trivial_kind = trivial_kind,
+            .lambda_kind = lambda_kind,
+            .trivial_u16_a = trivial_u16_a,
+            .trivial_u16_b = trivial_u16_b,
+            .trivial_u32 = trivial_u32,
+            .trivial_u64 = trivial_u64,
+            .strict_forced_upvalues = chunk.scheduling.strictness.forced_upvalues,
+            .strict_deep_upvalues = chunk.scheduling.strictness.deep_upvalues,
+            .body_span_file = if (chunk.body_span) |bs| (bs.file orelse 0) else 0,
+            .body_span_offset = if (chunk.body_span) |bs| bs.offset else 0,
+            .body_span_len = if (chunk.body_span) |bs| bs.len else 0,
+            .body_span_line = if (chunk.body_span) |bs| bs.line else 0,
+            .body_span_column = if (chunk.body_span) |bs| bs.column else 0,
+            .lambda_bind_name = lambda_bind_name,
+            .code_off = code_off,
+            .code_len = @intCast(chunk.code.len),
+            .constants_len = @intCast(chunk.constants.len),
+            .constants_off = constants_off,
+            .function_args_off = function_args_off,
+            .function_args_len = @intCast(chunk.function_args.len),
+            .function_arg_pos_len = @intCast(chunk.function_arg_pos.len),
+            .function_arg_pos_off = function_arg_pos_off,
+            .attr_pos_off = attr_pos_off,
+            .attr_pos_len = @intCast(chunk.attr_pos.len),
+            .attr_names_len = @intCast(chunk.attr_names.len),
+            .attr_names_off = attr_names_off,
+            .capture_bytes_off = capture_bytes_off,
+            .capture_bytes_len = @intCast(chunk.capture_bytes.len),
+            .source_map_len = @intCast(chunk.source_map.len),
+            .source_map_off = source_map_off,
+        };
+    }
+
+    /// Stack-local view of chunk `id` without materializing a heap `ChunkSlot`
+    /// for untouched image chunks (used by save, stats, and `baseDedupLookup`).
+    pub fn chunkView(self: *const ChunkRegistry, id: ChunkId) ?Chunk {
+        if (id < self.image_chunk_count) {
+            return decodeRecord(&self.image_records[id], self.image_blob) catch null;
+        }
+        const local_id = id - self.image_chunk_count;
+        if (local_id >= self.chunks.count()) return null;
+        return self.chunks.get(local_id).ptr.*;
+    }
+
+    pub fn nameOfFast(self: *const ChunkRegistry, id: ChunkId) ?name_tree_mod.NameId {
+        if (id < self.image_chunk_count) return self.image_records[id].name;
+        const local_id = id - self.image_chunk_count;
+        if (local_id >= self.chunks.count()) return null;
+        return self.chunks.get(local_id).name;
+    }
+
+    pub fn imageChunkCount(self: *const ChunkRegistry) ChunkId {
+        return self.image_chunk_count;
+    }
+
+    pub fn imageHeapConstChunks(self: *const ChunkRegistry) []const ChunkId {
+        return self.image_heap_const_chunks;
+    }
+
+    /// Install lazily-materialized image chunks `[0, records.len)` backed by
+    /// the retained `MAP_PRIVATE` image mapping. Verifies every startup chunk
+    /// (`0..startup`) agrees structurally before replacing `self.chunks`.
+    pub fn restoreMapped(
+        self: *ChunkRegistry,
+        records: []const ChunkRecord,
+        blob: []const u8,
+        dedup: []const BaseDedupSlot,
+        heap_const_chunks: []const ChunkId,
+    ) !void {
+        if (self.image_chunk_count != 0) return error.ImageMismatch;
+        const startup = self.chunks.count();
+        if (records.len < startup) return error.ImageMismatch;
+        if (dedup.len != 0 and (dedup.len < 64 or (dedup.len & (dedup.len - 1)) != 0)) return error.ImageCorrupt;
+
+        var id: ChunkId = 0;
+        while (id < startup) : (id += 1) {
+            const view = try decodeRecord(&records[id], blob);
+            const existing = self.chunks.get(id).ptr;
+            if (!contentEql(existing, &view)) return error.ImageMismatch;
+        }
+        for (heap_const_chunks) |cid| if (cid >= records.len) return error.ImageCorrupt;
+
+        const map_bytes = std.mem.alignForward(usize, records.len * @sizeOf(std.atomic.Value(?*ChunkSlot)), std.heap.page_size_min);
+        const mem = std.posix.mmap(
+            null,
+            map_bytes,
+            .{ .READ = true, .WRITE = true },
+            .{ .TYPE = .PRIVATE, .ANONYMOUS = true, .NORESERVE = true },
+            -1,
+            0,
+        ) catch return error.OutOfMemory;
+        const slot_ptr: [*]std.atomic.Value(?*ChunkSlot) = @ptrCast(@alignCast(mem.ptr));
+
+        // Release the eager startup chunks: `0..records.len` now serve uniformly
+        // through `image_slots` / `image_records`, and newly compiled chunks
+        // append into `self.chunks` starting at `id = records.len`.
+        id = 0;
+        while (id < startup) : (id += 1) {
+            const chunk = self.chunks.get(id).ptr;
+            chunk.deinit(self.allocator);
+            self.allocator.destroy(chunk);
+        }
+        self.chunks.deinit(self.allocator);
+        self.chunks = .empty;
+
+        self.image_chunk_count = @intCast(records.len);
+        self.image_records = records;
+        self.image_blob = blob;
+        self.image_slots = slot_ptr[0..records.len];
+        self.image_dedup = dedup;
+        self.image_dedup_mask = if (dedup.len != 0) dedup.len - 1 else 0;
+        self.image_heap_const_chunks = heap_const_chunks;
+    }
+
+    fn materializeImageSlot(self: *const ChunkRegistry, id: ChunkId) *ChunkSlot {
+        const mutable = @constCast(self);
+        const pair = mutable.allocator.create(ImageChunkPair) catch @panic("image chunk materialize OOM");
+        const rec = &self.image_records[id];
+        pair.chunk = decodeRecord(rec, self.image_blob) catch @panic("corrupt image chunk record");
+        pair.slot = .{
+            .ptr = &pair.chunk,
+            .name = rec.name,
+            .trivial = pair.chunk.scheduling.trivial,
+            .body_is_substantial = pair.chunk.scheduling.body_is_substantial,
+            .spec_band_small = pair.chunk.scheduling.spec_band_small,
+            .strict_param = pair.chunk.scheduling.strict_param,
+            .strict_via_upvalue = pair.chunk.scheduling.strict_via_upvalue,
+        };
+        if (mutable.image_slots[id].cmpxchgStrong(null, &pair.slot, .acq_rel, .acquire)) |existing| {
+            mutable.allocator.destroy(pair);
+            return existing.?;
+        }
+        return &pair.slot;
+    }
+
+    inline fn getImageSlotMut(self: *const ChunkRegistry, id: ChunkId) *ChunkSlot {
+        return self.image_slots[id].load(.acquire) orelse self.materializeImageSlot(id);
     }
 
     /// Chunks `[unindexed_start, unindexed_end)` were registered without
@@ -601,11 +995,11 @@ pub const ChunkRegistry = struct {
             .strict_param = stored.scheduling.strict_param,
             .strict_via_upvalue = stored.scheduling.strict_via_upvalue,
         };
-        const id = if (self.solo)
+        const local_id = if (self.solo)
             try self.chunks.appendSerial(self.allocator, new_slot)
         else
             try self.chunks.append(self.allocator, new_slot);
-        return id;
+        return self.image_chunk_count + local_id;
     }
 
     fn enterRegistration(self: *ChunkRegistry) void {
@@ -626,6 +1020,7 @@ pub const ChunkRegistry = struct {
 
     const BatchInitialize = struct {
         store: *Store,
+        base_id: ChunkId,
         chunks: []const Chunk,
         names: []const name_tree_mod.NameId,
         ids: []ChunkId,
@@ -637,7 +1032,7 @@ pub const ChunkRegistry = struct {
             const self: *BatchInitialize = @ptrCast(@alignCast(raw));
             std.debug.assert(len == self.chunks.len);
             for (self.ids, 0..) |*id, i|
-                id.* = first_id + @as(u32, @intCast(i));
+                id.* = self.base_id + first_id + @as(u32, @intCast(i));
             try self.prepare(self.prepare_context, self.ids);
             for (self.chunks, self.names, self.stored, 0..) |chunk, name, ptr, i| {
                 ptr.* = chunk;
@@ -688,6 +1083,7 @@ pub const ChunkRegistry = struct {
         defer if (!self.solo) self.batch_gate.store(0, .release);
         var initialize: BatchInitialize = .{
             .store = &self.chunks,
+            .base_id = self.image_chunk_count,
             .chunks = chunks,
             .names = names,
             .ids = out_ids,
@@ -706,14 +1102,18 @@ pub const ChunkRegistry = struct {
     }
 
     pub fn get(self: *const ChunkRegistry, id: ChunkId) ?*const Chunk {
-        if (id >= self.chunks.count()) return null;
-        return self.chunks.get(id).ptr;
+        if (id < self.image_chunk_count) return self.getImageSlotMut(id).ptr;
+        const local_id = id - self.image_chunk_count;
+        if (local_id >= self.chunks.count()) return null;
+        return self.chunks.get(local_id).ptr;
     }
 
     /// Dense-slot accessor for the hot metadata paths (see `ChunkSlot`).
     pub fn slot(self: *const ChunkRegistry, id: ChunkId) ?*const ChunkSlot {
-        if (id >= self.chunks.count()) return null;
-        return self.chunks.get(id);
+        if (id < self.image_chunk_count) return self.getImageSlotMut(id);
+        const local_id = id - self.image_chunk_count;
+        if (local_id >= self.chunks.count()) return null;
+        return self.chunks.get(local_id);
     }
 
     /// Novelty test-and-set (`FIX_SPEC_NOVEL`): returns true exactly once
@@ -722,12 +1122,14 @@ pub const ChunkRegistry = struct {
     /// creations on different workers race benignly (one wins the novel
     /// slot, the rest take the bulk lane).
     pub fn markSpecSubmitted(self: *ChunkRegistry, id: ChunkId) bool {
-        if (id >= self.chunks.count()) return false;
-        return self.chunks.getMut(id).spec_submitted.swap(1, .monotonic) == 0;
+        if (id < self.image_chunk_count) return self.getImageSlotMut(id).spec_submitted.swap(1, .monotonic) == 0;
+        const local_id = id - self.image_chunk_count;
+        if (local_id >= self.chunks.count()) return false;
+        return self.chunks.getMut(local_id).spec_submitted.swap(1, .monotonic) == 0;
     }
 
     pub fn count(self: *const ChunkRegistry) u32 {
-        return self.chunks.count();
+        return self.image_chunk_count + self.chunks.count();
     }
 
     pub const Stats = struct {
@@ -761,7 +1163,7 @@ pub const ChunkRegistry = struct {
 
     pub fn stats(self: *const ChunkRegistry) Stats {
         var result: Stats = .{
-            .chunks = self.chunks.count(),
+            .chunks = self.count(),
             .code_bytes = 0,
             .const_count = 0,
             .source_map_entries = 0,
@@ -773,7 +1175,7 @@ pub const ChunkRegistry = struct {
         };
         var id: u32 = 0;
         while (id < result.chunks) : (id += 1) {
-            const ch = self.chunks.get(id).ptr;
+            const ch = self.chunkView(id) orelse continue;
             const len: u32 = @intCast(ch.code.len);
             result.code_bytes += len;
             result.const_count += ch.constants.len;

@@ -278,6 +278,7 @@ pub fn armTracking(heap: *ObjectHeap) void {
 /// tracked, so there is nothing to reclaim yet. The pre-arming heap is
 /// charged to the old generation as live.
 pub fn armLazy(heap: *ObjectHeap) void {
+    heap.ensureImageFreeListsLoaded();
     armTracking(heap);
     heap.collection.old_bytes = heap.totalReservedBytes();
     heap.collection.old_bytes_at_major = heap.collection.old_bytes;

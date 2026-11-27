@@ -20,10 +20,17 @@ const sync = @import("base").sync;
 const mem_tag = @import("mem_tag.zig");
 const InternId = types.InternId;
 
-const Entry = struct {
+pub const Entry = extern struct {
     segment: u32,
     offset: u32,
     len: u32,
+};
+
+/// Flat read-only open-addressing slot for persisted intern tables (0 = empty,
+/// otherwise `id_plus1 - 1` is the `InternId`).
+pub const BaseSlot = extern struct {
+    hash32: u32 = 0,
+    id_plus1: InternId = 0,
 };
 
 /// First 8 bytes of the string, big-endian, zero-padded: comparing two
@@ -45,8 +52,8 @@ pub fn stringPrefix(s: []const u8) u64 {
 // hundreds of inserts. First segments sized >= one refill chunk: a smaller
 // first segment cannot host the first refill, which would skip it —
 // leaving id 0 unallocated and breaking the empty-string sentinel.
-const EntryStore = segments.StableSegments(Entry, .{ .first_segment_size = 256, .tlab_chunk_slots = 256 }, mem_tag.vma);
-const ByteStore = segments.StableSegments(u8, .{ .first_segment_size = 4096, .tlab_chunk_slots = 4096 }, mem_tag.vma);
+pub const EntryStore = segments.StableSegments(Entry, .{ .first_segment_size = 256, .tlab_chunk_slots = 256 }, mem_tag.vma);
+pub const ByteStore = segments.StableSegments(u8, .{ .first_segment_size = 4096, .tlab_chunk_slots = 4096 }, mem_tag.vma);
 
 const shard_count: u32 = 64;
 const shard_mask: u64 = shard_count - 1;
@@ -180,6 +187,12 @@ pub const InternTable = struct {
     /// the input's hash. `entries` and `data` remain global so that ids
     /// stay dense and `get()` doesn't need to know the shard.
     shards: [shard_count]Shard,
+    /// Borrowed flat read-only lookup table from a `MAP_PRIVATE` heap image.
+    /// Probed lock-free before touching `shards`, so resumed runs never need
+    /// to pre-allocate or populate 64 shard hashmaps for existing strings.
+    base_lookup: []const BaseSlot = &.{},
+    base_mask: usize = 0,
+    base_count: u32 = 0,
     /// Unique-per-init identifier the thread-local intern cache uses to
     /// avoid stale-hit races when an InternTable is recreated at the
     /// same heap address.
@@ -255,12 +268,113 @@ pub const InternTable = struct {
         }
     }
 
+    /// Build a flat open-addressing lookup table covering every filled string
+    /// currently in this table (both `base_lookup` and `shards`), for saving
+    /// into a zero-copy heap image.
+    pub fn buildBaseLookup(self: *InternTable, allocator: std.mem.Allocator) !struct { slots: []BaseSlot, count: u32 } {
+        var filled = try self.filledIds(allocator);
+        defer filled.deinit(allocator);
+        const n = self.entries.count();
+        var filled_count: u32 = 0;
+        var id: u32 = 0;
+        while (id < n) : (id += 1) filled_count += @intFromBool(filled.isSet(id));
+        const min_slots = @max(@as(usize, filled_count) * 10 / 6 + 1, 64);
+        const cap = std.math.ceilPowerOfTwo(usize, min_slots) catch return error.OutOfMemory;
+        const slots = try allocator.alloc(BaseSlot, cap);
+        @memset(slots, .{});
+        const mask = cap - 1;
+        id = 0;
+        while (id < n) : (id += 1) {
+            if (!filled.isSet(id)) continue;
+            const h = hashString(self.get(id));
+            const tag: u32 = @truncate(h >> 32);
+            var pos: usize = @truncate(h & mask);
+            while (slots[pos].id_plus1 != 0) : (pos = (pos + 1) & mask) {}
+            slots[pos] = .{ .hash32 = tag, .id_plus1 = id + 1 };
+        }
+        return .{ .slots = slots, .count = filled_count };
+    }
+
+    /// Replace this freshly initialized table with direct `MAP_PRIVATE`-mapped
+    /// entry/byte segments and a borrowed read-only `base_lookup` table from a
+    /// heap image. Verifies every startup string already interned in `self`
+    /// agrees identically before committing.
+    pub fn restoreMapped(
+        self: *InternTable,
+        entries_count: u32,
+        data_count: u32,
+        base_count: u32,
+        base_lookup: []const BaseSlot,
+        fd: std.posix.fd_t,
+        mapped_file: []const u8,
+        entry_segs: []const EntryStore.SegmentMapInfo,
+        data_segs: []const ByteStore.SegmentMapInfo,
+    ) !void {
+        if (entries_count == 0 or base_lookup.len < 64 or (base_lookup.len & (base_lookup.len - 1)) != 0)
+            return error.InvalidInternImage;
+        const allocator = self.allocator;
+        var next: InternTable = .{
+            .allocator = allocator,
+            .entries = .empty,
+            .data = .empty,
+            .shards = [_]Shard{.{}} ** shard_count,
+            .base_lookup = base_lookup,
+            .base_mask = base_lookup.len - 1,
+            .base_count = base_count,
+            .token = next_table_token.fetchAdd(1, .monotonic),
+            .solo = self.solo,
+        };
+        errdefer next.deinit();
+
+        for (entry_segs) |info| {
+            next.entries.mapSegmentFromFile(allocator, fd, mapped_file, info) catch return error.InvalidInternImage;
+        }
+        next.entries.setLoadedCount(entries_count);
+        for (data_segs) |info| {
+            next.data.mapSegmentFromFile(allocator, fd, mapped_file, info) catch return error.InvalidInternImage;
+        }
+        next.data.setLoadedCount(data_count);
+
+        if (next.get(0).len != 0) return error.InvalidInternImage;
+
+        // Every startup string already interned in this engine must match id-for-id.
+        var filled = try self.filledIds(allocator);
+        defer filled.deinit(allocator);
+        const existing = self.entries.count();
+        var id: u32 = 0;
+        while (id < existing) : (id += 1) {
+            if (!filled.isSet(id)) continue;
+            if (id >= entries_count) return error.ImageMismatch;
+            if (!std.mem.eql(u8, next.get(id), self.get(id))) return error.ImageMismatch;
+        }
+
+        self.deinit();
+        self.* = next;
+    }
+
+    inline fn baseLookup(self: *const InternTable, h: u64, s: []const u8) ?InternId {
+        if (self.base_lookup.len == 0) return null;
+        const tag: u32 = @truncate(h >> 32);
+        var pos: usize = @truncate(h & self.base_mask);
+        while (true) : (pos = (pos + 1) & self.base_mask) {
+            const slot = self.base_lookup[pos];
+            if (slot.id_plus1 == 0) return null;
+            if (slot.hash32 != tag) continue;
+            const id = slot.id_plus1 - 1;
+            if (std.mem.eql(u8, self.get(id), s)) return id;
+        }
+    }
+
     /// Which ids name an interned string, as a bitset over `0..count` (a
     /// worker's reserved-but-unfilled chunk tail leaves holes, with garbage
     /// entries). The lookup maps hold exactly the filled ids. Caller owns
     /// the result; table must be quiescent.
     pub fn filledIds(self: *InternTable, allocator: std.mem.Allocator) !std.DynamicBitSetUnmanaged {
-        var bits = try std.DynamicBitSetUnmanaged.initEmpty(allocator, self.entries.count());
+        const n = self.entries.count();
+        var bits = try std.DynamicBitSetUnmanaged.initEmpty(allocator, n);
+        for (self.base_lookup) |slot| {
+            if (slot.id_plus1 != 0 and slot.id_plus1 - 1 < n) bits.set(slot.id_plus1 - 1);
+        }
         for (&self.shards) |*shard| {
             var it = shard.lookup.keyIterator();
             while (it.next()) |id| bits.set(id.*);
@@ -284,6 +398,10 @@ pub const InternTable = struct {
         // the bytes keeps the comparison branch-local (one cache line
         // per slot) instead of paying a `data.slice` indirection.
         if (threadCacheLookup(self.token, h, s)) |id| return id;
+        if (self.baseLookup(h, s)) |id| {
+            threadCacheStore(self.token, h, s, id);
+            return id;
+        }
 
         const shard = &self.shards[h & shard_mask];
 
@@ -339,9 +457,14 @@ pub const InternTable = struct {
     pub fn probe(self: *InternTable, s: []const u8) ?InternId {
         const h = hashString(s);
         if (threadCacheLookup(self.token, h, s)) |id| return id;
+        if (self.baseLookup(h, s)) |id| {
+            threadCacheStore(self.token, h, s, id);
+            return id;
+        }
         const shard = &self.shards[h & shard_mask];
         if (!self.solo) shard.mu.lock();
         defer if (!self.solo) shard.mu.unlock();
+        if (shard.lookup.count() == 0) return null;
         const adapter = StringAdapter{ .table = self, .precomputed_hash = h };
         const id = shard.lookup.getKeyAdapted(s, adapter) orelse return null;
         threadCacheStore(self.token, h, s, id);

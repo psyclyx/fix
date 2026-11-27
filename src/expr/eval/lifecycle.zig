@@ -86,4 +86,10 @@ fn destroy(engine: anytype) void {
     engine.registry.deinit();
     engine.intern.deinit();
     engine.builtins_value = null;
+    // Unmap the retained heap-image file mapping LAST, after heap, deferred,
+    // chunk registry, and intern table have released every slice borrowing it.
+    if (engine.image_mapping) |mapping| {
+        std.posix.munmap(mapping);
+        engine.image_mapping = null;
+    }
 }

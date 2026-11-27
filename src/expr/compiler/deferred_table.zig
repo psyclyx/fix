@@ -107,12 +107,71 @@ pub const Entry = struct {
 pub const Table = struct {
     pub const Stats = struct { registered: u32, compiled: u32 };
 
+    pub const Span32 = extern struct {
+        off: u64,
+        len: u32,
+        pad: u32 = 0,
+    };
+
+    pub const ScopeSpan = extern struct {
+        first_cap: u32,
+        cap_len: u32,
+    };
+
+    pub const CapRecord = extern struct {
+        name_off: u64,
+        name_len: u32,
+        name_id: u32,
+        kind: u8,
+        pad: [3]u8 = .{ 0, 0, 0 },
+        index: u32,
+    };
+
+    pub const DeferredRecord = extern struct {
+        compiled: u32,
+        name_id: u32,
+        with_count: u16,
+        pad: u16 = 0,
+        scope_index: u32,
+        base_path_index: u32,
+        source_path_index: u32,
+        source_file_id_plus1: u32,
+        source_index: u32,
+        atom_offset: u32,
+        atom_len: u32,
+        pad2: u32 = 0,
+    };
+
+    pub const ImageDeferred = struct {
+        records: []const DeferredRecord = &.{},
+        sources_meta: []const Span32 = &.{},
+        sources_blob: []const u8 = &.{},
+        paths_meta: []const Span32 = &.{},
+        paths_blob: []const u8 = &.{},
+        scopes_meta: []const ScopeSpan = &.{},
+        caps: []const CapRecord = &.{},
+        cap_names_blob: []const u8 = &.{},
+        policy: LanguagePolicy = .{},
+    };
+
+    const ImageDeferredEntry = struct {
+        entry: Entry,
+        node: ast.Node,
+        scope_buf: []Capture,
+    };
+
     const Store = segments.StableSegments(*Entry, .{ .first_segment_size = 64 }, @import("runtime").mem_tag.vma);
 
     allocator: std.mem.Allocator,
     /// Engine-owned compile policy used by every force-time deferred body.
     let_float: LetFloatContext = .{},
     entries: Store = .empty,
+    /// Deferred bodies `[0, image_count)` are served lazily from the retained
+    /// `MAP_PRIVATE` heap image; newly registered bodies live in `entries` at
+    /// `id - image_count`.
+    image_count: u32 = 0,
+    image_data: ImageDeferred = .{},
+    image_entries: []std.atomic.Value(?*ImageDeferredEntry) = &.{},
     /// Per-source line-index cache (keyed by source pointer). Force-time
     /// compiles of bodies from the same file share one line index instead
     /// of each rebuilding it over the whole (16MB+) source.
@@ -130,6 +189,18 @@ pub const Table = struct {
     }
 
     pub fn deinit(self: *Table) void {
+        if (self.image_entries.len != 0) {
+            for (self.image_entries) |*atom| {
+                if (atom.load(.monotonic)) |pair| {
+                    if (pair.scope_buf.len != 0) self.allocator.free(pair.scope_buf);
+                    self.allocator.destroy(pair);
+                }
+            }
+            const bytes = std.mem.alignForward(usize, self.image_entries.len * @sizeOf(std.atomic.Value(?*ImageDeferredEntry)), std.heap.page_size_min);
+            const ptr: [*]align(std.heap.page_size_min) u8 = @ptrCast(@alignCast(self.image_entries.ptr));
+            std.posix.munmap(ptr[0..bytes]);
+            self.image_entries = &.{};
+        }
         var id: u32 = 0;
         const total = self.entries.count();
         while (id < total) : (id += 1) {
@@ -211,7 +282,7 @@ pub const Table = struct {
         const stored = try self.allocator.create(Entry);
         errdefer self.allocator.destroy(stored);
         stored.* = entry;
-        return self.entries.append(self.allocator, stored);
+        return self.image_count + try self.entries.append(self.allocator, stored);
     }
 
     /// Register one decoded cache unit as a single ownership transfer. All
@@ -230,6 +301,7 @@ pub const Table = struct {
         }
         const Initialize = struct {
             store: *Store,
+            base_id: u32,
             entries: []const Entry,
             stored: []*Entry,
             ids: []u32,
@@ -239,13 +311,13 @@ pub const Table = struct {
                 std.debug.assert(len == context.entries.len);
                 for (context.entries, context.stored, context.ids, 0..) |entry, ptr, *id, i| {
                     ptr.* = entry;
-                    const entry_id = first_id + @as(u32, @intCast(i));
-                    context.store.getMut(entry_id).* = ptr;
-                    id.* = entry_id;
+                    const local_id = first_id + @as(u32, @intCast(i));
+                    context.store.getMut(local_id).* = ptr;
+                    id.* = context.base_id + local_id;
                 }
             }
         };
-        var initialize: Initialize = .{ .store = &self.entries, .entries = entries, .stored = stored, .ids = out_ids };
+        var initialize: Initialize = .{ .store = &self.entries, .base_id = self.image_count, .entries = entries, .stored = stored, .ids = out_ids };
         _ = try self.entries.appendDenseInitialized(
             self.allocator,
             @intCast(entries.len),
@@ -255,8 +327,96 @@ pub const Table = struct {
         allocated = 0;
     }
 
+    pub fn count(self: *const Table) u32 {
+        return self.image_count + self.entries.count();
+    }
+
+    pub fn restoreMapped(self: *Table, data: ImageDeferred) !void {
+        if (self.image_count != 0 or self.entries.count() != 0) return error.ImageMismatch;
+        if (data.records.len == 0) return;
+        const map_bytes = std.mem.alignForward(usize, data.records.len * @sizeOf(std.atomic.Value(?*ImageDeferredEntry)), std.heap.page_size_min);
+        const mem = std.posix.mmap(
+            null,
+            map_bytes,
+            .{ .READ = true, .WRITE = true },
+            .{ .TYPE = .PRIVATE, .ANONYMOUS = true, .NORESERVE = true },
+            -1,
+            0,
+        ) catch return error.OutOfMemory;
+        const ptr: [*]std.atomic.Value(?*ImageDeferredEntry) = @ptrCast(@alignCast(mem.ptr));
+        self.image_count = @intCast(data.records.len);
+        self.image_data = data;
+        self.image_entries = ptr[0..data.records.len];
+    }
+
+    pub fn imageSpanSlice(meta: []const Span32, blob: []const u8, index: u32) ?[]const u8 {
+        if (index >= meta.len) return null;
+        const s = meta[index];
+        if (s.off > blob.len or s.len > blob.len - @as(usize, @intCast(s.off))) return null;
+        return blob[@intCast(s.off)..][0..s.len];
+    }
+
+    fn materializeImageEntry(self: *const Table, id: u32) *ImageDeferredEntry {
+        const mutable = @constCast(self);
+        const rec = self.image_data.records[id];
+        const scope_span = self.image_data.scopes_meta[rec.scope_index];
+        const caps: []Capture = if (scope_span.cap_len != 0)
+            mutable.allocator.alloc(Capture, scope_span.cap_len) catch @panic("image deferred scope OOM")
+        else
+            &.{};
+        for (caps, 0..) |*dst, ci| {
+            const cr = self.image_data.caps[scope_span.first_cap + ci];
+            dst.* = .{
+                .name = self.image_data.cap_names_blob[@intCast(cr.name_off)..][0..cr.name_len],
+                .name_id = cr.name_id,
+                .kind = @enumFromInt(cr.kind),
+                .index = @intCast(cr.index),
+            };
+        }
+        const pair = mutable.allocator.create(ImageDeferredEntry) catch @panic("image deferred entry OOM");
+        const source = if (rec.compiled == 0)
+            (imageSpanSlice(self.image_data.sources_meta, self.image_data.sources_blob, rec.source_index) orelse @panic("corrupt image deferred source"))
+        else
+            "";
+        pair.* = .{
+            .node = .{ .tag = .elided, .data = .{ .atom = .{ .offset = rec.atom_offset, .len = rec.atom_len } }, .span = null },
+            .scope_buf = caps,
+            .entry = .{
+                .node = undefined,
+                .scope = caps,
+                .with_count = rec.with_count,
+                .source = source,
+                .base_path = if (rec.base_path_index == std.math.maxInt(u32)) null else imageSpanSlice(self.image_data.paths_meta, self.image_data.paths_blob, rec.base_path_index),
+                .source_path = if (rec.source_path_index == std.math.maxInt(u32)) null else imageSpanSlice(self.image_data.paths_meta, self.image_data.paths_blob, rec.source_path_index),
+                .source_file_id = if (rec.source_file_id_plus1 == 0) null else rec.source_file_id_plus1 - 1,
+                .policy = self.image_data.policy,
+                .compiled = .init(rec.compiled),
+                .name_id = rec.name_id,
+            },
+        };
+        pair.entry.node = &pair.node;
+        if (mutable.image_entries[id].cmpxchgStrong(null, pair, .acq_rel, .acquire)) |existing| {
+            if (pair.scope_buf.len != 0) mutable.allocator.free(pair.scope_buf);
+            mutable.allocator.destroy(pair);
+            return existing.?;
+        }
+        return pair;
+    }
+
+    pub fn compiledOf(self: *const Table, id: u32) u32 {
+        if (id < self.image_count) {
+            if (self.image_entries[id].load(.acquire)) |pair| return pair.entry.compiled.load(.acquire);
+            return self.image_data.records[id].compiled;
+        }
+        return self.entries.get(id - self.image_count).*.compiled.load(.acquire);
+    }
+
     pub fn get(self: *const Table, id: u32) *Entry {
-        return self.entries.get(id).*;
+        if (id < self.image_count) {
+            const pair = self.image_entries[id].load(.acquire) orelse self.materializeImageEntry(id);
+            return &pair.entry;
+        }
+        return self.entries.get(id - self.image_count).*;
     }
 
     /// Diagnostic: how many bodies were registered (deferred) vs actually
@@ -265,9 +425,9 @@ pub const Table = struct {
     pub fn stats(self: *const Table) Stats {
         var compiled: u32 = 0;
         var id: u32 = 0;
-        const total = self.entries.count();
+        const total = self.count();
         while (id < total) : (id += 1) {
-            if (self.entries.get(id).*.compiled.load(.monotonic) != 0) compiled += 1;
+            if (self.compiledOf(id) != 0) compiled += 1;
         }
         return .{ .registered = total, .compiled = compiled };
     }

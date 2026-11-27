@@ -645,6 +645,9 @@ pub const Engine = struct {
     /// Source texts of deferred bodies restored from a heap image (owned;
     /// deferred entries borrow them for the engine's life).
     image_sources: std.ArrayListUnmanaged([]u8) = .empty,
+    /// Retained `MAP_PRIVATE` mapping of a loaded heap image, unmapped LAST in
+    /// `lifecycle.destroy` after every store and table borrowing from it is gone.
+    image_mapping: ?[]align(std.heap.page_size_min) u8 = null,
     /// The bootstrap boundary a loaded heap image was saved with; the GC
     /// policy pins only that prefix (see `installPolicy`).
     image_bootstrap_end: ?types.ObjectId = null,

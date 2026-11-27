@@ -109,7 +109,7 @@ pub fn dedupConsecutive(edges: []Edge) []Edge {
 
 /// A thunk's recorded edges: `len` entries from global id `start` of the
 /// edge store.
-pub const EdgeRef = struct { start: u32 = 0, len: u32 = 0 };
+pub const EdgeRef = extern struct { start: u32 = 0, len: u32 = 0 };
 
 pub const EdgeStore = @import("base").segments.StableSegments(Edge, .{ .first_segment_size = 1 << 16, .tlab_chunk_slots = 4096 }, @import("mem_tag.zig").vma);
 
@@ -319,6 +319,25 @@ pub const Tables = struct {
         errdefer unmap(std.atomic.Value(u64), updated);
         const levels = try mapZeroed(u32, max_slots);
         return .{ .footprints = footprints, .saved = saved, .gens = gens, .edge_refs = edge_refs, .names = names, .sigs = sigs, .settled_bits = settled_bits, .updated = updated, .levels = levels };
+    }
+
+    /// Overlay the prefix `[0, count)` of a page-aligned `Tables` slice with
+    /// a `MAP_PRIVATE | MAP_FIXED` file mapping from `fd` at `file_offset`.
+    pub fn mapSliceFromFile(comptime T: type, dst: []T, fd: std.posix.fd_t, file_offset: u64, file_size: usize, count: usize) !void {
+        if (count == 0) return;
+        if (count > dst.len) return error.InvalidMapping;
+        const map_len = std.mem.alignForward(usize, count * @sizeOf(T), std.heap.page_size_min);
+        if (file_offset % std.heap.page_size_min != 0 or file_offset + map_len > file_size)
+            return error.InvalidMapping;
+        const ptr: [*]align(std.heap.page_size_min) u8 = @ptrCast(@alignCast(dst.ptr));
+        _ = std.posix.mmap(
+            ptr,
+            map_len,
+            .{ .READ = true, .WRITE = true },
+            .{ .TYPE = .PRIVATE, .FIXED = true },
+            fd,
+            @intCast(file_offset),
+        ) catch return error.OutOfMemory;
     }
 
     pub inline fn testBit(bits: []std.atomic.Value(u64), id: ObjectId) bool {
@@ -1021,6 +1040,14 @@ pub const Index = struct {
         if (slot_count < 64 or (slot_count & (slot_count - 1)) != 0) return error.OutOfMemory;
         const slots = try mapZeroed(std.atomic.Value(u64), slot_count);
         return .{ .slots = slots, .mask = slot_count - 1, .count = count };
+    }
+
+    /// Borrow a persisted power-of-two slot table directly from a retained
+    /// `MAP_PRIVATE` heap image mapping (zero-copy; COW on future upsert).
+    pub fn fromBorrowed(slots: []std.atomic.Value(u64), count: usize) !Index {
+        if (slots.len == 0) return .{};
+        if (slots.len < 64 or (slots.len & (slots.len - 1)) != 0) return error.InvalidMapping;
+        return .{ .slots = slots, .mask = slots.len - 1, .count = count, .borrowed = true };
     }
 
     pub fn deinit(self: *Index) void {

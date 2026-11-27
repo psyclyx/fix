@@ -440,6 +440,18 @@ pub fn markRoots(ev: Context, tr: *gc.Tracer) void {
     // `gc_chunks_scanned`.
     const chunk_count = ev.registry.count();
     var cid: types.ChunkId = ev.chunks_scanned.*;
+    const image_chunks = ev.registry.imageChunkCount();
+    if (cid < image_chunks) {
+        // Only image chunks recorded as carrying heap-object constants can
+        // root heap values; skip untouched pure image chunks so a major GC
+        // does not materialize 100K+ chunks on demand.
+        for (ev.registry.imageHeapConstChunks()) |hcid| {
+            if (hcid < cid) continue;
+            const ch = ev.registry.get(hcid) orelse continue;
+            for (ch.constants) |c| tr.markValue(ev.heap, c);
+        }
+        cid = image_chunks;
+    }
     while (cid < chunk_count) : (cid += 1) {
         const ch = ev.registry.get(cid) orelse continue;
         for (ch.constants) |c| tr.markValue(ev.heap, c);

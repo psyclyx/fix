@@ -703,6 +703,12 @@ pub const ObjectHeap = struct {
     /// thousands of allocations rather than one lock (plus peer probes) per
     /// allocation. Collection publishes local leftovers here at STW.
     gc_shared_free_objects: std.ArrayListUnmanaged(ObjectId),
+    /// Borrowed free object ids from a `MAP_PRIVATE`-mapped heap image, loaded
+    /// lazily on first GC/save instead of eagerly copying millions of ids and
+    /// scattering COW writes across the clean image on small resumed edits.
+    deferred_free_objects: []const ObjectId = &.{},
+    /// Borrowed free ranges per range store from a mapped heap image.
+    deferred_free_ranges: [range_stores.len][]const DeferredFreeRange = @splat(&.{}),
     gc_shared_free_mu: sync.SpinMutex,
     gc_shared_free_count: std.atomic.Value(usize),
     /// Central overflow for range classes. Worker-local lists are mutator
@@ -746,6 +752,12 @@ pub const ObjectHeap = struct {
     /// otherwise their zeroed memory reads as live empty `[ ]` (the object
     /// union's tag-0 variant). See `discardObjectTLABs`.
     discarded_object_tails: std.ArrayListUnmanaged([2]ObjectId) = .empty,
+
+    pub const DeferredFreeRange = extern struct {
+        segment: u32,
+        offset: u32,
+        len: u32,
+    };
 
     pub fn init(allocator: std.mem.Allocator, worker_count: u8) !ObjectHeap {
         return initWithMemoryPolicy(allocator, worker_count, null);
@@ -890,11 +902,44 @@ pub const ObjectHeap = struct {
         }
     }
 
+    /// Attach borrowed free-list slices from a retained `MAP_PRIVATE` heap
+    /// image without copying or scattering them into live free structures until
+    /// a GC or save actually needs them.
+    pub fn setDeferredFreeLists(
+        self: *ObjectHeap,
+        free_objects: []const ObjectId,
+        free_ranges: [range_stores.len][]const DeferredFreeRange,
+    ) void {
+        self.deferred_free_objects = free_objects;
+        self.deferred_free_ranges = free_ranges;
+    }
+
+    /// Materialize any deferred heap-image free lists into the shared free
+    /// structures (world stopped: GC arm/collect, `gc_debug` bitmap setup, or
+    /// image save). Idempotent.
+    pub fn ensureImageFreeListsLoaded(self: *ObjectHeap) void {
+        if (self.deferred_free_objects.len != 0) {
+            self.gc_shared_free_objects.appendSlice(self.allocator, self.deferred_free_objects) catch @panic("image free objects load OOM");
+            self.gc_shared_free_count.store(self.gc_shared_free_objects.items.len, .release);
+            self.deferred_free_objects = &.{};
+        }
+        inline for (range_stores, 0..) |row, i| {
+            if (self.deferred_free_ranges[i].len != 0) {
+                for (self.deferred_free_ranges[i]) |r| {
+                    @field(self, row.shared).push(self.allocator, r.segment, r.offset, r.len);
+                }
+                self.gc_shared_free_range_max[i].store(@field(self, row.shared).maxLen(), .release);
+                self.deferred_free_ranges[i] = &.{};
+            }
+        }
+    }
+
     /// Ids of object slots currently on a free list or reserved-but-unfilled
     /// (their contents are stale/uninitialized). Caller owns the result; world stopped.
     pub fn freeObjectBits(self: *const ObjectHeap, allocator: std.mem.Allocator) !std.DynamicBitSetUnmanaged {
         const n = self.objects.count();
         var bits = try std.DynamicBitSetUnmanaged.initEmpty(allocator, n);
+        for (self.deferred_free_objects) |id| if (id < n) bits.set(id);
         for (self.gc_shared_free_objects.items) |id| if (id < n) bits.set(id);
         for (self.worker_locals) |*local| {
             for (local.gc_free_objects.items) |id| if (id < n) bits.set(id);
@@ -967,6 +1012,7 @@ pub const ObjectHeap = struct {
         for (self.worker_locals) |*local| {
             for (local.gc_free_objects.items) |id| clearSnapshotBit(bits, id);
         }
+        for (self.deferred_free_objects) |id| clearSnapshotBit(bits, id);
         for (self.gc_shared_free_objects.items) |id| clearSnapshotBit(bits, id);
 
         // In the detector build reclaimed ids deliberately never enter a free
@@ -1693,9 +1739,14 @@ pub const ObjectHeap = struct {
     }
 
     pub fn freeRangesStats(self: *const ObjectHeap) FreeRangesStats {
-        var total: FreeRangesStats = .{ .objects = self.gc_shared_free_objects.items.len };
-        inline for (range_stores) |row|
+        var total: FreeRangesStats = .{ .objects = self.gc_shared_free_objects.items.len + self.deferred_free_objects.len };
+        inline for (range_stores, 0..) |row, i| {
             @field(total, row.name).add(@field(self, row.shared).stats());
+            for (self.deferred_free_ranges[i]) |r| {
+                @field(total, row.name).ranges += 1;
+                @field(total, row.name).slots += r.len;
+            }
+        }
         for (self.worker_locals) |*local| {
             total.objects += local.gc_free_objects.items.len;
             inline for (range_stores) |row|
@@ -1804,6 +1855,7 @@ pub const ObjectHeap = struct {
     /// stores are processed sequentially, bounding temporary memory to the
     /// largest store's bitmap.
     pub fn gcCoalesceFreeRanges(self: *ObjectHeap) void {
+        self.ensureImageFreeListsLoaded();
         inline for (range_stores, 0..) |row, i|
             self.gcCoalesceRangeStore(row.Store, row.store, row.free, row.shared, i);
     }
@@ -2368,6 +2420,7 @@ pub const ObjectHeap = struct {
     /// above the sweep floor that is not on a free list is allocated.
     pub fn gcMarkLoadedAllocated(self: *ObjectHeap) void {
         if (comptime !gc_debug) return;
+        self.ensureImageFreeListsLoaded();
         const n = self.objects.count();
         if ((@as(usize, n) + 63) >> 6 > self.collection.alloc_bits.len) self.gcPresizeAllocBits();
         gcSetBitRange(self.collection.alloc_bits, self.gcSweepFloor(), n);
@@ -2378,6 +2431,7 @@ pub const ObjectHeap = struct {
     }
 
     pub fn gcReconstructAllocBits(self: *ObjectHeap) void {
+        self.ensureImageFreeListsLoaded();
         const n = self.objects.count();
         const words = (@as(usize, n) + 63) >> 6;
         if (self.collection.alloc_bits.len < words) {
