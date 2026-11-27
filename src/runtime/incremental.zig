@@ -121,7 +121,7 @@ pub const Saved = struct {
 /// revisions: every module captures it.
 pub const Naming = struct {
     name: u64 = 0,
-    counters: [16]u16 = [_]u16{0} ** 16,
+    counters: [32]u32 = [_]u32{0} ** 32,
     /// Whether this computation may update the previous revision's objects
     /// in place (Adapton's nominal update; see `Tables.in_place`). A
     /// speculative computation never does: it only reuses exact matches.
@@ -135,7 +135,7 @@ pub const Naming = struct {
     /// The name of the next object instantiating `code`, or 0.
     pub inline fn next(self: *Naming, code: u64) u64 {
         if (self.name == 0) return 0;
-        const slot = &self.counters[@as(usize, @truncate(code)) & 15];
+        const slot = &self.counters[@as(usize, @truncate(code ^ (code >> 40))) & 31];
         const n = mix(mix(self.name ^ 0x9e3779b97f4a7c15, code), slot.*);
         slot.* +%= 1;
         return n | 1;
@@ -176,6 +176,16 @@ pub const Tables = struct {
     /// Content-addressed heap strings of the previous revision (a string has
     /// no identity Nix can observe): signature -> object.
     strings: Index = .{},
+    /// Per-revision overlay for objects created while `in_place` is active
+    /// (single-threaded on the verifying fiber): if a fixpoint node runs more
+    /// than once in one revision, its 2nd trip reuses the 1st trip's newly
+    /// created objects instead of allocating fresh ids and oscillating.
+    rev_memo: std.AutoHashMapUnmanaged(u64, ObjectId) = .empty,
+    rev_strings: std.AutoHashMapUnmanaged(u64, ObjectId) = .empty,
+    /// Unresolved binding cells reclaimed by `reclaimCell` awaiting `rebindCell`
+    /// (kept separate from `updated` so an aborted/fused cell never leaks an
+    /// `updated` bit).
+    reclaimed_unresolved: std.AutoHashMapUnmanaged(ObjectId, void) = .empty,
     memo_active: bool = false,
     /// Objects handed out again this revision.
     reused: std.atomic.Value(u64) = .init(0),
@@ -253,12 +263,29 @@ pub const Tables = struct {
         return testBit(self.updated, id);
     }
 
-    /// The previous revision's object named `name` (any content).
+    /// The previous revision's (or this revision's) object named `name` (any content).
     pub inline fn lookupName(self: *const Tables, name: u64) ?ObjectId {
         if (!self.memo_active or name == 0) return null;
+        if (self.in_place.load(.acquire)) {
+            if (self.rev_memo.get(name)) |id| {
+                if (self.names[id] == name) return id;
+            }
+        }
         const id = self.memo.get(name) orelse return null;
         if (self.names[id] != name) return null;
         return id;
+    }
+
+    /// Record a freshly created object in the per-revision overlay (only while
+    /// single-threaded `in_place` verification is active).
+    pub inline fn noteRevObject(self: *Tables, allocator: std.mem.Allocator, name: u64, id: ObjectId) void {
+        if (name == 0 or !self.in_place.load(.acquire)) return;
+        self.rev_memo.put(allocator, name, id) catch {};
+    }
+
+    pub inline fn noteRevString(self: *Tables, allocator: std.mem.Allocator, sig: u64, id: ObjectId) void {
+        if (sig == 0 or !self.in_place.load(.acquire)) return;
+        self.rev_strings.put(allocator, sig, id) catch {};
     }
 
     /// A recycled slot must not answer to its previous occupant.
@@ -267,24 +294,37 @@ pub const Tables = struct {
         self.sigs[id] = 0;
     }
 
-    /// Whether `id` is the previous revision's object of its name.
+    /// Whether `id` is the previous revision's (or this revision's) object of its name.
     pub inline fn isMemoized(self: *const Tables, id: ObjectId) bool {
         const name = self.names[id];
         if (!self.memo_active or name == 0) return false;
+        if (self.in_place.load(.acquire)) {
+            if (self.rev_memo.get(name) == id) return true;
+        }
         return self.memo.get(name) == id;
     }
 
-    /// The previous revision's object named `name`, if its signature is `sig`.
+    /// The previous revision's (or this revision's) object named `name`, if its signature is `sig`.
     pub inline fn lookup(self: *const Tables, name: u64, sig: u64) ?ObjectId {
         if (!self.memo_active or name == 0) return null;
+        if (self.in_place.load(.acquire)) {
+            if (self.rev_memo.get(name)) |id| {
+                if (self.names[id] == name and self.sigs[id] == sig) return id;
+            }
+        }
         const id = self.memo.get(name) orelse return null;
         if (self.names[id] != name or self.sigs[id] != sig) return null;
         return id;
     }
 
-    /// The previous revision's heap string with content signature `sig`.
+    /// The previous revision's (or this revision's) heap string with content signature `sig`.
     pub inline fn lookupString(self: *const Tables, sig: u64) ?ObjectId {
         if (!self.memo_active) return null;
+        if (self.in_place.load(.acquire)) {
+            if (self.rev_strings.get(sig)) |id| {
+                if (self.names[id] == 0 and self.sigs[id] == sig) return id;
+            }
+        }
         const id = self.strings.get(sig) orelse return null;
         if (self.names[id] != 0 or self.sigs[id] != sig) return null;
         return id;
@@ -338,11 +378,17 @@ pub const Tables = struct {
         const words = @as(usize, count) / 64 + 1;
         @memset(std.mem.sliceAsBytes(self.updated[0..words]), 0);
         self.updated_log.clearRetainingCapacity();
+        self.rev_memo.clearRetainingCapacity();
+        self.rev_strings.clearRetainingCapacity();
+        self.reclaimed_unresolved.clearRetainingCapacity();
     }
 
     pub fn dropMemo(self: *Tables, allocator: std.mem.Allocator) void {
         self.memo.deinit();
         self.strings.deinit();
+        self.rev_memo.clearAndFree(allocator);
+        self.rev_strings.clearAndFree(allocator);
+        self.reclaimed_unresolved.clearAndFree(allocator);
         self.memo_active = false;
         self.in_place.store(false, .release);
         self.updated_log.clearAndFree(allocator);
@@ -361,6 +407,9 @@ pub const Tables = struct {
         self.updated_log.deinit(allocator);
         self.memo.deinit();
         self.strings.deinit();
+        self.rev_memo.deinit(allocator);
+        self.rev_strings.deinit(allocator);
+        self.reclaimed_unresolved.deinit(allocator);
         self.edges.deinit(allocator);
         self.* = undefined;
     }
@@ -424,6 +473,7 @@ pub const Tables = struct {
         self.gens[id] +%= 1;
         self.edge_refs[id] = .{};
         self.footprints[id] = 0;
+        clearBit(self.updated, id);
     }
 
     pub inline fn footprint(self: *const Tables, id: ObjectId) Footprint {

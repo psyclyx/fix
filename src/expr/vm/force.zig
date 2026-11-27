@@ -736,7 +736,7 @@ const IncFrame = struct {
         const edges = self.heap.incEdges();
         const naming = self.heap.incNaming();
         const outer_naming = naming.*;
-        naming.* = incremental_rt.Naming.scoped(inc.names[thunk_id], !self.speculation.active);
+        naming.* = incremental_rt.Naming.scoped(inc.names[thunk_id], !self.speculation.active or self.speculation.allow_verify);
         const frame: IncFrame = .{
             .birth = inc.footprints[thunk_id],
             .naming = naming,
@@ -803,7 +803,7 @@ inline fn incPublish(self: *VM, frame: ?IncFrame, thunk: *Thunk, thunk_id: types
     inc.setFootprint(thunk_id, fp);
     inc.levels[thunk_id] = inc.levelOf(f.edges.items[f.edges_start..]);
     inc.setEdges(self.heap.allocator, thunk_id, f.edges.items[f.edges_start..], self.heap.incEdgeTlab()) catch @panic("incremental: edge store exhausted");
-    if (fp == 0 and !errored) return .release;
+    if (fp == 0 and !errored and !thunk.hasEffects()) return .release;
     inc.saved[thunk_id].checkKind(thunk.targetKind());
     inc.saved[thunk_id].valid = true;
     if (fp != 0) thunk.markHasFootprint();
@@ -839,6 +839,7 @@ pub fn forceThunkImpl(self: *VM, thunk_val: Value, demand: bool) anyerror!Value 
                 }
                 incObserve(self, thunk_id);
                 if (thunk.hasEffects()) try observeEffectGroup(self, self.heap.effect_groups.of(thunk_id), real_demand);
+                if (real_demand) thunk.markDemanded();
                 self.executionContext().install(failure);
                 if (real_demand)
                     vm_errors.captureDemandErrorTrace(self, failure.err()) catch {};
@@ -1470,5 +1471,6 @@ fn publishThunkFailureIn(self: *VM, frame: ?IncFrame, thunk: *thunk_mod.Thunk, t
         .retain => {},
         .straddled => return thunk.reset(),
     }
+    if (!self.speculation.active) thunk.markDemanded();
     thunk.markErrored(failure);
 }

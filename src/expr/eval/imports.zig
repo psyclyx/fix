@@ -148,4 +148,6 @@ pub const ImportEntry = struct {
     /// whether this revision's re-evaluation changed the result.
     suspect: bool = false,
     changed: bool = false,
+    /// Whether a real (non-speculative) caller observed this import.
+    demanded: bool = false,
 };

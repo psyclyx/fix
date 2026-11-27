@@ -890,12 +890,31 @@ pub const ObjectHeap = struct {
         }
     }
 
-    /// Ids of object slots currently on a free list (their contents are stale
-    /// dead objects). Caller owns the result; world stopped.
+    /// Ids of object slots currently on a free list or reserved-but-unfilled
+    /// (their contents are stale/uninitialized). Caller owns the result; world stopped.
     pub fn freeObjectBits(self: *const ObjectHeap, allocator: std.mem.Allocator) !std.DynamicBitSetUnmanaged {
-        var bits = try std.DynamicBitSetUnmanaged.initEmpty(allocator, self.objects.count());
-        for (self.gc_shared_free_objects.items) |id| bits.set(id);
-        for (self.worker_locals) |*local| for (local.gc_free_objects.items) |id| bits.set(id);
+        const n = self.objects.count();
+        var bits = try std.DynamicBitSetUnmanaged.initEmpty(allocator, n);
+        for (self.gc_shared_free_objects.items) |id| if (id < n) bits.set(id);
+        for (self.worker_locals) |*local| {
+            for (local.gc_free_objects.items) |id| if (id < n) bits.set(id);
+            if (local.object.end > local.object.cursor) {
+                const lo = ObjectStore.globalIdOf(local.object.segment, local.object.cursor);
+                const hi = @min(n, ObjectStore.globalIdOf(local.object.segment, local.object.end));
+                if (hi > lo) bits.setRangeValue(.{ .start = lo, .end = hi }, true);
+            }
+        }
+        for (self.discarded_object_tails.items) |tail| {
+            const lo = @min(n, tail[0]);
+            const hi = @min(n, tail[1]);
+            if (hi > lo) bits.setRangeValue(.{ .start = lo, .end = hi }, true);
+        }
+        if (comptime gc_debug) if (self.collection.collect_enabled) {
+            var id = self.gcSweepFloor();
+            while (id < n) : (id += 1) {
+                if (!self.gcAllocBitSet(id)) bits.set(id);
+            }
+        };
         return bits;
     }
 
@@ -1261,6 +1280,7 @@ pub const ObjectHeap = struct {
                 if (t.future.state.cmpxchgStrong(raw, busy, .acquire, .monotonic) != null) return false;
                 self.gcReleaseThunkSpill(t);
                 t.payload = new.payload;
+                self.gcRecordTargetEdges(id, t.targetKind(), &t.payload.target);
                 t.future.reset();
             },
             .resolved, .errored => {
@@ -1277,6 +1297,7 @@ pub const ObjectHeap = struct {
                 if (old_range) |r| if (self.collection.root_active)
                     self.currentLocal().gc_free_values.push(self.allocator, r.segment, r.offset, r.len);
                 saved.target = new.payload.target;
+                self.gcRecordTargetEdges(id, t.targetKind(), &saved.target);
                 inc.sigs[id] = sig;
                 self.noteUpdate();
                 self.logUpdated(id, t);
@@ -1287,6 +1308,19 @@ pub const ObjectHeap = struct {
         inc.sigs[id] = sig;
         self.noteUpdate();
         return true;
+    }
+
+    /// Old→young GC write barrier for values written into a thunk's target by
+    /// `installUpdate`.
+    fn gcRecordTargetEdges(self: *ObjectHeap, id: ObjectId, kind: @import("thunk.zig").TargetKind, target: *const @import("thunk.zig").ThunkTarget) void {
+        if (!self.collection.collect_enabled or self.gcIsYoung(id)) return;
+        switch (kind) {
+            .closure => self.gcRecordEdge(id, target.closure),
+            .pass_through => self.gcRecordEdge(id, target.pass_through),
+            .attr_access => self.gcRecordEdge(id, target.attr_access.base),
+            .bytecode => for (target.bytecode.upvalues()) |v| self.gcRecordEdge(id, v),
+            .deferred => for (target.deferred.env()) |v| self.gcRecordEdge(id, v),
+        }
     }
 
     /// An object's meaning changed in place: caches keyed by object identity
@@ -1349,7 +1383,7 @@ pub const ObjectHeap = struct {
         if (object.* != .thunk) return null;
         const t = &object.thunk;
         if (t.targetKind() != .pass_through) return null;
-        if (incremental.Tables.testBit(inc.updated, id)) return null;
+        if (incremental.Tables.testBit(inc.updated, id) or inc.reclaimed_unresolved.contains(id)) return null;
         const raw = t.future.state.load(.acquire);
         if (raw == future_mod.poisoned_state) return null;
         const busy = (raw & ~future_mod.state_field_mask) | @intFromEnum(future_mod.FutureState.evaluating);
@@ -1357,7 +1391,7 @@ pub const ObjectHeap = struct {
             .unresolved => {
                 if (t.future.state.cmpxchgStrong(raw, busy, .acquire, .monotonic) != null) return null;
                 t.future.claimer.store(claimer, .release);
-                _ = incremental.Tables.setBit(inc.updated, id); // "fresh" binding: no comparison
+                inc.reclaimed_unresolved.put(self.allocator, id, {}) catch {};
             },
             .resolved => {
                 if (!inc.saved[id].valid) return null;
@@ -1382,9 +1416,8 @@ pub const ObjectHeap = struct {
         const inc = self.incremental orelse return false;
         const t = &self.objects.getMut(id).thunk;
         if (!inc.isMemoized(id)) return false;
-        if (incremental.Tables.testBit(inc.updated, id)) {
+        if (inc.reclaimed_unresolved.remove(id)) {
             // Taken unevaluated: publish as a fresh binding.
-            incremental.Tables.clearBit(inc.updated, id);
             return false;
         }
         if (t.future.stateField(.acquire) != .evaluating) return false;
@@ -1394,6 +1427,7 @@ pub const ObjectHeap = struct {
         const same = saved.target.pass_through.bits == value.bits;
         if (!same) {
             saved.target = .{ .pass_through = value };
+            self.gcRecordEdge(id, value);
             self.noteUpdate();
             // Suspect before the value is visible again.
             self.logUpdated(id, t);
@@ -1407,6 +1441,10 @@ pub const ObjectHeap = struct {
     const closure_code_tag: u64 = 3 << 40;
     const attrs_code_tag: u64 = 4 << 40;
     const string_code_tag: u64 = 5 << 40;
+    const merge_attrs_code_tag: u64 = 12 << 40;
+    const merged_attrs_code_tag: u64 = 13 << 40;
+    const concat_list_code_tag: u64 = 14 << 40;
+    const context_string_code_tag: u64 = 15 << 40;
 
     fn positionsDigest(entries: []const AttrPosEntry) u64 {
         return std.hash.Wyhash.hash(entries.len, std.mem.sliceAsBytes(entries));
@@ -1429,6 +1467,7 @@ pub const ObjectHeap = struct {
             const inc = self.incremental.?;
             inc.names[id] = name;
             inc.sigs[id] = sig;
+            inc.noteRevObject(self.allocator, name, id);
         }
         return id;
     }
@@ -2648,12 +2687,19 @@ pub const ObjectHeap = struct {
             else => 0,
         };
         if (next_depth == 0) return self.addMergedAttrs(left_id, right_id);
-        return self.add(.{ .merge_attrs = .{
+        var name: u64 = 0;
+        var sig: u64 = 0;
+        if (self.incremental != null) {
+            const extra = (@as(u64, left_id) << 32) | right_id;
+            if (self.reuseNamed(merge_attrs_code_tag, &.{}, extra, .merge_attrs, &name, &sig)) |old| return old;
+        }
+        const id = try self.add(.{ .merge_attrs = .{
             .base = left_id,
             .overlay = right_id,
             .depth = next_depth,
             .flattened = .init(no_flattened_attrs),
         } });
+        return self.noteNamed(id, name, sig);
     }
 
     /// Materialize (memoized) a `attrs_merge` chain into a flat attrs
@@ -2888,13 +2934,20 @@ pub const ObjectHeap = struct {
         const right = try self.getList(right_id);
         if (right.len == 0) return left_id;
 
+        var name: u64 = 0;
+        var sig: u64 = 0;
+        if (self.incremental != null) {
+            const extra = (@as(u64, left_id) << 32) | right_id;
+            if (self.reuseNamed(concat_list_code_tag, &.{}, extra, .list, &name, &sig)) |old| return old;
+        }
+
         const pending = try self.beginObjectSlot();
         errdefer self.abortObjectSlot(pending);
         const range = try self.reserveValuesLocal(@intCast(left.len + right.len));
         const dst = self.values.sliceMut(range);
         @memcpy(dst[0..left.len], left);
         @memcpy(dst[left.len..], right);
-        return self.commitObjectSlot(pending, .{ .list = range });
+        return self.noteNamed(self.commitObjectSlot(pending, .{ .list = range }), name, sig);
     }
 
     /// Concatenate already-validated list Values directly into one heap
@@ -2920,6 +2973,12 @@ pub const ObjectHeap = struct {
         if (non_empty == 0) return lists[lists.len - 1].asObjectId();
         if (non_empty == 1) return sole_non_empty;
 
+        var name: u64 = 0;
+        var sig: u64 = 0;
+        if (self.incremental != null) {
+            if (self.reuseNamed(concat_list_code_tag | 1, lists, 0, .list, &name, &sig)) |old| return old;
+        }
+
         const pending = try self.beginObjectSlot();
         errdefer self.abortObjectSlot(pending);
         const range = try self.reserveValuesLocal(@intCast(total));
@@ -2933,15 +2992,28 @@ pub const ObjectHeap = struct {
             @memcpy(dst[out..][0..items.len], items);
             out += items.len;
         }
-        return self.commitObjectSlot(pending, .{ .list = range });
+        return self.noteNamed(self.commitObjectSlot(pending, .{ .list = range }), name, sig);
+    }
+
+    fn attrEntriesDigest(entries: []const AttrEntry) u64 {
+        var h: u64 = incremental.mix(0x9e3779b97f4a7c15, entries.len);
+        for (entries) |e| {
+            h = incremental.mix(h, (@as(u64, e.name) << 32) ^ e.value.bits);
+        }
+        return h;
     }
 
     pub fn addAttrs(self: *ObjectHeap, entries: []const AttrEntry) !ObjectId {
         if (entries.len == 0) if (self.empty_attrs_id) |id| return id;
+        var name: u64 = 0;
+        var sig: u64 = 0;
+        if (self.incremental != null) {
+            if (self.reuseNamed(attrs_code_tag | 2, &.{}, attrEntriesDigest(entries), .attrs, &name, &sig)) |old| return old;
+        }
         const pending = try self.beginObjectSlot();
         errdefer self.abortObjectSlot(pending);
         const range = try self.prepareAttrsRange(entries);
-        return self.commitObjectSlot(pending, .{ .attrs = .{ .range = range } });
+        return self.noteNamed(self.commitObjectSlot(pending, .{ .attrs = .{ .range = range } }), name, sig);
     }
 
     /// Same as `addAttrs` but the caller guarantees `entries` is already
@@ -2951,10 +3023,15 @@ pub const ObjectHeap = struct {
     /// `intersectAttrs`) whose output is sorted+unique by construction.
     pub fn addAttrsSorted(self: *ObjectHeap, entries: []const AttrEntry) !ObjectId {
         if (entries.len == 0) if (self.empty_attrs_id) |id| return id;
+        var name: u64 = 0;
+        var sig: u64 = 0;
+        if (self.incremental != null) {
+            if (self.reuseNamed(attrs_code_tag | 3, &.{}, attrEntriesDigest(entries), .attrs, &name, &sig)) |old| return old;
+        }
         const pending = try self.beginObjectSlot();
         errdefer self.abortObjectSlot(pending);
         const range = try self.appendAttrEntries(entries);
-        return self.commitObjectSlot(pending, .{ .attrs = .{ .range = range } });
+        return self.noteNamed(self.commitObjectSlot(pending, .{ .attrs = .{ .range = range } }), name, sig);
     }
 
     /// Allocate + sort + dedup an AttrRange without wrapping it in an
@@ -2974,6 +3051,12 @@ pub const ObjectHeap = struct {
         positions: []const AttrPosEntry,
     ) !ObjectId {
         if (positions.len == 0) return self.addAttrs(entries);
+        var name: u64 = 0;
+        var sig: u64 = 0;
+        if (self.incremental != null) {
+            const extra = incremental.mix(attrEntriesDigest(entries), positionsDigest(positions));
+            if (self.reuseNamed(attrs_code_tag | 4, &.{}, extra, .attrs, &name, &sig)) |old| return old;
+        }
 
         const pending = try self.beginObjectSlot();
         errdefer self.abortObjectSlot(pending);
@@ -2984,18 +3067,24 @@ pub const ObjectHeap = struct {
         const pos_range = try self.appendAttrPositions(positions);
         errdefer self.releaseAttrPositions(pos_range);
         self.sortAttrPositions(pos_range);
-        return self.commitObjectSlot(pending, .{ .attrs = .{ .range = range, .positions = AttrPositions.fromRange(pos_range) } });
+        return self.noteNamed(self.commitObjectSlot(pending, .{ .attrs = .{ .range = range, .positions = AttrPositions.fromRange(pos_range) } }), name, sig);
     }
 
     /// AoS-input convenience for builders that accumulate temporary
     /// `AttrEntry` lists; splits into the planes at publish.
     pub fn addContextStringEntries(self: *ObjectHeap, text: InternId, context: []const AttrEntry) !ObjectId {
+        var name: u64 = 0;
+        var sig: u64 = 0;
+        if (self.incremental != null) {
+            const extra = incremental.mix(text, attrEntriesDigest(context));
+            if (self.reuseNamed(context_string_code_tag, &.{}, extra, .context_string, &name, &sig)) |old| return old;
+        }
         const pending = try self.beginObjectSlot();
         errdefer self.abortObjectSlot(pending);
         const range = try self.appendAttrEntries(context);
         errdefer self.releaseAttrs(range);
         try self.sortAndDedupAttrs(range);
-        return self.commitObjectSlot(pending, .{ .context_string = .{ .text = text, .context = range } });
+        return self.noteNamed(self.commitObjectSlot(pending, .{ .context_string = .{ .text = text, .context = range } }), name, sig);
     }
 
     /// Publish a copy of an existing sorted view as a fresh attrset.
@@ -3004,6 +3093,12 @@ pub const ObjectHeap = struct {
     }
 
     pub fn addContextString(self: *ObjectHeap, text: InternId, context: AttrsView) !ObjectId {
+        var name: u64 = 0;
+        var sig: u64 = 0;
+        if (self.incremental != null) {
+            const extra = incremental.mix(text, std.hash.Wyhash.hash(0, std.mem.sliceAsBytes(context.names)));
+            if (self.reuseNamed(context_string_code_tag | 1, context.values, extra, .context_string, &name, &sig)) |old| return old;
+        }
         const pending = try self.beginObjectSlot();
         errdefer self.abortObjectSlot(pending);
         const range = try self.reserveAttrsLocal(@intCast(context.len()));
@@ -3014,10 +3109,16 @@ pub const ObjectHeap = struct {
         }
         errdefer self.releaseAttrs(range);
         try self.sortAndDedupAttrs(range);
-        return self.commitObjectSlot(pending, .{ .context_string = .{ .text = text, .context = range } });
+        return self.noteNamed(self.commitObjectSlot(pending, .{ .context_string = .{ .text = text, .context = range } }), name, sig);
     }
 
     pub fn addMergedAttrs(self: *ObjectHeap, left_id: ObjectId, right_id: ObjectId) !ObjectId {
+        var name: u64 = 0;
+        var sig: u64 = 0;
+        if (self.incremental != null) {
+            const extra = (@as(u64, left_id) << 32) | right_id;
+            if (self.reuseNamed(merged_attrs_code_tag, &.{}, extra, .attrs, &name, &sig)) |old| return old;
+        }
         const left = try self.materializeAttrs(left_id);
         const right = try self.materializeAttrs(right_id);
         const pending = try self.beginObjectSlot();
@@ -3087,11 +3188,15 @@ pub const ObjectHeap = struct {
             self.abortObjectSlot(pending);
             return id;
         };
-        return self.commitObjectSlot(pending, .{ .attrs = .{ .range = range, .positions = AttrPositions.fromRange(positions) } });
+        return self.noteNamed(self.commitObjectSlot(pending, .{ .attrs = .{ .range = range, .positions = AttrPositions.fromRange(positions) } }), name, sig);
     }
 
     pub fn addAttrsFromStackPairs(self: *ObjectHeap, pairs: []const Value) !ObjectId {
-        return self.addAttrsFromStackPairsImpl(pairs, &.{}, false);
+        if (self.incremental == null) return self.addAttrsFromStackPairsImpl(pairs, &.{}, false);
+        var name: u64 = 0;
+        var sig: u64 = 0;
+        if (self.reuseNamed(attrs_code_tag | 5, pairs, 0, .attrs, &name, &sig)) |old| return old;
+        return self.noteNamed(try self.addAttrsFromStackPairsImpl(pairs, &.{}, false), name, sig);
     }
 
     const AttrOrdering = enum { presorted_unique, unordered };
@@ -3331,7 +3436,10 @@ pub const ObjectHeap = struct {
             }
         }
         const id = try self.addHeapStringPartsFresh(parts, total);
-        if (self.incremental) |inc| inc.sigs[id] = sig; // unnamed: content-addressed
+        if (self.incremental) |inc| {
+            inc.sigs[id] = sig; // unnamed: content-addressed
+            inc.noteRevString(self.allocator, sig, id);
+        }
         return id;
     }
 
@@ -3382,7 +3490,14 @@ pub const ObjectHeap = struct {
     }
 
     pub fn addBytecodeThunk(self: *ObjectHeap, chunk_id: ChunkId, upvalues: []const Value) !ObjectId {
-        if (self.incremental != null) return self.addBytecodeThunkNamed(chunk_id, upvalues);
+        return self.addBytecodeThunkKeyed(chunk_id, upvalues, 0);
+    }
+
+    /// `addBytecodeThunk`, mixing `name_key` into the incremental nominal name
+    /// so keyed builders (like `mapAttrs`) don't shift sibling names when one
+    /// entry is inserted or removed.
+    pub fn addBytecodeThunkKeyed(self: *ObjectHeap, chunk_id: ChunkId, upvalues: []const Value, name_key: u64) !ObjectId {
+        if (self.incremental != null) return self.addBytecodeThunkNamed(chunk_id, upvalues, name_key);
         // Inline-storage thunks (<= inline_capacity upvalues) need no
         // `values`-store allocation — `initBytecode` copies them into the
         // thunk. Only wider captures spill to a stable slice.
@@ -3396,11 +3511,12 @@ pub const ObjectHeap = struct {
 
     /// `addBytecodeThunk` under incremental evaluation: named, reused, or
     /// updated in place.
-    fn addBytecodeThunkNamed(self: *ObjectHeap, chunk_id: ChunkId, upvalues: []const Value) !ObjectId {
+    fn addBytecodeThunkNamed(self: *ObjectHeap, chunk_id: ChunkId, upvalues: []const Value, name_key: u64) !ObjectId {
         var name: u64 = 0;
         var sig: u64 = 0;
         var update: ?ObjectId = null;
-        switch (self.reuseNamedThunk(chunk_id, upvalues, 0, &name, &sig)) {
+        const code: u64 = if (name_key == 0) chunk_id else incremental.mix(chunk_id, name_key);
+        switch (self.reuseNamedThunk(code, upvalues, chunk_id, &name, &sig)) {
             .old => |id| return id,
             .update => |id| update = id,
             .fresh => {},

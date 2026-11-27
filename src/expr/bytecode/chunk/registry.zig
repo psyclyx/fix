@@ -532,8 +532,17 @@ pub const ChunkRegistry = struct {
     /// first deduplicated registration, since recompiling their source must
     /// find them again (nominal reuse names objects after their code).
     pub fn deferDedupIndex(self: *ChunkRegistry, start: ChunkId, end: ChunkId) void {
-        self.unindexed_start = start;
-        self.unindexed_end.store(end, .release);
+        if (start >= end) return;
+        self.unindexed_mu.lock();
+        defer self.unindexed_mu.unlock();
+        const prev_end = self.unindexed_end.load(.monotonic);
+        if (prev_end == 0) {
+            self.unindexed_start = start;
+            self.unindexed_end.store(end, .release);
+        } else {
+            self.unindexed_start = @min(self.unindexed_start, start);
+            self.unindexed_end.store(@max(prev_end, end), .release);
+        }
     }
 
     fn indexLoaded(self: *ChunkRegistry) !void {
@@ -546,16 +555,21 @@ pub const ChunkRegistry = struct {
         self.unindexed_end.store(0, .release);
     }
 
-    /// Make already-registered chunk `id` a dedup candidate.
+    /// Make already-registered chunk `id` a dedup candidate (idempotent).
     fn indexForDedup(self: *ChunkRegistry, id: ChunkId) !void {
-        const h = contentHash(self.get(id).?);
+        const ch = self.get(id) orelse return;
+        const h = contentHash(ch);
         const shard = &self.dedup_shards[@as(usize, @intCast(h >> 58))];
-        const node = try self.allocator.create(DedupCandidate);
-        errdefer self.allocator.destroy(node);
         if (!self.solo) shard.mu.lock();
         defer if (!self.solo) shard.mu.unlock();
         const gop = try shard.map.getOrPut(self.allocator, h);
-        if (!gop.found_existing) gop.value_ptr.* = null;
+        if (!gop.found_existing) {
+            gop.value_ptr.* = null;
+        } else {
+            var cur = gop.value_ptr.*;
+            while (cur) |c| : (cur = c.next) if (c.id == id) return;
+        }
+        const node = try self.allocator.create(DedupCandidate);
         node.* = .{ .id = id, .next = gop.value_ptr.* };
         gop.value_ptr.* = node;
     }

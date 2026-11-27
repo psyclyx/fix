@@ -42,6 +42,18 @@ const FileCache = store_domain.FileCache;
 const magic = "FIXI";
 const checksum_seed: u64 = 0x1a6e_c4ec;
 
+fn profEnabled() bool {
+    return std.c.getenv("FIX_INC_PROFILE") != null;
+}
+
+fn nowNs() u64 {
+    return @import("base").clock.monotonicNs();
+}
+
+fn ms(ns: u64) f64 {
+    return @as(f64, @floatFromInt(ns)) / 1e6;
+}
+
 /// The trailer checksum: a hash of the hashes of each `checksum_block`
 /// of the body, so a load can hash its blocks in parallel.
 const checksum_block: usize = 64 << 20;
@@ -112,7 +124,7 @@ const BlockHasher = struct {
         return combineBlockHashes(self.hashes.items);
     }
 };
-const format_version: u32 = 8;
+const format_version: u32 = 9;
 
 pub const Error = error{ ImageMismatch, ImageCorrupt, Unpersistable, UnpersistableSettledThunk, UnpersistableDeferredBody, UnpersistableName, UnpersistableChunk } || std.mem.Allocator.Error;
 
@@ -264,7 +276,8 @@ pub const SaveMode = enum {
 pub fn save(engine: *Engine, io: std.Io, path: []const u8, key_text: []const u8, mode: SaveMode) !void {
     if (engine.heap.incremental == null or engine.incremental_inputs == null) return error.Unpersistable;
 
-    try normalizeForSave(engine);
+    // Quiesce background chunk-cache writer threads before any potential fork.
+    engine.flushChunkCacheWrites();
 
     if (std.fs.path.dirname(path)) |dir| try std.Io.Dir.cwd().createDirPath(io, dir);
     var random: [8]u8 = undefined;
@@ -274,11 +287,17 @@ pub fn save(engine: *Engine, io: std.Io, path: []const u8, key_text: []const u8,
     var path_buf: [std.fs.max_path_bytes]u8 = undefined;
     const path_z = try std.fmt.bufPrintZ(&path_buf, "{s}", .{path});
 
+    // Hugetlb mappings carry MADV_DONTFORK and disappear in a forked child;
+    // fall back to a synchronous save if any huge pages are active.
+    const effective_mode: SaveMode = if (mode == .detached and @import("base").hugetlb.mappedBytes() == 0) .detached else .sync;
+
     // Held (exclusively) until the image is in place, by whichever process
     // writes it; a load waits for it.
     const lock = try lockImage(path, .exclusive);
-    if (mode == .detached) {
-        const stopped = engine.stopWorldForFork();
+    // Stop helper workers before either forking or normalizing the heap so
+    // no worker thread holds an allocator lock or mutates TLABs concurrently.
+    const stopped = engine.stopWorldForFork();
+    if (effective_mode == .detached) {
         const pid = c.fork();
         if (pid == 0) {
             // Child: nothing else runs here. Detach from the caller's
@@ -288,19 +307,26 @@ pub fn save(engine: *Engine, io: std.Io, path: []const u8, key_text: []const u8,
                 _ = c.dup2(devnull, 0);
                 _ = c.dup2(devnull, 1);
                 _ = c.dup2(devnull, 2);
+                if (devnull > 2) _ = c.close(devnull);
             }
-            const ok = if (writeImageFile(engine, tmp_path, path_z, key_text)) true else |_| false;
+            const ok = blk: {
+                normalizeForSave(engine) catch break :blk false;
+                writeImageFile(engine, tmp_path, path_z, key_text) catch break :blk false;
+                break :blk true;
+            };
             c._exit(if (ok) 0 else 1);
         }
-        if (stopped) engine.resumeWorldAfterFork();
         if (pid > 0) {
+            if (stopped) engine.resumeWorldAfterFork();
             // The child's copy of the lock descriptor keeps the lock.
             _ = c.close(lock);
             return;
         }
-        // Fork failed: write here.
+        // Fork failed: fall through to write synchronously while stopped.
     }
+    defer if (stopped) engine.resumeWorldAfterFork();
     defer _ = c.close(lock);
+    try normalizeForSave(engine);
     try writeImageFile(engine, tmp_path, path_z, key_text);
 }
 
@@ -391,20 +417,55 @@ fn writeBody(engine: *Engine, o: Out, key_text: []const u8) !void {
     const heap = &engine.heap;
     const inc = heap.incremental.?;
     const inputs = engine.incremental_inputs.?;
+    const prof = profEnabled();
+    var p_prev = o.hash.total;
+    var t_prev = if (prof) nowNs() else 0;
+    const step = struct {
+        fn log(enabled: bool, name: []const u8, hash: *const BlockHasher, prev_bytes: *usize, prev_t: *u64) void {
+            if (!enabled) return;
+            const t = nowNs();
+            const b = hash.total;
+            std.debug.print("inc-prof save.{s}: {d:.2} MB ({d:.1} ms)\n", .{ name, @as(f64, @floatFromInt(b - prev_bytes.*)) / (1024.0 * 1024.0), ms(t - prev_t.*) });
+            prev_bytes.* = b;
+            prev_t.* = t;
+        }
+    }.log;
     try o.put(magic);
     try o.u32_(format_version);
     try o.bytes(key_text);
+    step(prof, "header", o.hash, &p_prev, &t_prev);
     try writeIntern(o, engine.allocator, &engine.intern);
+    step(prof, "intern", o.hash, &p_prev, &t_prev);
     try writeNames(o, &engine.registry);
+    step(prof, "names", o.hash, &p_prev, &t_prev);
     try writeDeferred(engine, o);
+    step(prof, "deferred", o.hash, &p_prev, &t_prev);
     try writeChunks(o, &engine.registry);
+    step(prof, "chunks", o.hash, &p_prev, &t_prev);
     try writeHeap(o, heap);
+    step(prof, "heap_total", o.hash, &p_prev, &t_prev);
     try o.u64_(if (engine.builtins_value) |b| b.bits else 0);
     try writeIncremental(o, heap, inc);
+    step(prof, "inc_total", o.hash, &p_prev, &t_prev);
     try writeImports(o, heap, &engine.sources.imports);
+    step(prof, "imports", o.hash, &p_prev, &t_prev);
     try writeInputs(o, inputs);
+    step(prof, "inputs", o.hash, &p_prev, &t_prev);
     try writeDerivations(o, &engine.store.realization.registry);
+    step(prof, "derivations", o.hash, &p_prev, &t_prev);
     try o.put("END!");
+    if (prof) {
+        std.debug.print("inc-prof save.TOTAL: {d:.2} MB (intern={d}, names={d}, deferred={d}, chunks={d}, objects={d}, imports={d}, inputs={d})\n", .{
+            @as(f64, @floatFromInt(o.hash.total)) / (1024.0 * 1024.0),
+            engine.intern.count(),
+            engine.registry.nameCount(),
+            engine.compilation.deferred_table.entries.count(),
+            engine.registry.count(),
+            heap.objects.count(),
+            engine.sources.imports.by_index.items.len,
+            inputs.list.items.len,
+        });
+    }
 }
 
 /// Put the heap into a state with no process-local references and no
@@ -418,64 +479,112 @@ const save_collect_threshold: u64 = 256 << 20;
 fn normalizeForSave(engine: *Engine) !void {
     const heap = &engine.heap;
     const inc = heap.incremental.?;
-    // Reclaim garbage first so the image carries the live set. Below the
-    // arming line the first call only arms tracking; the second collects.
-    // (Incremental engines root precisely from the start, so nothing
-    // allocated before arming stays pinned.)
-    // A resumed run that allocated little since the image was loaded leaves
-    // little garbage: a full collection would cost more than the dead
-    // objects it keeps out of the image (a later save collects them).
-    var allocated = heap.collection.alloc_since_gc.load(.monotonic);
-    for (heap.worker_locals) |*local| allocated += local.gc_alloc_pending;
-    const resumed_lightly = engine.image_builtins != null and heap.collection.report.collections.load(.monotonic) == 0 and
-        allocated < save_collect_threshold;
-    if (!resumed_lightly) {
-        if (!heap.collection.collect_enabled) _ = engine.collectMajorNow();
-        _ = engine.collectMajorNow();
-    }
-
-    // Free slots hold stale dead objects; only live ones are normalized.
-    var free = try heap.freeObjectBits(engine.allocator);
-    defer free.deinit(engine.allocator);
-    const count = heap.objects.count();
-    var id: types.ObjectId = 0;
-    while (id < count) : (id += 1) {
-        if (free.isSet(id)) continue;
-        const object = heap.objects.getMut(id);
-        switch (object.*) {
-            .thunk => |*t| {
-                const raw = t.future.state.load(.monotonic);
-                if (raw == future_mod.poisoned_state) continue;
-                const state: future_mod.FutureState = @enumFromInt(future_mod.stateFieldRaw(raw));
-                switch (state) {
-                    .errored, .blackhole => {
-                        if (!inc.saved[id].valid) return error.UnpersistableSettledThunk;
-                        t.rearmQuiescent(inc.saved[id].target);
-                        inc.saved[id].valid = false;
-                    },
-                    .evaluating => t.future.reset(),
-                    else => {},
-                }
-                if (raw & future_mod.flag_has_effects != 0)
-                    _ = t.future.state.fetchAnd(~future_mod.flag_has_effects, .monotonic);
-            },
-            .attrs => |*a| try heap.internalizeAttrPositions(a),
-            else => {},
-        }
-    }
+    // Compile non-elided deferred bodies first (they may allocate objects/values).
     // An uncompiled deferred body is stored as a source span to re-parse,
-    // which only parser-elided bodies support. Compile the others now —
-    // exactly what their first force would do.
+    // which only parser-elided bodies support.
     const table = &engine.compilation.deferred_table;
-    const n: u32 = table.entries.count();
+    const deferred_n: u32 = table.entries.count();
     var did: u32 = 0;
-    while (did < n) : (did += 1) {
+    while (did < deferred_n) : (did += 1) {
         const entry = table.get(did);
         if (entry.compiled.load(.acquire) != 0 or entry.node.tag == .elided) continue;
         const line_index = try table.lineIndexFor(entry.source);
         const chunk_id = try deferred_compile.compile(table.allocator, &engine.registry, &engine.intern, heap, null, table.let_float, entry, line_index);
         entry.compiled.store(chunk_id + 1, .release);
     }
+
+    // Reclaim garbage first so the image carries the live set. Below the
+    // arming line the first call only arms tracking; the second collects.
+    // (Incremental engines root precisely from the start, so nothing
+    // allocated before arming stays pinned.)
+    // A resumed run that allocated little since the image was loaded (and
+    // never armed collection) leaves little garbage: a full collection would
+    // cost more than the dead objects it keeps out of the image (a later
+    // save collects them).
+    var allocated = heap.collection.alloc_since_gc.load(.monotonic);
+    for (heap.worker_locals) |*local| allocated += local.gc_alloc_pending;
+    var collected = !(engine.image_builtins != null and
+        !heap.collection.collect_enabled and
+        heap.collection.report.collections.load(.monotonic) == 0 and
+        allocated < save_collect_threshold);
+    if (collected) {
+        if (!heap.collection.collect_enabled) engine.collectMajorSerialForSave();
+        engine.collectMajorSerialForSave();
+    }
+
+    while (true) {
+        // Retire every worker's unfilled TLAB tails BEFORE building `free` so
+        // the scan below never reads uninitialized slots.
+        heap.gcRetireRangeChunks();
+        heap.gcRetireObjectChunks();
+
+        var free = try heap.freeObjectBits(engine.allocator);
+        defer free.deinit(engine.allocator);
+        const count = heap.objects.count();
+        var retry_after_gc = false;
+        var id: types.ObjectId = 0;
+        while (id < count) : (id += 1) {
+            if (free.isSet(id)) continue;
+            const object = heap.objects.getMut(id);
+            switch (object.*) {
+                .thunk => |*t| {
+                    const raw = t.future.state.load(.monotonic);
+                    if (raw == future_mod.poisoned_state) continue;
+                    const state: future_mod.FutureState = @enumFromInt(future_mod.stateFieldRaw(raw));
+                    const uncommitted_effects = state == .resolved and
+                        (raw & future_mod.flag_has_effects != 0) and
+                        (raw & future_mod.flag_demanded == 0);
+                    switch (state) {
+                        .errored, .blackhole => {
+                            if (!inc.saved[id].valid) {
+                                if (!collected) {
+                                    retry_after_gc = true;
+                                    break;
+                                }
+                                return error.UnpersistableSettledThunk;
+                            }
+                            t.rearmQuiescent(inc.saved[id].target);
+                            inc.saved[id].valid = false;
+                            inc.edge_refs[id] = .{};
+                            inc.footprints[id] = 0;
+                        },
+                        .evaluating => {
+                            t.future.reset();
+                            inc.edge_refs[id] = .{};
+                        },
+                        .resolved => {
+                            if (uncommitted_effects) {
+                                if (!inc.saved[id].valid) {
+                                    if (!collected) {
+                                        retry_after_gc = true;
+                                        break;
+                                    }
+                                    return error.UnpersistableSettledThunk;
+                                }
+                                t.rearmQuiescent(inc.saved[id].target);
+                                inc.saved[id].valid = false;
+                                inc.edge_refs[id] = .{};
+                                inc.footprints[id] = 0;
+                            } else if (raw & future_mod.flag_has_effects != 0) {
+                                _ = t.future.state.fetchAnd(~future_mod.flag_has_effects, .monotonic);
+                            }
+                        },
+                        .unresolved => {},
+                    }
+                },
+                .attrs => |*a| try heap.internalizeAttrPositions(a),
+                else => {},
+            }
+        }
+        if (retry_after_gc) {
+            collected = true;
+            if (!heap.collection.collect_enabled) engine.collectMajorSerialForSave();
+            engine.collectMajorSerialForSave();
+            continue;
+        }
+        break;
+    }
+    // `internalizeAttrPositions` may have opened a range TLAB for attr_positions.
     heap.gcRetireRangeChunks();
     heap.gcRetireObjectChunks();
 }
@@ -717,14 +826,25 @@ fn writeHeap(o: Out, heap: *ObjectHeap) !void {
     }
 
     // Free object slots (all shards and the shared overflow) below `n`.
-    var free_objects: u64 = 0;
-    for (heap.gc_shared_free_objects.items) |id| free_objects += @intFromBool(id < n);
-    for (heap.worker_locals) |*local| for (local.gc_free_objects.items) |id| {
-        free_objects += @intFromBool(id < n);
-    };
-    try o.u64_(free_objects);
-    try writeIdsBelow(o, heap.allocator, heap.gc_shared_free_objects.items, n);
-    for (heap.worker_locals) |*local| try writeIdsBelow(o, heap.allocator, local.gc_free_objects.items, n);
+    if (comptime heap_mod.gc_debug) {
+        var free_ids: std.ArrayListUnmanaged(types.ObjectId) = .empty;
+        defer free_ids.deinit(heap.allocator);
+        var fid: types.ObjectId = 0;
+        while (fid < n) : (fid += 1) {
+            if (free_objects_bits.isSet(fid)) try free_ids.append(heap.allocator, fid);
+        }
+        try o.u64_(free_ids.items.len);
+        try o.raw(types.ObjectId, free_ids.items);
+    } else {
+        var free_objects: u64 = 0;
+        for (heap.gc_shared_free_objects.items) |id| free_objects += @intFromBool(id < n);
+        for (heap.worker_locals) |*local| for (local.gc_free_objects.items) |id| {
+            free_objects += @intFromBool(id < n);
+        };
+        try o.u64_(free_objects);
+        try writeIdsBelow(o, heap.allocator, heap.gc_shared_free_objects.items, n);
+        for (heap.worker_locals) |*local| try writeIdsBelow(o, heap.allocator, local.gc_free_objects.items, n);
+    }
     // Free ranges below each store's end, per store.
     inline for (heap_mod.range_stores, 0..) |row, si| {
         var counter: FreeRangeWriter = .{ .o = o, .store_end = store_ends[si], .global = &row.Store.globalIdOf, .count_only = true };
@@ -835,7 +955,6 @@ fn reencodeEdge(heap: *ObjectHeap, inc: *runtime.incremental.Tables, free: *cons
 /// An edge no reloaded node matches: verification treats it as changed.
 const dead_edge = runtime.incremental.thunkEdge(std.math.maxInt(u32), 0);
 
-
 fn writeImports(o: Out, heap: *ObjectHeap, registry: *imports_mod.Registry) !void {
     var free = try heap.freeObjectBits(heap.allocator);
     defer free.deinit(heap.allocator);
@@ -844,9 +963,11 @@ fn writeImports(o: Out, heap: *ObjectHeap, registry: *imports_mod.Registry) !voi
     try o.u32_(@intCast(registry.by_index.items.len));
     for (registry.by_index.items) |entry| {
         try o.bytes(entry.path);
-        const resolved = entry.future.stateField(.monotonic) == .resolved;
+        const uncommitted_effects = entry.effect_group != 0 and !entry.demanded;
+        const resolved = entry.future.stateField(.monotonic) == .resolved and !uncommitted_effects;
         try o.u8_(@intFromBool(resolved));
         if (!resolved) continue;
+        try o.u8_(@intFromBool(entry.demanded));
         try o.u64_(entry.result.bits);
         try o.u64_(entry.footprint);
         try o.u32_(inc.entryLevel(entry.index));
@@ -899,11 +1020,14 @@ pub const LoadResult = enum { loaded, absent, mismatch };
 /// for anything but `deinit` only if a partial load already touched it, so
 /// callers rebuild the engine in that case (see `fix eval --incremental`).
 pub fn load(engine: *Engine, io: std.Io, path: []const u8, key_text: []const u8) !LoadResult {
+    const prof = profEnabled();
+    const t0 = if (prof) nowNs() else 0;
     // A detached save of this image may still be writing it: wait for it
     // before opening (it renames the finished image into place).
     if (lockImage(path, .shared)) |lock| {
         _ = c.close(lock);
     } else |_| {}
+    const t_lock = if (prof) nowNs() else 0;
     var file = std.Io.Dir.cwd().openFile(io, path, .{}) catch |err| switch (err) {
         error.FileNotFound => return .absent,
         else => return err,
@@ -918,8 +1042,16 @@ pub fn load(engine: *Engine, io: std.Io, path: []const u8, key_text: []const u8)
     const mapped = try std.posix.mmap(null, size, .{ .READ = true, .WRITE = true }, .{ .TYPE = .PRIVATE, .ANONYMOUS = true, .NORESERVE = true }, -1, 0);
     defer std.posix.munmap(mapped);
     try readWhole(file.handle, mapped);
+    const t_read = if (prof) nowNs() else 0;
     const body = mapped[0 .. size - 8];
     if (std.mem.readInt(u64, mapped[size - 8 ..][0..8], .little) != checksum(body)) return .mismatch;
+    const t_ck = if (prof) nowNs() else 0;
+    if (prof) std.debug.print("inc-prof load: size={d:.2}MB lock={d:.1}ms readWhole={d:.1}ms checksum={d:.1}ms\n", .{
+        @as(f64, @floatFromInt(size)) / (1024.0 * 1024.0),
+        ms(t_lock - t0),
+        ms(t_read - t_lock),
+        ms(t_ck - t_read),
+    });
     var in: In = .{ .data = body };
 
     if (!std.mem.eql(u8, try in.take(4), magic)) return .mismatch;
@@ -1007,29 +1139,58 @@ fn readWhole(fd: std.posix.fd_t, buf: []u8) !void {
     if (failed.load(.monotonic)) return error.ImageReadFailed;
 }
 
-
 fn readAll(engine: *Engine, in: *In) !void {
+    const prof = profEnabled();
+    var t_prev = if (prof) nowNs() else 0;
+    var at_prev = in.at;
+    const mark = struct {
+        fn log(enabled: bool, name: []const u8, cur_at: usize, prev_at: *usize, prev_t: *u64) void {
+            if (!enabled) return;
+            const t = nowNs();
+            std.debug.print("inc-prof load.{s}: {d:.1} ms ({d:.2} MB)\n", .{ name, ms(t - prev_t.*), @as(f64, @floatFromInt(cur_at - prev_at.*)) / (1024.0 * 1024.0) });
+            prev_at.* = cur_at;
+            prev_t.* = t;
+        }
+    }.log;
     try readIntern(in, engine.allocator, &engine.intern);
+    mark(prof, "intern", in.at, &at_prev, &t_prev);
     try readNames(in, &engine.registry);
+    mark(prof, "names", in.at, &at_prev, &t_prev);
     try readDeferred(engine, in);
+    mark(prof, "deferred", in.at, &at_prev, &t_prev);
     try readChunks(engine, in, &engine.registry);
+    mark(prof, "chunks", in.at, &at_prev, &t_prev);
     var copies: std.ArrayListUnmanaged(In.Copy) = .empty;
     defer copies.deinit(engine.allocator);
     in.copies = &copies;
     in.allocator = engine.allocator;
     try readHeap(in, &engine.heap);
+    mark(prof, "heap_meta", in.at, &at_prev, &t_prev);
     const builtins_bits = try in.u64_();
     if (builtins_bits == 0) return error.ImageCorrupt;
     engine.image_builtins = .{ .bits = builtins_bits };
     var loaded: LoadedIncremental = .{};
     try readIncremental(in, &engine.heap, &loaded);
+    mark(prof, "inc_meta", in.at, &at_prev, &t_prev);
     in.copies = null;
+    var copy_bytes: usize = 0;
+    for (copies.items) |cp| copy_bytes += cp.len;
     runCopies(copies.items);
+    if (prof) {
+        const t = nowNs();
+        std.debug.print("inc-prof load.runCopies: {d:.1} ms ({d:.2} MB, {d} spans)\n", .{ ms(t - t_prev), @as(f64, @floatFromInt(copy_bytes)) / (1024.0 * 1024.0), copies.items.len });
+        t_prev = t;
+    }
     try fixSpills(&engine.heap);
+    mark(prof, "fixSpills", in.at, &at_prev, &t_prev);
     try finishIncremental(&engine.heap, &loaded);
+    mark(prof, "finishInc", in.at, &at_prev, &t_prev);
     try readImports(in, engine);
+    mark(prof, "imports", in.at, &at_prev, &t_prev);
     try readInputs(in, engine.incremental_inputs.?);
+    mark(prof, "inputs", in.at, &at_prev, &t_prev);
     try readDerivations(in, &engine.store.realization.registry);
+    mark(prof, "derivations", in.at, &at_prev, &t_prev);
     engine.image_bootstrap_end = engine.heap.collection.bootstrap_end;
 }
 
@@ -1189,6 +1350,8 @@ fn readStableStore(in: *In, allocator: std.mem.Allocator, comptime Store: type, 
 }
 
 fn readHeap(in: *In, heap: *ObjectHeap) !void {
+    const prof = profEnabled();
+    const at0 = in.at;
     const n = try in.u32_();
     if (heap.objects.count() != 0) return error.ImageMismatch;
     if (n > 0) {
@@ -1196,7 +1359,14 @@ fn readHeap(in: *In, heap: *ObjectHeap) !void {
         if (range.offset != 0) return error.ImageMismatch;
         try readRuns(in, Object, void, @as([*]Object, @ptrCast(heap.objects.getMut(0)))[0..n], null);
     }
-    inline for (heap_mod.range_stores) |row| try readStableStore(in, heap.allocator, row.Store, &@field(heap, row.store));
+    const at_obj = in.at;
+    if (prof) std.debug.print("inc-prof   heap.objects: {d:.2} MB (slots={d})\n", .{ @as(f64, @floatFromInt(at_obj - at0)) / (1024.0 * 1024.0), n });
+    inline for (heap_mod.range_stores) |row| {
+        const at_s = in.at;
+        try readStableStore(in, heap.allocator, row.Store, &@field(heap, row.store));
+        if (prof) std.debug.print("inc-prof   heap.{s}: {d:.2} MB (slots={d})\n", .{ row.name, @as(f64, @floatFromInt(in.at - at_s)) / (1024.0 * 1024.0), @field(heap, row.store).count() });
+    }
+    const at_free = in.at;
 
     const free_objects: usize = @intCast(try in.u64_());
     try heap.gc_shared_free_objects.ensureTotalCapacity(heap.allocator, free_objects);
@@ -1215,6 +1385,7 @@ fn readHeap(in: *In, heap: *ObjectHeap) !void {
         }
         heap.gc_shared_free_range_max[i].store(@field(heap, row.shared).maxLen(), .release);
     }
+    if (prof) std.debug.print("inc-prof   heap.freelists: {d:.2} MB (free_objects={d})\n", .{ @as(f64, @floatFromInt(in.at - at_free)) / (1024.0 * 1024.0), free_objects });
     const empty_list = try in.u32_();
     const empty_attrs = try in.u32_();
     heap.empty_list_id = if (empty_list == std.math.maxInt(u32)) null else empty_list;
@@ -1271,27 +1442,48 @@ const LoadedIncremental = struct {
 };
 
 fn readIncremental(in: *In, heap: *ObjectHeap, out: *LoadedIncremental) !void {
+    const prof = profEnabled();
     const inc = heap.incremental orelse return error.ImageMismatch;
     const count = heap.objects.count();
     const n = try in.u32_();
     if (n > count) return error.ImageCorrupt;
     out.n = n;
+    const a0 = in.at;
     try readRuns(in, u64, void, inc.footprints[0..n], null);
+    const a1 = in.at;
     try readRuns(in, u64, void, inc.names[0..n], null);
+    const a2 = in.at;
     try readRuns(in, u64, void, inc.sigs[0..n], null);
+    const a3 = in.at;
     try readRuns(in, u32, void, inc.levels[0..n], null);
+    const a4 = in.at;
 
     const retained: usize = @intCast(try in.u64_());
     out.retained_ids = try in.take(retained * @sizeOf(u32));
     out.retained_targets = try in.take(retained * @sizeOf(thunk_mod.ThunkTarget));
+    const a5 = in.at;
 
     // Zeroed: free gaps are skipped (they have no edges).
     const lens = try heap.allocator.alloc(u32, n);
     @memset(lens, 0);
     out.lens = lens;
     try readRuns(in, u32, void, lens, null);
+    const a6 = in.at;
     const total: usize = @intCast(try in.u64_());
     out.total = total;
+    if (prof) {
+        std.debug.print("inc-prof   inc: fp={d:.1}MB names={d:.1}MB sigs={d:.1}MB lvls={d:.1}MB retained={d:.1}MB({d}) lens={d:.1}MB edges={d:.1}MB({d})\n", .{
+            @as(f64, @floatFromInt(a1 - a0)) / 1048576.0,
+            @as(f64, @floatFromInt(a2 - a1)) / 1048576.0,
+            @as(f64, @floatFromInt(a3 - a2)) / 1048576.0,
+            @as(f64, @floatFromInt(a4 - a3)) / 1048576.0,
+            @as(f64, @floatFromInt(a5 - a4)) / 1048576.0,
+            retained,
+            @as(f64, @floatFromInt(a6 - a5)) / 1048576.0,
+            @as(f64, @floatFromInt(total * 8)) / 1048576.0,
+            total,
+        });
+    }
     if (total == 0) return;
     // One reservation for all of them; each thunk's run is a slice of it.
     const range = try inc.edges.reserve(heap.allocator, @intCast(total));
@@ -1348,6 +1540,7 @@ fn readImports(in: *In, engine: *Engine) !void {
         const entry = try engine.sources.imports.lookupOrCreate(engine.allocator, path, false);
         if (entry.index != k) return error.ImageMismatch;
         if (try in.u8_() == 0) continue;
+        entry.demanded = try in.u8_() != 0;
         entry.result = .{ .bits = try in.u64_() };
         entry.footprint = try in.u64_();
         try engine.heap.incremental.?.setEntryLevel(engine.allocator, entry.index, try in.u32_());

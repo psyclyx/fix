@@ -869,10 +869,9 @@ pub const Worker = struct {
     /// Pick a task from own queues (not stolen → `victim` stays null) or steal
     /// one (→ `victim.*` = the victim worker id, for the timeline flow arrow).
     fn pickTask(self: *Worker, victim: *?u8, push_ts: *u64, lane: *scheduler_mod.Lane) ?Task {
-        // Once a top-level result is ready, don't start new background
-        // work — only drive already-suspended fibers to completion. Bounds
-        // the dead-speculation tail (see Scheduler.suppress_background).
-        if (self.scheduler.backgroundSuppressed()) return null;
+        // Once a top-level result is ready (or while an incremental revision is
+        // propagating on the demand fiber), don't start new background work.
+        if (self.scheduler.backgroundSuppressed() or self.scheduler.noFanout()) return null;
         if (self.scheduler.popLane(self.worker_id, lane)) |t| return t;
         var v: u8 = 0;
         var pts: u64 = 0;

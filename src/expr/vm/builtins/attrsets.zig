@@ -204,7 +204,7 @@ pub fn builtinMapAttrs(self: *VM, fn_arg: Value, attrs_arg: Value) !Value {
     const apply_chunk_id = self.registry.well_known.mapattrs_apply;
     const speculatable = shared.isSpeculatableUserFunc(self, fn_arg);
     for (attr_entries.names, attr_entries.values, out) |entry_name, entry_value, *mapped| {
-        const tid = try self.heap.addBytecodeThunk(apply_chunk_id, &.{ fn_arg, Value.string(entry_name), entry_value });
+        const tid = try self.heap.addBytecodeThunkKeyed(apply_chunk_id, &.{ fn_arg, Value.string(entry_name), entry_value }, entry_name);
         if (speculatable) _ = self.workers.submitSpeculativeThunk(tid, self.workerId());
         mapped.* = .{ .name = entry_name, .value = Value.thunk(tid) };
     }

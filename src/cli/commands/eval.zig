@@ -40,7 +40,10 @@ pub fn run(process: @import("../process_context.zig").ProcessContext, init: std.
     // The debugger needs a deterministic pause point: one worker, no
     // speculative forcing racing ahead of the break.
     const worker_count = if (options.debugger) 1 else try setup.workerCount(&options);
-    const memory_backing = setup.applyMemoryBacking(process, options.hugetlb);
+    // Incremental images fork to save in the background and map file pages on
+    // resume; explicit hugetlb uses MADV_DONTFORK (which unmaps pages in the
+    // child), so keep hugetlb off in incremental mode.
+    const memory_backing = setup.applyMemoryBacking(process, if (options.incremental) .off else options.hugetlb);
     var settings = try config_discovery.loadLocal(allocator, init, &options);
     config_discovery.fetchFlakeSettings(allocator, init, &options, &settings);
     defer settings.deinit();

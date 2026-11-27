@@ -205,6 +205,10 @@ pub const VM = struct {
     const SpeculationState = struct {
         /// Suppresses recursive speculative submission while a task runs.
         active: bool = false,
+        /// Set during incremental verification of an undemanded node: keeps
+        /// effects buffered and `demanded` unset (via `active = true`) while
+        /// still allowing suspect verification and nominal in-place updates.
+        allow_verify: bool = false,
         /// A demand waiter promotes this fiber's descendants to urgent work.
         demand_rescue: std.atomic.Value(u8) = .init(0),
         /// Remaining claimed forces; `no_spec_budget` disables the bound.

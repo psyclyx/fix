@@ -753,7 +753,9 @@ fn capOp(comptime cfg: CapCfg) fn (*VM, *Frame, []const u8, usize, usize) anyerr
                         const cell_val = vm.stack[frame.frame_base + slot];
                         if (!cell_val.isThunk()) return error.TypeError;
                         const cell_thunk = vm.heap.getThunkAssumeValid(cell_val.asObjectId());
-                        if (vm.solo) cell_thunk.publishCellBindingSolo(val) else cell_thunk.publishCellBinding(val);
+                        if (vm.incremental != null and vm.heap.rebindCell(cell_val.asObjectId(), val)) {
+                            // Incremental: the previous revision's cell, settled again.
+                        } else if (vm.solo) cell_thunk.publishCellBindingSolo(val) else cell_thunk.publishCellBinding(val);
                         vm.heap.gcRecordEdge(cell_val.asObjectId(), val); // old→young barrier
                     },
                     .local => stack.setStack(vm, frame.frame_base + slot, val),
@@ -908,7 +910,9 @@ fn applyOverrides(vm: *VM, built_id: types.ObjectId, ov_id: types.ObjectId) !voi
             // cell so already-captured sibling thunks resolve to the override.
             if (cell_val.isThunk()) {
                 const th = vm.heap.getThunkAssumeValid(cell_val.asObjectId());
-                if (vm.solo) th.publishCellBindingSolo(ov_value) else th.publishCellBinding(ov_value);
+                if (vm.incremental != null and vm.heap.rebindCell(cell_val.asObjectId(), ov_value)) {
+                    // Incremental: previous revision's cell, settled again.
+                } else if (vm.solo) th.publishCellBindingSolo(ov_value) else th.publishCellBinding(ov_value);
                 vm.heap.gcRecordEdge(cell_val.asObjectId(), ov_value); // old→young barrier
             }
         } else {
@@ -1060,7 +1064,9 @@ fn attrBindOp(comptime wide: bool) HandlerFn {
                             const cell_val = vm.stack[frame.frame_base + slot];
                             if (!cell_val.isThunk()) return error.InvalidBytecode;
                             const thunk = vm.heap.getThunkAssumeValid(cell_val.asObjectId());
-                            if (vm.solo) thunk.publishCellBindingSolo(entry_value) else thunk.publishCellBinding(entry_value);
+                            if (vm.incremental != null and vm.heap.rebindCell(cell_val.asObjectId(), entry_value)) {
+                                // Incremental: previous revision's cell, settled again.
+                            } else if (vm.solo) thunk.publishCellBindingSolo(entry_value) else thunk.publishCellBinding(entry_value);
                             vm.heap.gcRecordEdge(cell_val.asObjectId(), entry_value);
                         } else {
                             stack.setStack(vm, frame.frame_base + slot, entry_value);

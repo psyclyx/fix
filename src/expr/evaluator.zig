@@ -1716,6 +1716,11 @@ pub const Engine = struct {
         if (scope != null) return null;
         const path = source_path orelse return null;
         if (self.registry.capture_names or self.registry.preserve_bindings) return null;
+        // During an incremental revision, recompiled units must go through
+        // `registerDeduped` so unchanged lambdas/thunks match existing ChunkIds;
+        // cold evaluation (revision 0) still uses the compile cache and indexes
+        // its batch for dedup.
+        if (self.heap.incremental) |inc| if (inc.revision.load(.acquire) > 0) return null;
         const state = &(self.compilation.chunk_cache orelse return null);
         return state.key(source, path);
     }
@@ -1738,6 +1743,7 @@ pub const Engine = struct {
         defer self.allocator.free(bytes);
 
         var arena = ast_mod.AstArena.init(self.allocator);
+        const before_chunks = self.registry.count();
         const result = blk: {
             const clt = prof.start(.chunk_cache_load);
             defer prof.end(.chunk_cache_load, clt);
@@ -1761,6 +1767,7 @@ pub const Engine = struct {
                 return null;
             };
         };
+        if (self.registry.dedup_compiler_chunks) self.registry.deferDedupIndex(before_chunks, self.registry.count());
         // Deferred bodies materialize their synthesized `.elided` nodes from
         // this arena at force time; keep it for the engine's lifetime, same
         // as an eager compile's retained AST arena.
@@ -1825,7 +1832,21 @@ pub const Engine = struct {
     pub fn saveImageMode(self: *Engine, path: []const u8, key_text: []const u8, mode: image_mod.SaveMode) !void {
         const io = self.sources.files.io orelse return error.FileIoUnavailable;
         self.settleRevision();
+        // Quiesce the background chunk-cache writer thread before a potential
+        // `fork()`, so no non-worker thread holds an allocator lock across fork.
+        self.flushChunkCacheWrites();
         return image_mod.save(self, io, path, key_text, mode);
+    }
+
+    /// Single-threaded major collection for image save (caller has already
+    /// stopped the world or is in a forked child with no helper threads).
+    pub fn collectMajorSerialForSave(self: *Engine) void {
+        if (self.execution.main_worker == null) return;
+        if (!self.heap.collection.policy_enabled) return;
+        self.heap.token = runtime.heap.next_heap_token.fetchAdd(1, .monotonic);
+        var ctx = gcContext(self);
+        ctx.worker_count = 1;
+        gc_controller.collectMajor(ctx, 0);
     }
 
     /// Park every worker at a safepoint (for a fork: the child has only the
@@ -2422,7 +2443,10 @@ pub const Engine = struct {
         defer vm.deinit();
         vm.debug.parent = debug_parent;
         vm.debug.import_replay = if (debug_parent) |parent| parent.debug.import_replay else false;
-        if (debug_parent) |parent| vm.speculation.active = parent.speculation.active;
+        if (debug_parent) |parent| {
+            vm.speculation.active = parent.speculation.active;
+            vm.speculation.allow_verify = parent.speculation.allow_verify;
+        }
         // Depth-transparent import: the fresh nested VM inherits the caller's
         // depth minus 1 (dropping the `import` builtin's own +1), so a
         // top-level import evaluates at depth 0 (collects) while a nested one
@@ -2553,6 +2577,11 @@ pub const Engine = struct {
         try self.requireActiveEvaluation();
         self.report.trace.clear();
         return self.forceValueUntraced(value);
+    }
+
+    pub fn forceValueSpeculative(self: *Engine, value: Value) !Value {
+        try self.requireActiveEvaluation();
+        return self.runWithVm(vm_force.forceValueSpeculative, .{value});
     }
 
     fn forceValueUntraced(self: *Engine, value: Value) !Value {
@@ -3155,9 +3184,13 @@ pub const Engine = struct {
         // The previous revision's undemanded suspects are re-armed first.
         self.settleRevision();
 
+        const inc_prof = std.c.getenv("FIX_INC_PROFILE") != null;
+        const clock_mod = @import("base").clock;
+        const t0 = if (inc_prof) clock_mod.monotonicNs() else 0;
         var scratch = @import("base").arena.ArenaAllocator.init(self.allocator);
         defer scratch.deinit();
         const changes = try inputs.refresh(io, scratch.allocator());
+        const t1 = if (inc_prof) clock_mod.monotonicNs() else 0;
         var result: Revision = .{ .changed_inputs = changes.paths.len };
         var suspects: std.ArrayListUnmanaged(types.ObjectId) = .empty;
         defer suspects.deinit(self.allocator);
@@ -3170,10 +3203,24 @@ pub const Engine = struct {
             // and lazy-derivation memos) may hold pre-revision values.
             self.heap.token = runtime.heap.next_heap_token.fetchAdd(1, .monotonic);
         }
+        const t2 = if (inc_prof) clock_mod.monotonicNs() else 0;
         result.revision = inc.revision.fetchAdd(1, .acq_rel) + 1;
+        // Block helper task pickup BEFORE resuming the world so helpers cannot
+        // race `openVerification` / `propagate()`.
+        const was_no_fanout = if (changes.mask != 0) self.execution.scheduler.swapNoFanout(true) else false;
         if (stopped) self.execution.scheduler.gcEndCollection(0);
         stopped = false;
-        if (changes.mask != 0) try self.openVerification(suspects.items);
+        if (changes.mask != 0) self.openVerification(suspects.items, was_no_fanout) catch |err| {
+            _ = self.execution.scheduler.swapNoFanout(was_no_fanout);
+            return err;
+        };
+        const t3 = if (inc_prof) clock_mod.monotonicNs() else 0;
+        if (inc_prof) std.debug.print("inc-prof beginRevision: refresh={d:.1}ms markSuspects={d:.1}ms openVerify={d:.1}ms total={d:.1}ms\n", .{
+            @as(f64, @floatFromInt(t1 - t0)) / 1e6,
+            @as(f64, @floatFromInt(t2 - t1)) / 1e6,
+            @as(f64, @floatFromInt(t3 - t2)) / 1e6,
+            @as(f64, @floatFromInt(t3 - t0)) / 1e6,
+        });
         return result;
     }
 
@@ -3182,13 +3229,17 @@ pub const Engine = struct {
     /// suspect hook; `settleRevision` ends the pass. Until then demand stays
     /// on one fiber (no fan-out), which alone verifies; speculative fibers
     /// run as usual and back off any suspect (it stays flagged until settled).
-    fn openVerification(self: *Engine, suspects: []const types.ObjectId) !void {
+    fn openVerification(self: *Engine, suspects: []const types.ObjectId, was_no_fanout: bool) !void {
+        const inc_prof = std.c.getenv("FIX_INC_PROFILE") != null;
+        const clock_mod = @import("base").clock;
+        const t0 = if (inc_prof) clock_mod.monotonicNs() else 0;
         const pass = try self.allocator.create(verify_mod.Pass);
         errdefer self.allocator.destroy(pass);
         pass.* = .{ .engine = self };
         errdefer pass.deinit();
         pass.stats.suspects = suspects.len + self.sources.imports.suspectCount();
         try pass.track(suspects);
+        const t1 = if (inc_prof) clock_mod.monotonicNs() else 0;
         // Nominal reuse (runtime/incremental.zig `Naming`): this revision's
         // re-executions get back the previous revision's identical objects.
         {
@@ -3196,9 +3247,17 @@ pub const Engine = struct {
             defer free.deinit(self.allocator);
             try self.heap.incremental.?.buildMemo(self.allocator, self.heap.objects.count(), &free);
         }
+        const t2 = if (inc_prof) clock_mod.monotonicNs() else 0;
         self.heap.incremental.?.in_place.store(true, .release);
         try pass.openPropagation();
-        pass.was_no_fanout = self.execution.scheduler.swapNoFanout(true);
+        const t3 = if (inc_prof) clock_mod.monotonicNs() else 0;
+        if (inc_prof) std.debug.print("inc-prof   openVerify: track={d:.1}ms buildMemo={d:.1}ms openProp={d:.1}ms (rev_edges={d})\n", .{
+            @as(f64, @floatFromInt(t1 - t0)) / 1e6,
+            @as(f64, @floatFromInt(t2 - t1)) / 1e6,
+            @as(f64, @floatFromInt(t3 - t2)) / 1e6,
+            pass.reverse.sources.len,
+        });
+        pass.was_no_fanout = was_no_fanout;
         self.verify_pass = pass;
     }
 
@@ -3240,7 +3299,7 @@ pub const Engine = struct {
         // Only the demand fiber verifies (the revision keeps demand on one
         // fiber). A speculative fiber backs off; demand recomputes what it
         // wanted.
-        if (vm.speculation.active) return error.SpeculativeBail;
+        if (vm.speculation.active and !vm.speculation.allow_verify) return error.SpeculativeBail;
         const pass = self.verify_pass orelse @panic("incremental: suspect outcome outside a verification pass");
         try pass.propagate(vm);
         return pass.verifyThunk(vm, thunk_id);
@@ -3342,10 +3401,11 @@ pub const Engine = struct {
                 .already_resolved => {
                     if (entry.suspect) if (self.verify_pass) |pass| {
                         // Only the demand chain verifies (see `verifySuspectHook`).
-                        if (debug_parent.speculation.active) return error.SpeculativeBail;
+                        if (debug_parent.speculation.active and !debug_parent.speculation.allow_verify) return error.SpeculativeBail;
                         try pass.propagate(debug_parent);
                         if (try pass.verifyEntry(debug_parent, entry)) continue;
                     };
+                    if (real_demand) entry.demanded = true;
                     self.incObserveEntry(entry);
                     try vm_force.observeEffectGroup(debug_parent, entry.effect_group, real_demand);
                     return entry.result;
@@ -3354,10 +3414,11 @@ pub const Engine = struct {
                 .errored => {
                     if (entry.suspect) if (self.verify_pass) |pass| {
                         // Only the demand chain verifies (see `verifySuspectHook`).
-                        if (debug_parent.speculation.active) return error.SpeculativeBail;
+                        if (debug_parent.speculation.active and !debug_parent.speculation.allow_verify) return error.SpeculativeBail;
                         try pass.propagate(debug_parent);
                         if (try pass.verifyEntry(debug_parent, entry)) continue;
                     };
+                    if (real_demand) entry.demanded = true;
                     self.incObserveEntry(entry);
                     try vm_force.observeEffectGroup(debug_parent, entry.effect_group, real_demand);
                     const failure = entry.failure.?;
@@ -3387,7 +3448,7 @@ pub const Engine = struct {
                     // path, so a re-import reproduces its objects' names.
                     const inc_naming = if (inc_acc != null) self.heap.incNaming() else null;
                     const inc_outer_naming: runtime.incremental.Naming = if (inc_naming) |n| n.* else .{};
-                    if (inc_naming) |n| n.* = runtime.incremental.Naming.scoped(runtime.incremental.importName(path), !debug_parent.speculation.active);
+                    if (inc_naming) |n| n.* = runtime.incremental.Naming.scoped(runtime.incremental.importName(path), !debug_parent.speculation.active or debug_parent.speculation.allow_verify);
                     defer if (inc_naming) |n| {
                         n.* = inc_outer_naming;
                     };
@@ -3429,6 +3490,7 @@ pub const Engine = struct {
                         return value;
                     }
                     entry.result = value;
+                    if (real_demand) entry.demanded = true;
                     if (inc_acc) |acc| entry.footprint = acc.*;
                     entry.future.publish();
                     return value;
@@ -3479,6 +3541,7 @@ pub const Engine = struct {
         if (ctx.pending() == null) vm_errors.captureErrorTrace(vm, err) catch {};
         entry.failure = ctx.pending() orelse
             runtime.failure.FailureRef.degraded(err);
+        if (!vm.speculation.active) entry.demanded = true;
         entry.future.publishErrored();
     }
 

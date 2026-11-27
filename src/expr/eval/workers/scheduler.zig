@@ -571,6 +571,10 @@ pub const Scheduler = struct {
         return self.controls.no_fanout.swap(enabled, .acq_rel);
     }
 
+    pub fn noFanout(self: *const Scheduler) bool {
+        return self.controls.no_fanout.load(.acquire);
+    }
+
     pub inline fn backgroundSuppressed(self: *const Scheduler) bool {
         return self.controls.suppress_background.load(.acquire);
     }
@@ -869,7 +873,7 @@ pub const Scheduler = struct {
     /// Submit speculative work to the submitter's queue. Idle helpers steal it.
     pub fn submit(self: *Scheduler, task: Task, submitter_id: u8) bool {
         if (self.worker_count <= 1) return false;
-        if (self.config.disable_speculation or self.controls.debug_serial.load(.acquire)) return false;
+        if (self.config.disable_speculation or self.controls.debug_serial.load(.acquire) or self.controls.no_fanout.load(.acquire)) return false;
         if (submitter_id >= self.worker_count) return false;
         const cap: u32 = @as(u32, self.worker_count - 1) * self.config.spec_backlog_per_helper;
         if (self.pending_tasks.v.load(.monotonic) >= cap) {
@@ -912,7 +916,7 @@ pub const Scheduler = struct {
     /// on full and is consumed newest-first by owner and stealers alike.
     pub fn submitNovel(self: *Scheduler, task: Task, submitter_id: u8) bool {
         if (self.worker_count <= 1) return false;
-        if (self.config.disable_speculation or self.controls.debug_serial.load(.acquire)) return false;
+        if (self.config.disable_speculation or self.controls.debug_serial.load(.acquire) or self.controls.no_fanout.load(.acquire)) return false;
         if (submitter_id >= self.worker_count) return false;
         const push_ts: u64 = if (self.config.trace_flows) monotonicNs() else 0;
         const prev: u32 = switch (self.resources.novel_queues[submitter_id].push(

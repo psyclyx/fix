@@ -3,6 +3,7 @@
 
 const std = @import("std");
 const Engine = @import("../../evaluator.zig").Engine;
+const effects_mod = @import("../../effects.zig");
 
 const testing = std.testing;
 const io = std.testing.io;
@@ -432,4 +433,125 @@ test "image: random edits across processes match a fresh evaluation (1 worker)" 
 
 test "image: random edits across processes match a fresh evaluation (4 workers)" {
     for (200..200 + seeds(4)) |seed| try imageFuzzRun(seed, 4);
+}
+
+test "incremental: recursive let fixpoint rebinds cells cleanly across edits" {
+    var p = try Project.init();
+    defer p.deinit();
+    try p.write("cfg.nix", "{ host = \"alpha\"; extra = 1; }");
+    try p.write("top.nix",
+        \\let
+        \\  fix = f: let x = f x; in x;
+        \\  cfg = import ./cfg.nix;
+        \\  mod = fix (self: {
+        \\    name = cfg.host;
+        \\    label = "${self.name}-${toString self.n}";
+        \\    n = cfg.extra + 10;
+        \\    derived = builtins.mapAttrs (k: v: "${k}=${toString v}") { a = self.label; b = self.n; };
+        \\  });
+        \\in mod.derived
+    );
+    const source = try p.importSource(testing.allocator, "top.nix");
+    defer testing.allocator.free(source);
+
+    var ev = try Engine.init(testing.allocator, .{ .worker_count = 1 });
+    defer ev.deinit();
+    ev.setFileIo(io);
+    try ev.enableIncremental();
+
+    const r1 = try render(&ev, source);
+    defer testing.allocator.free(r1);
+    try testing.expectEqualStrings("{ a = \"a=alpha-11\"; b = \"b=11\"; }", r1);
+
+    try p.write("cfg.nix", "{ host = \"beta\"; extra = 1; }");
+    _ = try ev.beginRevision();
+    const r2 = try render(&ev, source);
+    defer testing.allocator.free(r2);
+    try testing.expectEqualStrings("{ a = \"a=beta-11\"; b = \"b=11\"; }", r2);
+
+    try p.write("cfg.nix", "{ host = \"beta\"; extra = 2; }");
+    _ = try ev.beginRevision();
+    const r3 = try render(&ev, source);
+    defer testing.allocator.free(r3);
+    try testing.expectEqualStrings("{ a = \"a=beta-12\"; b = \"b=12\"; }", r3);
+}
+
+test "incremental: speculative undemanded trace does not leak on revision or image reload" {
+    const Capture = struct {
+        count: usize = 0,
+        fn emit(raw: ?*anyopaque, _: effects_mod.Kind, _: []const u8) void {
+            const self: *@This() = @ptrCast(@alignCast(raw.?));
+            self.count += 1;
+        }
+    };
+    var p = try Project.init();
+    defer p.deinit();
+    try p.write("cfg.nix", "{ v = 1; }");
+    try p.write("top.nix",
+        \\let cfg = import ./cfg.nix; in {
+        \\  used = cfg.v + 1;
+        \\  unused = builtins.trace "phantom-spec-trace" (cfg.v + 100);
+        \\}
+    );
+    const source = try p.importSource(testing.allocator, "top.nix");
+    defer testing.allocator.free(source);
+    const image_path = try std.fs.path.join(testing.allocator, &.{ p.root, "spec.img" });
+    defer testing.allocator.free(image_path);
+
+    // 1. In-process revision: speculatively force `unused`, edit cfg.nix,
+    //    begin revision, force only `used`. The trace must never fire.
+    var capture: Capture = .{};
+    {
+        var ev = try Engine.init(testing.allocator, .{ .worker_count = 0 });
+        defer ev.deinit();
+        ev.setFileIo(io);
+        ev.setEffectSink(.{ .context = &capture, .emit_fn = Capture.emit });
+        try ev.enableIncremental();
+
+        const attrs = try ev.evaluate(source);
+        const used_name = try ev.intern.intern("used");
+        const unused_name = try ev.intern.intern("unused");
+        const used_v = try ev.forceValue(try ev.heap.getAttrValue(attrs.asObjectId(), used_name));
+        try testing.expectEqual(@as(i64, 2), used_v.asInt());
+        const unused_thunk = try ev.heap.getAttrValue(attrs.asObjectId(), unused_name);
+        const spec_v = try ev.forceValueSpeculative(unused_thunk);
+        try testing.expectEqual(@as(i64, 101), spec_v.asInt());
+        try testing.expectEqual(@as(usize, 0), capture.count);
+
+        // Save image while `unused` has uncommitted speculative effects.
+        try ev.saveImage(image_path, source);
+
+        // In-process edit + revision: forcing `used` runs propagate() which
+        // must keep `unused` silent.
+        try p.write("cfg.nix", "{ v = 2; }");
+        _ = try ev.beginRevision();
+        const attrs2 = try ev.evaluate(source);
+        const used_v2 = try ev.forceValue(try ev.heap.getAttrValue(attrs2.asObjectId(), used_name));
+        try testing.expectEqual(@as(i64, 3), used_v2.asInt());
+        try testing.expectEqual(@as(usize, 0), capture.count);
+    }
+
+    // 2. Across image load: reload image saved at v=1 against edited cfg.nix (v=2).
+    //    Forcing `used` must still emit zero traces; explicitly demanding `unused`
+    //    must emit its trace exactly once.
+    {
+        var ev = try Engine.init(testing.allocator, .{ .worker_count = 0 });
+        defer ev.deinit();
+        ev.setFileIo(io);
+        ev.setEffectSink(.{ .context = &capture, .emit_fn = Capture.emit });
+        try ev.enableIncremental();
+
+        try testing.expectEqual(.loaded, try ev.loadImage(image_path, source));
+        _ = try ev.beginRevision();
+        const attrs = try ev.evaluate(source);
+        const used_name = try ev.intern.intern("used");
+        const unused_name = try ev.intern.intern("unused");
+        const used_v = try ev.forceValue(try ev.heap.getAttrValue(attrs.asObjectId(), used_name));
+        try testing.expectEqual(@as(i64, 3), used_v.asInt());
+        try testing.expectEqual(@as(usize, 0), capture.count);
+
+        const unused_v = try ev.forceValue(try ev.heap.getAttrValue(attrs.asObjectId(), unused_name));
+        try testing.expectEqual(@as(i64, 102), unused_v.asInt());
+        try testing.expectEqual(@as(usize, 1), capture.count);
+    }
 }

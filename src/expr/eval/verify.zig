@@ -99,25 +99,38 @@ pub const Pass = struct {
     was_no_fanout: bool = false,
     settled_count: u64 = 0,
     fanout_restored: bool = false,
-    /// Nodes taken for verification (by slot / entry index). A suspect stays
-    /// flagged until it is settled, so speculative fibers back off it; these
-    /// sets stop the pass from starting a node twice.
-    visiting: std.DynamicBitSetUnmanaged = .{},
-    visiting_entries: std.DynamicBitSetUnmanaged = .{},
-    /// Nodes recomputed while their own verification was in progress
-    /// (`verifyThunk`).
+    /// Nodes with an open pull-verification frame on `frames` (cleared on
+    /// pop). Separate from propagation so re-queued updated-in-place thunks
+    /// are never skipped after an earlier verification finished.
+    pull_active: std.DynamicBitSetUnmanaged = .{},
+    pull_active_entries: std.DynamicBitSetUnmanaged = .{},
+    /// Nodes recomputed while their own pull-verification frame was open
+    /// (`verifyThunk`). Cleared when the skipped frame pops.
     early: std.DynamicBitSetUnmanaged = .{},
 
     /// Change propagation (`propagate`): who reads what, and the nodes known
     /// to need recomputing (keyed as in `Reverse`), lowest level first.
     reverse: inc_rt.Reverse = .{},
     queue: Queue = .empty,
+    /// Lazy min-heap of queued nodes ordered by their minimum reader level,
+    /// so an updated-in-place leaf (`level=1`, readers at `>=500` or none)
+    /// does not collapse `readerFrontier()` for unrelated higher-level suspects.
+    floor_queue: FloorQueue = .empty,
     queued: std.DynamicBitSetUnmanaged = .{},
     propagated: bool = false,
     propagating: bool = false,
+    /// Set if `raiseReaders` encountered a cycle in `reverse` and could not
+    /// maintain strict level ordering; disables `cleanByLevel` for safety.
+    level_order_broken: bool = false,
     updated_cursor: usize = 0,
-    /// Levels of the nodes being recomputed (nested).
+    /// Minimum reader levels of the nodes currently being recomputed (nested).
     active: std.ArrayListUnmanaged(u32) = .empty,
+    /// Hard termination fuse: how many times each reverse-graph key has been
+    /// recomputed in this pass. Past `max_node_recomputes`, propagation aborts
+    /// cleanly by re-arming remaining suspects and falling back to demand.
+    recompute_counts: std.AutoHashMapUnmanaged(u32, u8) = .empty,
+
+    const max_node_recomputes: u8 = 8;
 
     const QItem = struct {
         level: u32,
@@ -129,6 +142,15 @@ pub const Pass = struct {
         }
     };
     const Queue = std.PriorityQueue(QItem, void, QItem.order);
+
+    const FloorItem = struct {
+        floor: u32,
+        key: u32,
+        fn order(_: void, a: FloorItem, b: FloorItem) std.math.Order {
+            return std.math.order(a.floor, b.floor);
+        }
+    };
+    const FloorQueue = std.PriorityQueue(FloorItem, void, FloorItem.order);
 
     pub const Suspect = struct { id: types.ObjectId, gen: u32 };
 
@@ -143,13 +165,15 @@ pub const Pass = struct {
         self.frames.deinit(allocator);
         self.edge_buf.deinit(allocator);
         self.suspects.deinit(allocator);
-        self.visiting.deinit(allocator);
-        self.visiting_entries.deinit(allocator);
+        self.pull_active.deinit(allocator);
+        self.pull_active_entries.deinit(allocator);
         self.early.deinit(allocator);
         self.reverse.deinit(allocator);
         self.queue.deinit(allocator);
+        self.floor_queue.deinit(allocator);
         self.queued.deinit(allocator);
         self.active.deinit(allocator);
+        self.recompute_counts.deinit(allocator);
     }
 
     // --- change propagation --------------------------------------------
@@ -197,44 +221,94 @@ pub const Pass = struct {
         } else inc.levels[key] = level;
     }
 
-    /// The lowest level anything still changing has: a queued node, or one
-    /// being recomputed. A node at or below it depends on none of them.
-    fn frontier(self: *const Pass) u32 {
-        var low: u32 = if (self.queue.peek()) |item| item.level else std.math.maxInt(u32);
-        for (self.active.items) |level| low = @min(low, level);
+    /// Lower bound on the level of any suspect that could transitively read
+    /// `key`. If `key` has no recorded readers in `reverse`, no other suspect
+    /// can depend on it (`maxInt(u32)`).
+    fn minReaderLevel(self: *const Pass, key: u32) u32 {
+        if (self.reverse.offsets.len == 0 or key >= self.reverse.offsets.len - 1) return std.math.maxInt(u32);
+        const readers = self.reverse.readers(key);
+        if (readers.len == 0) return std.math.maxInt(u32);
+        if (readers.len > 64) return self.levelOfKey(key) +| 1;
+        var low: u32 = std.math.maxInt(u32);
+        for (readers) |reader| low = @min(low, self.levelOfKey(reader));
+        return low;
+    }
+
+    /// Lower bound on the level of any suspect that could depend on anything
+    /// currently queued or being recomputed. A non-queued, non-updated suspect
+    /// strictly below this level depends on none of them.
+    fn readerFrontier(self: *Pass) u32 {
+        while (self.floor_queue.peek()) |top| {
+            if (isIn(&self.queued, top.key)) break;
+            _ = self.floor_queue.pop();
+        }
+        var low: u32 = if (self.floor_queue.peek()) |top| top.floor else std.math.maxInt(u32);
+        for (self.active.items) |floor| low = @min(low, floor);
         return low;
     }
 
     /// During propagation, a suspect thunk propagation has not queued and
-    /// whose level is at or below the frontier read nothing that changes:
-    /// keep it without walking its edges.
+    /// whose level is strictly below `readerFrontier()` read nothing that
+    /// changes: keep it without walking its edges.
     fn cleanByLevel(self: *Pass, id: types.ObjectId) bool {
-        if (!self.propagating) return false;
+        if (!self.propagating or self.level_order_broken) return false;
+        self.drainUpdated() catch return false;
         if (id >= self.reverse.thunks or isIn(&self.queued, id)) return false;
-        if (self.engine.heap.incremental.?.isUpdated(id)) return false;
-        return self.engine.heap.incremental.?.levels[id] <= self.frontier();
+        const inc = self.engine.heap.incremental.?;
+        if (inc.isUpdated(id)) return false;
+        const lvl = inc.levels[id];
+        return lvl < std.math.maxInt(u32) and lvl < self.readerFrontier();
     }
 
     fn cleanEntryByLevel(self: *Pass, entry: *imports_mod.ImportEntry) bool {
-        if (!self.propagating) return false;
+        if (!self.propagating or self.level_order_broken) return false;
+        self.drainUpdated() catch return false;
         const key = self.reverse.entryKey(entry.index);
         if (entry.index >= self.reverse.entries or isIn(&self.queued, key)) return false;
-        return self.levelOfKey(key) <= self.frontier();
+        const lvl = self.levelOfKey(key);
+        return lvl < std.math.maxInt(u32) and lvl < self.readerFrontier();
     }
 
     /// Recomputing `key` gave it level `level`: its readers must stay above
     /// it (the order propagation relies on), transitively.
     fn raiseReaders(self: *Pass, key: u32, level: u32) !void {
-        if (self.reverse.offsets.len == 0) return;
+        if (self.reverse.offsets.len == 0 or level == std.math.maxInt(u32)) return;
         const allocator = self.engine.allocator;
-        var stack: std.ArrayListUnmanaged(struct { key: u32, level: u32 }) = .empty;
+        const Entry = struct { key: u32, level: u32, exiting: bool = false };
+        var stack: std.ArrayListUnmanaged(Entry) = .empty;
         defer stack.deinit(allocator);
+        var on_stack: std.AutoHashMapUnmanaged(u32, void) = .empty;
+        defer on_stack.deinit(allocator);
+        try on_stack.put(allocator, key, {});
+        try stack.append(allocator, .{ .key = key, .level = level, .exiting = true });
         try stack.append(allocator, .{ .key = key, .level = level });
-        while (stack.pop()) |top| for (self.reverse.readers(top.key)) |reader| {
-            if (self.levelOfKey(reader) > top.level) continue;
-            self.setLevelOfKey(reader, top.level +| 1);
-            try stack.append(allocator, .{ .key = reader, .level = top.level +| 1 });
-        };
+        var steps: u32 = 0;
+        while (stack.pop()) |top| {
+            if (top.exiting) {
+                _ = on_stack.remove(top.key);
+                continue;
+            }
+            if (top.level == std.math.maxInt(u32)) continue;
+            const next_lvl = top.level +| 1;
+            for (self.reverse.readers(top.key)) |reader| {
+                if (self.levelOfKey(reader) > top.level) continue;
+                if (on_stack.contains(reader)) {
+                    self.level_order_broken = true;
+                    continue;
+                }
+                steps += 1;
+                if (steps > 65536) {
+                    self.level_order_broken = true;
+                    return;
+                }
+                self.setLevelOfKey(reader, next_lvl);
+                if (next_lvl < std.math.maxInt(u32)) {
+                    try on_stack.put(allocator, reader, {});
+                    try stack.append(allocator, .{ .key = reader, .level = next_lvl, .exiting = true });
+                    try stack.append(allocator, .{ .key = reader, .level = next_lvl });
+                }
+            }
+        }
     }
 
     /// Queue node `key` (a thunk with slot generation `gen`, or an entry).
@@ -243,6 +317,10 @@ pub const Pass = struct {
         if (isIn(&self.queued, key)) return;
         try markIn(self.engine.allocator, &self.queued, key);
         try self.queue.push(self.engine.allocator, .{ .level = self.levelOfKey(key), .key = key, .gen = gen });
+        const floor = self.minReaderLevel(key);
+        if (floor < std.math.maxInt(u32)) {
+            try self.floor_queue.push(self.engine.allocator, .{ .floor = floor, .key = key });
+        }
     }
 
     fn enqueueReadersOf(self: *Pass, key: u32) !void {
@@ -272,6 +350,10 @@ pub const Pass = struct {
         self.propagated = true;
         self.propagating = true;
         defer self.propagating = false;
+        const inc_prof = std.c.getenv("FIX_INC_PROFILE") != null;
+        const clock_mod = @import("base").clock;
+        const t0 = if (inc_prof) clock_mod.monotonicNs() else 0;
+        var pops: u64 = 0;
         const heap = &self.engine.heap;
         const imports = &self.engine.sources.imports;
         while (true) {
@@ -279,6 +361,12 @@ pub const Pass = struct {
             const item = self.queue.pop() orelse break;
             if (!isIn(&self.queued, item.key)) continue;
             self.queued.unset(item.key);
+            pops += 1;
+            if (inc_prof and (pops == 1000 or pops == 5000 or (pops > 5000 and pops % 10000 == 0))) {
+                std.debug.print("inc-prof   propagate pops={d} key={d} lvl={d} qlen={d} upd_log={d} rec={d} cut={d} exh={d} pulled={d}\n", .{
+                    pops, item.key, item.level, self.queue.count(), heap.incremental.?.updated_log.items.len, self.stats.recomputed, self.stats.cut_off, self.stats.exhausted, self.stats.pulled,
+                });
+            }
             if (item.key < self.reverse.thunks) {
                 const id = item.key;
                 if (id >= heap.objects.count() or self.genOf(id) != item.gen) continue; // collected
@@ -286,24 +374,47 @@ pub const Pass = struct {
                 if (object.* != .thunk) continue;
                 const state = object.thunk.future.stateField(.acquire);
                 if (state != .resolved and state != .errored) continue;
-                if (!heap.incremental.?.saved[id].valid) continue;
+                const inc = heap.incremental.?;
+                if (!inc.saved[id].valid) continue;
                 // A pull verification of it is in progress further down.
-                if (isIn(&self.visiting, id) and object.thunk.isSuspect()) continue;
-                try markIn(self.engine.allocator, &self.visiting, id);
-                defer Tables.clearBit(heap.incremental.?.updated, id);
+                if (isIn(&self.pull_active, id)) continue;
+                if (!try self.notePropagateRecompute(item.key)) {
+                    self.abortPropagation(item.key);
+                    return;
+                }
+                defer Tables.clearBit(inc.updated, id);
                 if (object.thunk.isSuspect()) self.settledOne();
                 try self.recomputeThunk(vm, id, self.genOf(id));
             } else {
                 const entry = imports.entryAt(item.key - self.reverse.thunks) orelse continue;
-                if (entry.future.stateField(.acquire) != .resolved and entry.future.stateField(.acquire) != .errored) continue;
-                if (isIn(&self.visiting_entries, entry.index) and entry.suspect) continue;
-                try markIn(self.engine.allocator, &self.visiting_entries, entry.index);
+                const st = entry.future.stateField(.acquire);
+                if (st != .resolved and st != .errored) continue;
+                if (isIn(&self.pull_active_entries, entry.index)) continue;
+                if (!try self.notePropagateRecompute(item.key)) {
+                    self.abortPropagation(item.key);
+                    return;
+                }
                 if (entry.suspect) self.settledOne();
                 entry.suspect = false;
                 try self.recomputeEntry(vm, entry);
             }
         }
+        const t1 = if (inc_prof) clock_mod.monotonicNs() else 0;
         self.keepUnreached();
+        const t2 = if (inc_prof) clock_mod.monotonicNs() else 0;
+        if (inc_prof) std.debug.print("inc-prof propagate: loop={d:.1}ms keepUnreached={d:.1}ms pops={d} rec={d} cut={d} pulled={d} cmp={d} pairs={d} exh={d} upd={d} reused={d}\n", .{
+            @as(f64, @floatFromInt(t1 - t0)) / 1e6,
+            @as(f64, @floatFromInt(t2 - t1)) / 1e6,
+            pops,
+            self.stats.recomputed,
+            self.stats.cut_off,
+            self.stats.pulled,
+            self.stats.compared,
+            self.stats.pairs,
+            self.stats.exhausted,
+            heap.incremental.?.updates.load(.monotonic),
+            heap.incremental.?.reused.load(.monotonic),
+        });
     }
 
     /// The queue is empty: no suspect still flagged read anything that
@@ -328,16 +439,72 @@ pub const Pass = struct {
         self.restoreFanout();
     }
 
-    /// Thunk `id` now also reads `bits`: charge them to everything that
+    fn notePropagateRecompute(self: *Pass, key: u32) !bool {
+        const gop = try self.recompute_counts.getOrPut(self.engine.allocator, key);
+        const count: u8 = if (gop.found_existing) gop.value_ptr.* +| 1 else 1;
+        gop.value_ptr.* = count;
+        return count <= max_node_recomputes;
+    }
+
+    /// Hard termination fuse: if a cyclic fixpoint ever keeps re-queuing a
+    /// node past `max_node_recomputes`, stop updating in place, re-arm every
+    /// queued node plus its transitive readers and all remaining suspects,
+    /// and let ordinary demand evaluation finish cleanly.
+    fn abortPropagation(self: *Pass, trigger_key: u32) void {
+        const allocator = self.engine.allocator;
+        const heap = &self.engine.heap;
+        const inc = heap.incremental.?;
+        const imports = &self.engine.sources.imports;
+        inc.in_place.store(false, .release);
+
+        var stack: std.ArrayListUnmanaged(u32) = .empty;
+        defer stack.deinit(allocator);
+        var seen: std.AutoHashMapUnmanaged(u32, void) = .empty;
+        defer seen.deinit(allocator);
+
+        stack.append(allocator, trigger_key) catch {};
+        while (self.queue.pop()) |q| stack.append(allocator, q.key) catch {};
+        self.queued.setRangeValue(.{ .start = 0, .end = self.queued.bit_length }, false);
+
+        while (stack.pop()) |key| {
+            const gop = seen.getOrPut(allocator, key) catch continue;
+            if (gop.found_existing) continue;
+            if (key < self.reverse.thunks) {
+                if (key < heap.objects.count()) {
+                    const object = heap.objects.getMut(key);
+                    if (object.* == .thunk) {
+                        const t = &object.thunk;
+                        t.clearSuspect();
+                        const st = t.future.stateField(.acquire);
+                        if ((st == .resolved or st == .errored) and inc.saved[key].valid) {
+                            inc.saved[key].checkKind(t.targetKind());
+                            t.rearmQuiescent(inc.saved[key].target);
+                            inc.saved[key].valid = false;
+                        }
+                        inc.edge_refs[key] = .{};
+                        Tables.clearBit(inc.updated, key);
+                    }
+                }
+            } else if (imports.entryAt(key - self.reverse.thunks)) |entry| {
+                entry.suspect = false;
+                imports.resetEntry(allocator, entry);
+            }
+            for (self.reverse.readers(key)) |reader| stack.append(allocator, reader) catch {};
+        }
+        self.finish();
+        self.restoreFanout();
+    }
+
+    /// Node `start_key` now also reads `bits`: charge them to everything that
     /// (transitively) read it, so a later change to those inputs flags them.
-    fn widenFootprints(self: *Pass, id: types.ObjectId, bits: inc_rt.Footprint) !void {
+    fn widenFootprints(self: *Pass, start_key: u32, bits: inc_rt.Footprint) !void {
         if (bits == 0 or self.reverse.offsets.len == 0) return;
         const allocator = self.engine.allocator;
         const inc = self.engine.heap.incremental.?;
         const imports = &self.engine.sources.imports;
         var stack: std.ArrayListUnmanaged(u32) = .empty;
         defer stack.deinit(allocator);
-        try stack.append(allocator, id);
+        try stack.append(allocator, start_key);
         while (stack.pop()) |key| for (self.reverse.readers(key)) |reader| {
             if (reader < self.reverse.thunks) {
                 if (inc.footprints[reader] & bits == bits) continue;
@@ -394,15 +561,18 @@ pub const Pass = struct {
             const object = heap.objects.getMut(s.id);
             if (object.* != .thunk or !object.thunk.isSuspect()) continue;
             object.thunk.clearSuspect();
+            Tables.clearBit(inc.updated, s.id);
             const saved = &inc.saved[s.id];
             if (!saved.valid) continue;
             self.stats.unvisited += 1;
             object.thunk.rearmQuiescent(saved.target);
             saved.valid = false;
+            inc.edge_refs[s.id] = .{};
         }
         for (inc.updated_log.items) |logged| {
             const id = logged.id;
             if (id >= heap.objects.count() or self.genOf(id) != logged.gen) continue;
+            Tables.clearBit(inc.updated, id);
             const object = heap.objects.getMut(id);
             if (object.* != .thunk or !object.thunk.isSuspect()) continue;
             object.thunk.clearSuspect();
@@ -413,6 +583,7 @@ pub const Pass = struct {
             self.stats.unvisited += 1;
             object.thunk.rearmQuiescent(saved.target);
             saved.valid = false;
+            inc.edge_refs[id] = .{};
         }
         self.stats.updated = inc.updates.load(.monotonic);
         const imports = &self.engine.sources.imports;
@@ -444,7 +615,7 @@ pub const Pass = struct {
             return true;
         }
         if (!try self.claimThunk(id)) {
-            if (!isIn(&self.visiting, id)) return false;
+            if (!isIn(&self.pull_active, id)) return false;
             // Its verification is in progress further down: the recorded
             // (previous-revision) edges form a cycle with what this
             // revision's computations read. A computation needs its value
@@ -487,20 +658,27 @@ pub const Pass = struct {
         return self.engine.heap.incremental.?.gens[id] & ((1 << 30) - 1);
     }
 
-    /// Take suspect thunk `id` for verification. False if it is not a
-    /// suspect thunk or already taken.
+    /// Take suspect thunk `id` for pull verification. False if it is not a
+    /// suspect thunk or already on the active pull stack.
     fn claimThunk(self: *Pass, id: types.ObjectId) !bool {
         const object = self.engine.heap.objects.get(id);
         if (object.* != .thunk or !object.thunk.isSuspect()) return false;
-        if (isIn(&self.visiting, id)) return false;
-        try markIn(self.engine.allocator, &self.visiting, id);
+        if (isIn(&self.pull_active, id)) return false;
+        try markIn(self.engine.allocator, &self.pull_active, id);
         return true;
     }
 
     fn claimEntry(self: *Pass, entry: *imports_mod.ImportEntry) !bool {
-        if (!entry.suspect or isIn(&self.visiting_entries, entry.index)) return false;
-        try markIn(self.engine.allocator, &self.visiting_entries, entry.index);
+        if (!entry.suspect or isIn(&self.pull_active_entries, entry.index)) return false;
+        try markIn(self.engine.allocator, &self.pull_active_entries, entry.index);
         return true;
+    }
+
+    fn clearPullActive(self: *Pass, node: Node) void {
+        switch (node) {
+            .thunk => |t| if (t.id < self.pull_active.bit_length) self.pull_active.unset(t.id),
+            .entry => |e| if (e.index < self.pull_active_entries.bit_length) self.pull_active_entries.unset(e.index),
+        }
     }
 
     fn pushFrame(self: *Pass, node: Node) !void {
@@ -528,6 +706,7 @@ pub const Pass = struct {
         const edge_base = self.edge_buf.items.len;
         // An aborted run leaves its nodes flagged; `finish` re-arms them.
         errdefer {
+            for (self.frames.items[base..]) |f| self.clearPullActive(f.node);
             self.frames.shrinkRetainingCapacity(base);
             self.edge_buf.shrinkRetainingCapacity(edge_base);
         }
@@ -536,10 +715,14 @@ pub const Pass = struct {
             const top = self.frames.items.len - 1;
             const red = (try self.scan(top)) orelse continue; // descended
             const frame = self.frames.pop().?;
+            self.clearPullActive(frame.node);
             self.edge_buf.shrinkRetainingCapacity(frame.start);
             switch (frame.node) {
                 // Settled early, by a computation that needed it.
-                .thunk => |t| if (isIn(&self.early, t.id)) continue,
+                .thunk => |t| if (isIn(&self.early, t.id)) {
+                    self.early.unset(t.id);
+                    continue;
+                },
                 .entry => {},
             }
             try self.settle(vm, frame.node, red);
@@ -666,7 +849,7 @@ pub const Pass = struct {
     fn recomputeThunk(self: *Pass, vm: *VM, id: types.ObjectId, gen: u32) !void {
         const heap = &self.engine.heap;
         const inc = heap.incremental.?;
-        try self.active.append(self.engine.allocator, inc.levels[id]);
+        try self.active.append(self.engine.allocator, self.minReaderLevel(id));
         defer _ = self.active.pop();
         // Collected while its dependencies were verified: nothing holds it.
         if (self.genOf(id) != gen or heap.objects.get(id).* != .thunk) return;
@@ -681,6 +864,7 @@ pub const Pass = struct {
             return;
         }
         const was_resolved = thunk.future.stateField(.acquire) == .resolved;
+        const was_demanded = thunk.isDemanded();
         const old = if (was_resolved) thunk.payload.result else Value.null_val;
         const old_fp = inc.footprints[id];
         // Re-arming drops the slot's reference to the old graph; root it
@@ -692,6 +876,22 @@ pub const Pass = struct {
         thunk.rearmQuiescent(saved.target);
         saved.valid = false;
         self.stats.recomputed += 1;
+        // Recomputing a thunk that was only speculatively pre-forced must not
+        // emit traces/warnings on the demand path or promote it to demanded;
+        // run it with buffered speculative effects while keeping suspect
+        // verification enabled (`allow_verify`).
+        const prev_spec = vm.speculation.active;
+        const prev_allow = vm.speculation.allow_verify;
+        const journal_start = vm.effect_journal.items.len;
+        if (!was_demanded) {
+            vm.speculation.active = true;
+            vm.speculation.allow_verify = true;
+        }
+        defer if (!was_demanded) {
+            vm.effect_journal.shrinkRetainingCapacity(journal_start);
+            vm.speculation.active = prev_spec;
+            vm.speculation.allow_verify = prev_allow;
+        };
         const new = vm_force.forceValue(vm, Value.thunk(id)) catch {
             vm.executionContext().clearFailure();
             try self.markChanged(id);
@@ -723,7 +923,7 @@ pub const Pass = struct {
     /// Re-import red entry `entry`, keeping the old value when equal.
     fn recomputeEntry(self: *Pass, vm: *VM, entry: *imports_mod.ImportEntry) !void {
         const imports = &self.engine.sources.imports;
-        try self.active.append(self.engine.allocator, self.engine.heap.incremental.?.entryLevel(entry.index));
+        try self.active.append(self.engine.allocator, self.minReaderLevel(self.reverse.entryKey(entry.index)));
         defer _ = self.active.pop();
         const path = imports.pathOf(entry.index) orelse {
             entry.changed = true;
@@ -731,12 +931,26 @@ pub const Pass = struct {
             return;
         };
         const was_resolved = entry.future.stateField(.acquire) == .resolved;
+        const was_demanded = entry.demanded;
         const old = entry.result;
+        const old_fp = entry.footprint;
         const scope = vm_force.rootsBegin(vm);
         defer vm_force.rootsEnd(vm, scope);
         try vm.gc_roots.temporary.append(vm.allocator, old);
         imports.resetEntry(self.engine.allocator, entry);
         self.stats.recomputed += 1;
+        const prev_spec = vm.speculation.active;
+        const prev_allow = vm.speculation.allow_verify;
+        const journal_start = vm.effect_journal.items.len;
+        if (!was_demanded) {
+            vm.speculation.active = true;
+            vm.speculation.allow_verify = true;
+        }
+        defer if (!was_demanded) {
+            vm.effect_journal.shrinkRetainingCapacity(journal_start);
+            vm.speculation.active = prev_spec;
+            vm.speculation.allow_verify = prev_allow;
+        };
         const new = self.engine.reimport(vm, path) catch {
             vm.executionContext().clearFailure();
             entry.changed = true;
@@ -748,6 +962,9 @@ pub const Pass = struct {
         if (was_resolved and self.same(old, new)) {
             entry.result = old;
             self.stats.cut_off += 1;
+            const entry_key = self.reverse.entryKey(entry.index);
+            try self.widenFootprints(entry_key, entry.footprint & ~old_fp);
+            try self.raiseReaders(entry_key, self.levelOfKey(entry_key));
             return;
         }
         entry.changed = true;
