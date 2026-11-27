@@ -16,9 +16,9 @@ With `--hugetlb` engaged, several large evaluator mappings can use explicit
   segments are self-mapped with the same chunk-grown prefix scheme
   (`StableSegments` `huge_overlay_min`), so a mostly-empty 128–256 MB tail
   segment no longer bills its full size against the pool up front;
-- **block-cache blocks of ≥2 MB** (`base/block_cache.zig`) — the 2–64 MB
-  class blocks and >64 MB pass-throughs that back the smaller segments,
-  parse/compile arenas, and retained ASTs.
+- **allocator blocks of ≥2 MB** (`base/large_alloc.zig`) — the process
+  allocator's large requests that back the smaller segments, parse/compile
+  arenas, and retained ASTs.
 
 One 2 MB page covers the address range of 512 4 KB pages. Point-in-time
 measurements from 2026-07-10 on `test/nixos_toplevel.nix` (ReleaseFast): **w=1 −8.3%**
@@ -74,7 +74,7 @@ Before publishing a hugetlb mapping, `fix` applies three safeguards:
 
 Failure at any step unmaps the candidate and uses ordinary pages:
 
-- **block cache** — a failed candidate mapping falls back to the backing
+- **large allocator** — a failed candidate mapping falls back to the backing
   allocator for that block; ownership of live hugetlb blocks is tracked so
   frees/resizes route to `munmap` and never poison the backing allocator.
 - **flat store** — the giant virtual reservation stays an ordinary

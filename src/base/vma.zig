@@ -1,5 +1,5 @@
 //! Big-mapping registry: RSS attribution for the process's large
-//! anonymous regions (store segments, fiber stacks, block-cache blocks).
+//! anonymous regions (store segments, fiber stacks, large allocator blocks).
 //!
 //! `--mem-report`'s slot-count table can't see segment-capacity slack,
 //! pre-touch-ahead pages, fiber stacks, or allocator blocks — the
@@ -15,7 +15,7 @@
 //!   - The in-process table + `mincore`: works everywhere, powers the
 //!     `--mem-report` decomposition.
 //!
-//! Cost: one prctl + one O(1) hash insert per *backing* mmap (block-cache
+//! Cost: one prctl + one O(1) hash insert per *backing* mmap (large-allocator
 //! reuse hits skip it), zero on the hot allocation path.
 
 const std = @import("std");
@@ -43,13 +43,13 @@ pub fn Vma(
         /// `Vma.Tag` without repeating the instantiation arguments.
         pub const Tag = TagT;
         /// Value a fresh (un-claimed) mapping carries, re-exported for
-        /// consumers (e.g. the block cache) that reset blocks to it.
+        /// consumers that reset blocks to it.
         pub const default_tag: TagT = default_tag_param;
 
         pub const tag_count = @typeInfo(Tag).@"enum".fields.len;
 
         /// Attribution hint for large allocations made *right now* on this
-        /// thread: the block cache stamps every block it registers or hands
+        /// thread: the large allocator stamps every block it registers or hands
         /// back out with this tag. Subsystems whose blocks live long enough to
         /// matter (AST arenas, VM buffers, file texts) set it around their
         /// allocation phase via `setAllocTag` and restore the previous value.
@@ -144,7 +144,7 @@ pub fn Vma(
         }
 
         /// Change the attribution of an already-registered region — e.g. a
-        /// block-cache block claimed as a value-store segment. No-op if `ptr`
+        /// large allocator block claimed as a value-store segment. No-op if `ptr`
         /// isn't the base of a registered region.
         pub fn retagRegion(ptr: *const anyopaque, tag: Tag) void {
             const addr = @intFromPtr(ptr);

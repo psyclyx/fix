@@ -60,15 +60,13 @@ pub fn main(init: std.process.Init) !void {
     // every allocation, which would serialize evaluation on the unwind path.
     var debug_gpa: std.heap.DebugAllocator(.{ .stack_trace_frames = 0 }) = .init;
     defer _ = debug_gpa.deinit();
-    // Release builds reuse large temporary blocks to avoid repeated mappings
-    // and first-touch faults.
-    var big_blocks = process_support.LargeBlockAllocator.init(init.gpa);
-    defer big_blocks.deinit();
-    const allocator = if (comptime builtin.mode == .Debug) debug_gpa.allocator() else big_blocks.allocator();
+    // Release builds attribute large mappings for `--mem-report` and back
+    // them with explicit huge pages when `--hugetlb` engages.
+    var large = process_support.LargeAllocator.init(init.gpa);
+    const allocator = if (comptime builtin.mode == .Debug) debug_gpa.allocator() else large.allocator();
     const process: cli.ProcessContext = .{
         .allocator = allocator,
-        .eval_release = .{ .context = &big_blocks, .run = trimLargeBlocks },
-        .memory_backing = big_blocks.hugePolicy(),
+        .memory_backing = large.hugePolicy(),
         .exits_after_command = true,
     };
 
@@ -141,9 +139,4 @@ fn runSubcommand(subcommand: *const Subcommand, process: cli.ProcessContext, ini
         }
         return 1;
     };
-}
-
-fn trimLargeBlocks(context: *anyopaque) void {
-    const blocks: *process_support.LargeBlockAllocator = @ptrCast(@alignCast(context));
-    blocks.trim();
 }

@@ -153,7 +153,7 @@ pub fn run(process: @import("../process_context.zig").ProcessContext, init: std.
     // -- build it (realizes buildInputs, runs get-env) -----------------------
     const derived = try std.fmt.allocPrint(a, "{s}!out", .{computed.drv_path});
     std.debug.print("computing dev environment…\n", .{});
-    var build_session = ev.beginBuildPhase(&[_][]const u8{derived}, process.eval_release) catch |err| {
+    var build_session = ev.beginBuildPhase(&[_][]const u8{derived}) catch |err| {
         return eval_support.buildFailure(init.io, term.use_color, ev.lastStoreError(), err);
     };
     defer build_session.deinit();

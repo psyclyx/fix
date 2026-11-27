@@ -26,21 +26,11 @@ test "inspection evaluation retains its entry chunk" {
     try std.testing.expect(ev.getChunk(result.entry_chunk) != null);
 }
 
-test "build transition runs its explicit post-release action once" {
-    const Counter = struct {
-        value: usize = 0,
-
-        fn run(context: *anyopaque) void {
-            const self: *@This() = @ptrCast(@alignCast(context));
-            self.value += 1;
-        }
-    };
-    var counter: Counter = .{};
+test "build transition releases evaluation state" {
     var ev = try Engine.init(std.testing.allocator, .{ .worker_count = 0 });
-    var session = try ev.beginBuildPhase(&.{}, .{ .context = &counter, .run = Counter.run });
+    var session = try ev.beginBuildPhase(&.{});
     session.deinit();
     ev.deinit();
-    try std.testing.expectEqual(@as(usize, 1), counter.value);
 }
 
 test "parallel top-level evaluation uses one demand fiber per ordered input" {

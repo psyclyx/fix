@@ -17,7 +17,7 @@ pub const owned_strings = @import("owned_strings.zig");
 pub const text_ref = @import("text_ref.zig");
 pub const segments = @import("segments.zig");
 pub const vma = @import("vma.zig");
-pub const block_cache = @import("block_cache.zig");
+pub const large_alloc = @import("large_alloc.zig");
 pub const hugetlb = @import("hugetlb.zig");
 pub const arena = @import("arena.zig");
 pub const worker_id = @import("worker_id.zig");
@@ -47,7 +47,7 @@ test {
     _ = text_ref;
     _ = segments;
     _ = vma;
-    _ = block_cache;
+    _ = large_alloc;
     _ = hugetlb;
     _ = arena;
     _ = worker_id;

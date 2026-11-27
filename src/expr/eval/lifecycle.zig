@@ -4,13 +4,6 @@ const std = @import("std");
 const gc = @import("runtime").gc;
 const mem_report = @import("mem_report.zig");
 
-/// Explicit process-owned work to run after evaluator language state has been
-/// released. Passed to a release operation rather than stored on Engine.
-pub const ReleaseAction = struct {
-    context: *anyopaque,
-    run: *const fn (context: *anyopaque) void,
-};
-
 pub fn requireActive(engine: anytype) !void {
     if (engine.evaluation_phase != .active) return error.EvaluationFinished;
 }

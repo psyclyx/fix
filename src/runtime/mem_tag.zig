@@ -27,9 +27,8 @@ pub const MemTag = enum(u8) {
     worker_arena,
     /// File cache: retained source texts.
     file_cache,
-    /// Everything else big through the allocator (block_cache.zig):
-    /// compile scratch, builtin temp buffers, intern data, parked
-    /// free-stack blocks.
+    /// Everything else big through the allocator (large_alloc.zig):
+    /// compile scratch, builtin temp buffers, intern data.
     bigblock,
 };
 

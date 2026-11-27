@@ -1,6 +1,6 @@
 //! Explicit 2 MB huge-page (hugetlb) backing for the evaluator's big memory.
 //!
-//! Policy shared by `block_cache.zig` and `segments.zig`. Candidate mappings
+//! Policy shared by `large_alloc.zig` and `segments.zig`. Candidate mappings
 //! reserve, exclude themselves from `fork`, and write-prefault before they are
 //! published. Any failure falls back to ordinary mappings.
 //!

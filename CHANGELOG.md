@@ -17,6 +17,14 @@ All notable changes to `fix` are documented in this file.
   19.1 GB to 13.1 GB for +15% wall; workloads under 1 GiB are unchanged, and
   tight limits that previously thrashed for minutes (`--gc-budget=128m` on
   nixos-desktop) finish in ~1.5 s.
+- The large-block reuse cache (`base/block_cache.zig`) is gone. It rounded
+  every 64 KB–64 MB request up to a power of two and parked up to 8 freed
+  blocks per class (~200 MB parked on a NixOS eval) without a measurable
+  speed win on the bench suite. `base/large_alloc.zig` replaces it: requests
+  under 1 MiB go to malloc, larger ones are mapped directly and returned to
+  the kernel on free, and hugetlb backing and `--mem-report` attribution are
+  unchanged. Peak RSS drops 1–4% on large evaluations at parity wall time;
+  the post-evaluation `trim` hook it needed is removed with it.
 - Reclaimed ranges are reused as bump chunks rather than split one length
   class at a time, removing a per-allocation hash/treap/malloc path (and
   ~137 MB of free-list vector growth on `math-heavy`) once collection arms.

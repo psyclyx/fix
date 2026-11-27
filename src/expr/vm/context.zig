@@ -60,7 +60,7 @@ pub const BufferPool = struct {
     list: std.ArrayListUnmanaged(Buffers) = .empty,
 
     // These are large, mostly-sparse reservations. Give them an alignment
-    // above the page size so BlockCacheAllocator sends them directly to its
+    // above the page size so LargeAllocator sends them directly to its
     // ordinary mmap-backed allocator instead of eagerly prefaulting the whole
     // capacity from the hugetlb pool. The VM keeps the enlarged correctness
     // limits while ordinary evaluations pay only for pages they touch.

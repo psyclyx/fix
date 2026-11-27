@@ -14,7 +14,6 @@ const Value = @import("runtime").value.Value;
 const gc = @import("runtime").gc;
 const mem_tag = @import("runtime").mem_tag;
 const vma_mod = mem_tag.vma;
-const block_cache = @import("base").block_cache;
 const base_hugetlb = @import("base").hugetlb;
 const bytecode = @import("../bytecode.zig");
 const ast = @import("syntax").ast;
@@ -115,7 +114,7 @@ pub fn report(
     // mincore for each region's resident pages decomposes the RSS the
     // slot-count table above can't see: segment-capacity slack +
     // pre-touch-ahead (store buckets minus their counted bytes), fiber
-    // stacks, block-cache blocks (parse/compile arenas, retained AST,
+    // stacks, large allocator blocks (parse/compile arenas, retained AST,
     // builtin temps, intern data). The remainder vs current RSS is
     // allocator small-slabs + thread stacks + binary. Point-in-time
     // (now, at deinit) — compare against VmHWM above for drift.
@@ -123,7 +122,6 @@ pub fn report(
     var tracked_total: u64 = 0;
     for (res.rss_bytes) |b| tracked_total += b;
     const cur_rss = gc.currentRssBytes();
-    const retained_blocks = block_cache.retained_bytes.load(.monotonic);
     p("  -- mapping residency (mincore; current RSS {d:.1} MB + hugetlb {d:.1} MB) --\n", .{ mb(cur_rss), mb(base_hugetlb.mappedBytes()) });
     inline for (0..vma_mod.tag_count) |ti| {
         const tag: vma_mod.Tag = @enumFromInt(ti);
@@ -131,7 +129,6 @@ pub fn report(
             mem_tag.tagName(tag), mb(res.rss_bytes[ti]), res.regions[ti], mb(res.reserved_bytes[ti]),
         });
     }
-    p("  {s:<16}{d:>8.1} MB  (of fix:bigblock; parked on free stacks)\n", .{ "block-cache", mb(retained_blocks) });
     // The tracked regions' mincore residency includes hugetlb-backed pages
     // (the kernel's hugetlb walker reports them), while statm RSS excludes
     // them — compare against the combined footprint so "untracked" doesn't

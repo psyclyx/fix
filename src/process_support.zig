@@ -6,4 +6,4 @@
 const base = @import("base");
 const mem_tag = @import("runtime").mem_tag;
 
-pub const LargeBlockAllocator = base.block_cache.BlockCacheAllocator(mem_tag.vma);
+pub const LargeAllocator = base.large_alloc.LargeAllocator(mem_tag.vma);

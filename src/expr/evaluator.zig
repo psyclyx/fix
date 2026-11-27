@@ -130,8 +130,6 @@ const worker_id_mod = @import("base").worker_id;
 pub const Diagnostic = diagnostic.Diagnostic;
 pub const EvalTrace = eval_trace.Trace;
 
-pub const ReleaseAction = lifecycle.ReleaseAction;
-
 /// Why the debugger was entered (re-exported from the VM layer so the CLI can
 /// switch on it without reaching into `vm`).
 pub const BreakReason = vm_mod.BreakReason;
@@ -2665,7 +2663,7 @@ pub const Engine = struct {
     /// Finish evaluation and return the only state needed by the build phase.
     /// Language teardown overlaps daemon work once the returned session starts
     /// a build; callers must keep the session alive until that work completes.
-    pub fn beginBuildPhase(self: *Engine, derived_paths: []const []const u8, after_release: ?ReleaseAction) !BuildSession {
+    pub fn beginBuildPhase(self: *Engine, derived_paths: []const []const u8) !BuildSession {
         try self.requireActiveEvaluation();
         // Writes are demand-driven: materialize each target's `.drv` closure now,
         // BEFORE releasing eval state — `ensureClosure` walks the recipe graph,
@@ -2681,8 +2679,8 @@ pub const Engine = struct {
         self.evaluation_phase = .releasing;
         // Release on a helper so teardown overlaps daemon startup. If spawning
         // fails, release synchronously.
-        const releaser = std.Thread.spawn(.{}, releaseForBuild, .{ self, after_release }) catch blk: {
-            releaseForBuild(self, after_release);
+        const releaser = std.Thread.spawn(.{}, releaseForBuild, .{self}) catch blk: {
+            releaseForBuild(self);
             break :blk null;
         };
         return BuildSession.init(&self.store, releaser);
@@ -3349,9 +3347,8 @@ fn helperLoop(worker_id: u8, sched: *Scheduler, ev: *Engine) void {
     worker.deinit();
 }
 
-fn releaseForBuild(ev: *Engine, after_release: ?ReleaseAction) void {
+fn releaseForBuild(ev: *Engine) void {
     lifecycle.finishRelease(ev);
-    if (after_release) |action| action.run(action.context);
 }
 
 fn initVmForWorkerSlot(ctx: *anyopaque, worker_id: u8, _: u32, scratch: std.mem.Allocator) anyerror!VM {

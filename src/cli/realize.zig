@@ -266,7 +266,6 @@ pub fn realizeMany(
     allocator: std.mem.Allocator,
     io: std.Io,
     ev: *Engine,
-    release_action: ?@import("expr").ReleaseAction,
     terminal: setup.Terminal,
     state_dir: []const u8,
     options: *const args.Options,
@@ -318,7 +317,6 @@ pub fn realizeMany(
     // with an error. Nothing below reads language values.
     if (options.stats) stats.report(ev);
     ev.finishEvaluation();
-    if (release_action) |action| action.run(action.context);
 
     printer.awaitAll();
     build_progress_state.deinit();
@@ -334,7 +332,6 @@ pub fn dryRunMany(
     allocator: std.mem.Allocator,
     io: std.Io,
     ev: *Engine,
-    release_action: ?@import("expr").ReleaseAction,
     terminal: setup.Terminal,
     options: *const args.Options,
     inputs: []const BuildInput,
@@ -363,7 +360,7 @@ pub fn dryRunMany(
     }
 
     if (options.stats) stats.report(ev);
-    var session = ev.beginBuildPhase(derived[0..derived_count], release_action) catch |err| {
+    var session = ev.beginBuildPhase(derived[0..derived_count]) catch |err| {
         return eval_support.buildFailure(io, terminal.use_color, ev.lastStoreError(), err);
     };
     defer session.deinit();
@@ -549,7 +546,6 @@ pub fn realize(
     allocator: std.mem.Allocator,
     io: std.Io,
     ev: *Engine,
-    release_action: ?@import("expr").ReleaseAction,
     terminal: setup.Terminal,
     options: *const args.Options,
     source_arg: args.SourceArg,
@@ -581,7 +577,7 @@ pub fn realize(
                 if (options.stats) stats.report(ev);
                 var bps = build_progress.BuildProgress.init(allocator, io, terminal.color_depth, terminal.log_progress, &progress);
                 var bop = bps.operation();
-                var session = ev.beginBuildPhase(&.{derived_app}, release_action) catch |err| {
+                var session = ev.beginBuildPhase(&.{derived_app}) catch |err| {
                     bop.finish(false);
                     bps.deinit();
                     return .{ .failed = eval_support.buildFailure(io, terminal.use_color, ev.lastStoreError(), err) };
@@ -624,7 +620,7 @@ pub fn realize(
     var build_progress_state = build_progress.BuildProgress.init(allocator, io, terminal.color_depth, terminal.log_progress, &progress);
     var build_operation = build_progress_state.operation();
     const build_sink = build_operation.sink();
-    var build_session = ev.beginBuildPhase(&.{derived}, release_action) catch |err| {
+    var build_session = ev.beginBuildPhase(&.{derived}) catch |err| {
         build_operation.finish(false);
         build_progress_state.deinit();
         return .{ .failed = eval_support.buildFailure(io, terminal.use_color, ev.lastStoreError(), err) };

@@ -21,7 +21,6 @@ pub const EvaluationResult = evaluator.EvaluationResult;
 pub const DebugSession = evaluator.DebugSession;
 pub const DebugFrame = evaluator.DebugFrame;
 pub const BreakReason = evaluator.BreakReason;
-pub const ReleaseAction = evaluator.ReleaseAction;
 pub const EffectKind = effects.Kind;
 pub const EffectSink = effects.Sink;
 pub const LanguagePolicy = policy.LanguagePolicy;

@@ -65,7 +65,7 @@ pub fn run(process: @import("../process_context.zig").ProcessContext, init: std.
 
     ev.enableStoreWrites();
 
-    const realized = switch (try realization_workflow.realize(allocator, init.io, &ev, process.eval_release, term, &options, source_arg, source, true)) {
+    const realized = switch (try realization_workflow.realize(allocator, init.io, &ev, term, &options, source_arg, source, true)) {
         .failed => |code| return code,
         .ok => |r| r,
     };

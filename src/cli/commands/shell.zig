@@ -83,9 +83,9 @@ pub fn run(process: @import("../process_context.zig").ProcessContext, init: std.
     }
 
     const failed = if (options.packages.items.len > 0)
-        try realizePackages(allocator, init, &ev, process.eval_release, term, &options, build_sink, &out_paths)
+        try realizePackages(allocator, init, &ev, term, &options, build_sink, &out_paths)
     else
-        try realizeSource(allocator, init, &ev, process.eval_release, term, &options, build_sink, &out_paths);
+        try realizeSource(allocator, init, &ev, term, &options, build_sink, &out_paths);
 
     // Tear progress state down before the shell/command takes over.
     build_operation.finish(failed == null);
@@ -99,7 +99,7 @@ pub fn run(process: @import("../process_context.zig").ProcessContext, init: std.
 
 /// Build each `-p` package from `<nixpkgs>`, appending its outPath. Returns a
 /// non-null exit code on failure (already reported).
-fn realizePackages(allocator: std.mem.Allocator, init: std.process.Init, ev: *Engine, release_action: ?engine.ReleaseAction, term: setup.Terminal, options: *const args.Options, sink: ?BuildSink, out_paths: *std.ArrayListUnmanaged([]const u8)) !?u8 {
+fn realizePackages(allocator: std.mem.Allocator, init: std.process.Init, ev: *Engine, term: setup.Terminal, options: *const args.Options, sink: ?BuildSink, out_paths: *std.ArrayListUnmanaged([]const u8)) !?u8 {
     const nixpkgs = ev.evaluate("import <nixpkgs> { }") catch |err| {
         return try eval_support.storeOrEvalFailure(init.io, term.use_color, options.show_trace, ev, "import <nixpkgs> {}", err);
     };
@@ -137,7 +137,7 @@ fn realizePackages(allocator: std.mem.Allocator, init: std.process.Init, ev: *En
     // heap (see build.zig) concurrently with the build phase, which can run
     // for minutes and needs only the daemon connection.
     if (options.stats) stats.report(ev);
-    var build_session = ev.beginBuildPhase(derived.items, release_action) catch |err| {
+    var build_session = ev.beginBuildPhase(derived.items) catch |err| {
         return eval_support.buildFailure(init.io, term.use_color, ev.lastStoreError(), err);
     };
     defer build_session.deinit();
@@ -148,7 +148,7 @@ fn realizePackages(allocator: std.mem.Allocator, init: std.process.Init, ev: *En
 }
 
 /// Build the `-E`/`--file`/`--flake` derivation, appending its outPath.
-fn realizeSource(allocator: std.mem.Allocator, init: std.process.Init, ev: *Engine, release_action: ?engine.ReleaseAction, term: setup.Terminal, options: *const args.Options, sink: ?BuildSink, out_paths: *std.ArrayListUnmanaged([]const u8)) !?u8 {
+fn realizeSource(allocator: std.mem.Allocator, init: std.process.Init, ev: *Engine, term: setup.Terminal, options: *const args.Options, sink: ?BuildSink, out_paths: *std.ArrayListUnmanaged([]const u8)) !?u8 {
     const source_arg = options.source.?;
     if (eval_support.sourceRequiresFlakes(source_arg) and !ev.languagePolicy().flakes_enabled) {
         render.messageError(init.io, term.use_color, "{s}", .{args.errorMessage(error.FlakesFeatureRequired)});
@@ -178,7 +178,7 @@ fn realizeSource(allocator: std.mem.Allocator, init: std.process.Init, ev: *Engi
     // See realizePackages: results are copied out, so free the language heap
     // concurrently with the build phase.
     if (options.stats) stats.report(ev);
-    var build_session = ev.beginBuildPhase(&.{derived}, release_action) catch |err| {
+    var build_session = ev.beginBuildPhase(&.{derived}) catch |err| {
         return eval_support.buildFailure(init.io, term.use_color, ev.lastStoreError(), err);
     };
     defer build_session.deinit();

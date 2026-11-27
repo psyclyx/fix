@@ -182,7 +182,7 @@ fn buildAndSwitch(process: @import("../process_context.zig").ProcessContext, ini
 
     ev.enableStoreWrites();
 
-    const realized = switch (try realization_workflow.realize(allocator, init.io, &ev, process.eval_release, term, options, source_arg, source, false)) {
+    const realized = switch (try realization_workflow.realize(allocator, init.io, &ev, term, options, source_arg, source, false)) {
         .failed => |code| return code,
         .ok => |r| r,
     };
