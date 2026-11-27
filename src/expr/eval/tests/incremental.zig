@@ -657,3 +657,169 @@ test "image: resumed run survives major GC and multi-generation re-save" {
         try testing.expectEqualStrings("{ n = 3; sum = 20500; }", out);
     }
 }
+
+test "incremental: deferred compile and chunk cache do not perturb naming" {
+    var p = try Project.init();
+    defer p.deinit();
+    try p.write("cfg.nix", "{ host = \"alpha\"; }");
+
+    // Build a file large enough to trigger deferred attrset compilation and
+    // compile-time constant folding both at top level and inside deferred bodies.
+    var top_src: std.ArrayListUnmanaged(u8) = .empty;
+    defer top_src.deinit(testing.allocator);
+    try top_src.appendSlice(testing.allocator,
+        \\let
+        \\  cfg = import ./cfg.nix;
+        \\  folded_top = { a = [ 1 2 3 ]; b = { x = 10; y = 20; }; };
+        \\  big = {
+        \\    k0 = [ 10 20 30 ] ++ [ 40 ];
+        \\    k1 = { p = 1; q = [ 2 3 ]; }.p + 1;
+        \\
+    );
+    for (2..80) |i| {
+        try top_src.print(testing.allocator, "    k{d} = [ {d} {d} ];\n", .{ i, i, i + 1 });
+    }
+    try top_src.appendSlice(testing.allocator,
+        \\  };
+        \\  heavy = builtins.foldl' (a: b: a + b) 0 (builtins.genList (i: i + 1) 200);
+        \\in {
+        \\  tag = "${cfg.host}-${toString (builtins.length big.k0)}-${toString big.k1}-${toString (builtins.length folded_top.a)}";
+        \\  sum = heavy;
+        \\}
+        \\
+    );
+    try p.write("top.nix", top_src.items);
+
+    const source = try p.importSource(testing.allocator, "top.nix");
+    defer testing.allocator.free(source);
+    const image_path = try std.fs.path.join(testing.allocator, &.{ p.root, "naming.img" });
+    defer testing.allocator.free(image_path);
+
+    // Gen 1: cold eval triggers lazy deferred compilation of big.k0/k1 while
+    // `top.nix`'s Naming scope is active, then saves the image (compiled chunks cached).
+    {
+        const out = try imageStep(source, image_path, 0, false);
+        defer testing.allocator.free(out);
+        try testing.expectEqualStrings("{ sum = 20100; tag = \"alpha-4-2-3\"; }", out);
+    }
+
+    // Gen 2: edit cfg.nix and reload image (deferred bodies already compiled).
+    // Nominal reuse must survive so `heavy` (200 genList elements) is not recomputed.
+    try p.write("cfg.nix", "{ host = \"beta\"; }");
+    {
+        var ev = try Engine.init(testing.allocator, .{ .worker_count = 0 });
+        defer ev.deinit();
+        ev.setFileIo(io);
+        try ev.enableIncremental();
+        try testing.expectEqual(.loaded, try ev.loadImage(image_path, source));
+        _ = try ev.beginRevision();
+        const out = try render(&ev, source);
+        defer testing.allocator.free(out);
+        try testing.expectEqualStrings("{ sum = 20100; tag = \"beta-4-2-3\"; }", out);
+        const st = ev.verifyStats();
+        try testing.expect(st.reused > 0);
+        try testing.expect(st.recomputed < 25);
+        try ev.saveImage(image_path, source);
+    }
+
+    // Gen 3: edit top.nix itself (forcing a fresh compile with constant folding)
+    // while keeping `heavy` identical -> `heavy` must still be reused!
+    try top_src.appendSlice(testing.allocator, "# harmless edit\n");
+    try p.write("top.nix", top_src.items);
+    {
+        var ev = try Engine.init(testing.allocator, .{ .worker_count = 0 });
+        defer ev.deinit();
+        ev.setFileIo(io);
+        try ev.enableIncremental();
+        try testing.expectEqual(.loaded, try ev.loadImage(image_path, source));
+        _ = try ev.beginRevision();
+        const out = try render(&ev, source);
+        defer testing.allocator.free(out);
+        try testing.expectEqualStrings("{ sum = 20100; tag = \"beta-4-2-3\"; }", out);
+        const st = ev.verifyStats();
+        try testing.expect(st.reused > 0);
+        try testing.expect(st.recomputed < 25);
+    }
+}
+
+test "incremental: nested low-level drain keeps unrelated high-level suspects without pulling" {
+    var p = try Project.init();
+    defer p.deinit();
+    try p.write("cfg.nix", "{ a = 1; b = 2; }");
+    try p.write("top.nix",
+        \\let
+        \\  cfg = import ./cfg.nix;
+        \\  mkChain = n: if n == 0 then cfg.b else let prev = mkChain (n - 1); in prev + 1;
+        \\  deep = mkChain 40;
+        \\  # Reads cfg directly and allocates a low-level thunk updated in place,
+        \\  # then reads the unrelated high-level suspect `deep`.
+        \\  box = let low = cfg.a + 10; in { inherit low; val = low + deep; };
+        \\in { inherit deep; out = box.val; low = box.low; }
+    );
+    const source = try p.importSource(testing.allocator, "top.nix");
+    defer testing.allocator.free(source);
+
+    var ev = try Engine.init(testing.allocator, .{ .worker_count = 0 });
+    defer ev.deinit();
+    ev.setFileIo(io);
+    try ev.enableIncremental();
+
+    const first = try render(&ev, source);
+    defer testing.allocator.free(first);
+    try testing.expectEqualStrings("{ deep = 42; low = 11; out = 53; }", first);
+
+    try p.write("cfg.nix", "{ a = 2; b = 2; }");
+    _ = try ev.beginRevision();
+    const second = try render(&ev, source);
+    defer testing.allocator.free(second);
+    try testing.expectEqualStrings("{ deep = 42; low = 12; out = 54; }", second);
+
+    const st = ev.verifyStats();
+    // Without nested low-level drain, `deep` (level ~40) would be pulled all the
+    // way down its 40-thunk chain while `low` (level 1) sits in the queue.
+    try testing.expect(st.pulled < 10);
+}
+
+test "incremental: editing root file does not re-enqueue active root or lose callee reuse" {
+    var p = try Project.init();
+    defer p.deinit();
+    try p.write("lib.nix",
+        \\{ x, y ? { }, z ? "const" }:
+        \\let
+        \\  heavy = builtins.foldl' (a: b: a + b) 0 (builtins.genList (i: i + 1) 200);
+        \\in {
+        \\  out = "${toString x}-${z}-${toString (builtins.length (builtins.attrNames y))}-${toString heavy}";
+        \\}
+    );
+    try p.write("top.nix", "((import ./lib.nix) { x = 1; }).out");
+    const source = try p.importSource(testing.allocator, "top.nix");
+    defer testing.allocator.free(source);
+    const image_path = try std.fs.path.join(testing.allocator, &.{ p.root, "root_edit.img" });
+    defer testing.allocator.free(image_path);
+
+    {
+        const out = try imageStep(source, image_path, 0, false);
+        defer testing.allocator.free(out);
+        try testing.expectEqualStrings("\"1-const-0-20100\"", out);
+    }
+
+    for ([_]struct { src: []const u8, want: []const u8 }{
+        .{ .src = "((import ./lib.nix) { x = 2; }).out", .want = "\"2-const-0-20100\"" },
+        .{ .src = "((import ./lib.nix) { x = 3; }).out", .want = "\"3-const-0-20100\"" },
+        .{ .src = "((import ./lib.nix) { x = 4; }).out", .want = "\"4-const-0-20100\"" },
+    }) |step| {
+        try p.write("top.nix", step.src);
+        var ev = try Engine.init(testing.allocator, .{ .worker_count = 0 });
+        defer ev.deinit();
+        ev.setFileIo(io);
+        try ev.enableIncremental();
+        try testing.expectEqual(.loaded, try ev.loadImage(image_path, source));
+        _ = try ev.beginRevision();
+        const out = try render(&ev, source);
+        defer testing.allocator.free(out);
+        try testing.expectEqualStrings(step.want, out);
+        const st = ev.verifyStats();
+        try testing.expect(st.recomputed < 15);
+        try ev.saveImage(image_path, source);
+    }
+}

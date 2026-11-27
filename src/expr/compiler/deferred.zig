@@ -47,6 +47,20 @@ pub fn compile(
     entry: *const deferred.Entry,
     line_index: *LineIndex,
 ) !ChunkId {
+    // Compile-time constant folding allocates immutable heap objects that must
+    // not consume nominal-reuse slots or shift the forcing thunk's `Naming`
+    // counters (otherwise whether a deferred body compiled lazily on this run
+    // vs was already compiled in an image changes every subsequent object name).
+    const saved_naming = if (heap.incremental != null) blk: {
+        const naming = heap.incNaming();
+        const prev = naming.*;
+        naming.* = .{};
+        break :blk prev;
+    } else null;
+    defer if (saved_naming) |prev| {
+        heap.incNaming().* = prev;
+    };
+
     // Per-body scratch arena: transient compile structures live here and are
     // freed wholesale on return; only the registered chunk's bytecode is
     // duped onto the long-lived `allocator` (at `finishCompiledChild`).

@@ -120,14 +120,20 @@ pub const Pass = struct {
     /// maintain strict level ordering; disables `cleanByLevel` for safety.
     level_order_broken: bool = false,
     updated_cursor: usize = 0,
-    /// Minimum reader levels of the nodes currently being recomputed (nested).
-    active: std.ArrayListUnmanaged(u32) = .empty,
+    /// Minimum reader levels of the nodes currently being recomputed (nested),
+    /// paired with their reverse-graph keys so nested propagation never pops
+    /// an enclosing recompute.
+    active: std.ArrayListUnmanaged(ActiveItem) = .empty,
     /// Hard termination fuse: how many times each reverse-graph key has been
     /// recomputed in this pass. Past `max_node_recomputes`, propagation aborts
     /// cleanly by re-arming remaining suspects and falling back to demand.
     recompute_counts: std.AutoHashMapUnmanaged(u32, u8) = .empty,
+    /// Number of low-level queued items settled inside `drainBeforeClean`.
+    nested_pops: u64 = 0,
 
     const max_node_recomputes: u8 = 8;
+
+    const ActiveItem = struct { key: u32, floor: u32, edges_start: usize };
 
     const QItem = struct {
         level: u32,
@@ -143,6 +149,7 @@ pub const Pass = struct {
     const FloorItem = struct {
         floor: u32,
         key: u32,
+        pushed_level: u32,
         fn order(_: void, a: FloorItem, b: FloorItem) std.math.Order {
             return std.math.order(a.floor, b.floor);
         }
@@ -275,7 +282,9 @@ pub const Pass = struct {
         const inc = self.engine.heap.incremental.?;
         if (inc_rt.isEntryKey(key)) {
             inc.setEntryLevel(self.engine.allocator, inc_rt.entryIndex(key), level) catch {};
-        } else inc.levels[key] = level;
+        } else if (inc.levels[key] != level) {
+            inc.levels[key] = level;
+        }
     }
 
     /// Lower bound on the level of any suspect that could transitively read
@@ -295,17 +304,86 @@ pub const Pass = struct {
         return low;
     }
 
+    fn activeFloor(self: *const Pass) u32 {
+        var low: u32 = std.math.maxInt(u32);
+        for (self.active.items) |a| low = @min(low, a.floor);
+        return low;
+    }
+
+    fn isKeyActive(self: *const Pass, key: u32) bool {
+        for (self.active.items) |a| if (a.key == key) return true;
+        return if (inc_rt.isEntryKey(key))
+            isIn(&self.pull_active_entries, inc_rt.entryIndex(key))
+        else
+            isIn(&self.pull_active, key);
+    }
+
+    fn queueFloor(self: *Pass) u32 {
+        while (self.floor_queue.peek()) |top| {
+            if (!self.isQueued(top.key)) {
+                _ = self.floor_queue.pop();
+                continue;
+            }
+            const cur_lvl = self.levelOfKey(top.key);
+            if (cur_lvl != top.pushed_level) {
+                _ = self.floor_queue.pop();
+                const new_floor = self.minReaderLevel(top.key);
+                if (new_floor < std.math.maxInt(u32)) {
+                    self.floor_queue.push(self.engine.allocator, .{
+                        .floor = new_floor,
+                        .key = top.key,
+                        .pushed_level = cur_lvl,
+                    }) catch return top.floor;
+                }
+                continue;
+            }
+            return top.floor;
+        }
+        return std.math.maxInt(u32);
+    }
+
     /// Lower bound on the level of any suspect that could depend on anything
     /// currently queued or being recomputed. A non-queued, non-updated suspect
     /// strictly below this level depends on none of them.
     fn readerFrontier(self: *Pass) u32 {
-        while (self.floor_queue.peek()) |top| {
-            if (self.isQueued(top.key)) break;
-            _ = self.floor_queue.pop();
+        return @min(self.queueFloor(), self.activeFloor());
+    }
+
+    /// Advance propagation over queued nodes strictly below `limit_lvl` when
+    /// no active recompute can reach `limit_lvl` (`limit_lvl < activeFloor()`).
+    /// This clears low-level updated-in-place thunks (e.g. level 1) out of the
+    /// queue so `cleanByLevel` can keep unrelated higher-level suspects in O(1)
+    /// instead of pulling hundreds of thousands of transitive dependencies.
+    fn drainBeforeClean(self: *Pass, vm: *VM, limit_lvl: u32) anyerror!void {
+        if (!self.propagating or self.level_order_broken) return;
+        if (limit_lvl == std.math.maxInt(u32)) return;
+        if (self.active.items.len >= 32) return;
+        while (!self.level_order_broken and self.propagating) {
+            try self.drainUpdated();
+            if (limit_lvl >= self.activeFloor()) break;
+            if (limit_lvl < self.queueFloor()) break;
+            const top = blk: {
+                while (self.queue.peek()) |peek| {
+                    if (!self.isQueued(peek.key)) {
+                        _ = self.queue.pop();
+                        continue;
+                    }
+                    break :blk peek;
+                }
+                break :blk null;
+            } orelse break;
+            if (top.level >= limit_lvl) break;
+            if (self.isKeyActive(top.key)) break;
+            const item = self.queue.pop().?;
+            const cur_lvl = self.levelOfKey(item.key);
+            if (cur_lvl > item.level) {
+                try self.queue.push(self.engine.allocator, .{ .level = cur_lvl, .key = item.key, .gen = item.gen });
+                continue;
+            }
+            self.unsetQueued(item.key);
+            self.nested_pops += 1;
+            if (!try self.processQueueItem(vm, item)) return;
         }
-        var low: u32 = if (self.floor_queue.peek()) |top| top.floor else std.math.maxInt(u32);
-        for (self.active.items) |floor| low = @min(low, floor);
-        return low;
     }
 
     /// During propagation, a suspect thunk propagation has not queued and
@@ -395,10 +473,11 @@ pub const Pass = struct {
         if (!inc_rt.isEntryKey(key) and self.genOf(key) != gen) return; // recycled
         if (self.isQueued(key)) return;
         try self.markQueued(key);
-        try self.queue.push(self.engine.allocator, .{ .level = self.levelOfKey(key), .key = key, .gen = gen });
+        const lvl = self.levelOfKey(key);
+        try self.queue.push(self.engine.allocator, .{ .level = lvl, .key = key, .gen = gen });
         const floor = self.minReaderLevel(key);
         if (floor < std.math.maxInt(u32)) {
-            try self.floor_queue.push(self.engine.allocator, .{ .floor = floor, .key = key });
+            try self.floor_queue.push(self.engine.allocator, .{ .floor = floor, .key = key, .pushed_level = lvl });
         }
     }
 
@@ -413,15 +492,48 @@ pub const Pass = struct {
         for (inc.deltaReadersOfInput(index)) |reader| try self.enqueue(reader.id, reader.gen);
     }
 
+    /// True when an enclosing active recompute `reader` has NOT yet observed
+    /// `changed_key` during its current execution. In that case `changed_key`
+    /// finished updating before `reader` read it (e.g. via nested verification
+    /// or `drainBeforeClean`), so `reader` will read the new value directly
+    /// and must not be re-enqueued for a redundant second recomputation.
+    fn shouldSkipActiveReader(self: *const Pass, reader: u32, changed_key: u32) bool {
+        const items = self.active.items;
+        if (items.len == 0) return false;
+        const edges = self.engine.heap.incEdges().items;
+        const want_entry = inc_rt.isEntryKey(changed_key);
+        const want_id = if (want_entry) inc_rt.entryIndex(changed_key) else changed_key;
+        for (items, 0..) |a, idx| {
+            if (a.key != reader or a.key == changed_key) continue;
+            const lo = a.edges_start;
+            const hi = if (idx + 1 < items.len) items[idx + 1].edges_start else edges.len;
+            if (lo < hi and hi <= edges.len) {
+                for (edges[lo..hi]) |edge| switch (inc_rt.decodeEdge(edge)) {
+                    .thunk => |dep| if (!want_entry and dep.id == want_id) return false,
+                    .import => |eidx| if (want_entry and eidx == want_id) return false,
+                    .input => {},
+                };
+            }
+            return true;
+        }
+        return false;
+    }
+
     fn enqueueReadersOfKey(self: *Pass, key: u32) !void {
         const inc = self.engine.heap.incremental.?;
         const base = inc.base_reverse.readersOfKey(key);
         if (inc.base_reverse.readerGensOfKey(key)) |gens| {
-            for (base, gens) |reader, gen| try self.enqueue(reader, gen);
+            for (base, gens) |reader, gen| {
+                if (!self.shouldSkipActiveReader(reader, key)) try self.enqueue(reader, gen);
+            }
         } else {
-            for (base) |reader| try self.enqueue(reader, 0);
+            for (base) |reader| {
+                if (!self.shouldSkipActiveReader(reader, key)) try self.enqueue(reader, 0);
+            }
         }
-        for (inc.deltaReadersOfKey(key)) |reader| try self.enqueue(reader.id, reader.gen);
+        for (inc.deltaReadersOfKey(key)) |reader| {
+            if (!self.shouldSkipActiveReader(reader.id, key)) try self.enqueue(reader.id, reader.gen);
+        }
     }
 
     /// A node's value changed: its readers must recompute.
@@ -439,6 +551,44 @@ pub const Pass = struct {
         }
     }
 
+    /// Recompute one popped propagation item. Returns false when the hard
+    /// termination fuse fires and aborts propagation.
+    fn processQueueItem(self: *Pass, vm: *VM, item: QItem) anyerror!bool {
+        const heap = &self.engine.heap;
+        const imports = &self.engine.sources.imports;
+        if (!inc_rt.isEntryKey(item.key)) {
+            const id = item.key;
+            if (id >= heap.objects.count() or self.genOf(id) != item.gen) return true; // collected
+            const object = heap.objects.get(id);
+            if (object.* != .thunk) return true;
+            const state = object.thunk.future.stateField(.acquire);
+            if (state != .resolved and state != .errored) return true;
+            const inc = heap.incremental.?;
+            if (!inc.saved[id].valid) return true;
+            // A pull verification of it is in progress further down.
+            if (isIn(&self.pull_active, id)) return true;
+            if (!try self.notePropagateRecompute(item.key)) {
+                self.abortPropagation(item.key);
+                return false;
+            }
+            if (inc.isSuspect(id)) self.settledOne();
+            try self.recomputeThunk(vm, id, self.genOf(id));
+        } else {
+            const entry = imports.entryAt(inc_rt.entryIndex(item.key)) orelse return true;
+            const st = entry.future.stateField(.acquire);
+            if (st != .resolved and st != .errored) return true;
+            if (isIn(&self.pull_active_entries, entry.index)) return true;
+            if (!try self.notePropagateRecompute(item.key)) {
+                self.abortPropagation(item.key);
+                return false;
+            }
+            if (entry.suspect) self.settledOne();
+            entry.suspect = false;
+            try self.recomputeEntry(vm, entry);
+        }
+        return true;
+    }
+
     /// Run propagation to quiescence (on the first demand of the revision:
     /// the verifying fiber, before anything reads a possibly stale value),
     /// then keep every suspect it did not reach.
@@ -452,65 +602,38 @@ pub const Pass = struct {
         const t0 = if (inc_prof) clock_mod.monotonicNs() else 0;
         var pops: u64 = 0;
         const heap = &self.engine.heap;
-        const imports = &self.engine.sources.imports;
         while (true) {
             try self.drainUpdated();
             const item = self.queue.pop() orelse break;
             if (!self.isQueued(item.key)) continue;
+            const cur_lvl = self.levelOfKey(item.key);
+            if (cur_lvl > item.level) {
+                try self.queue.push(self.engine.allocator, .{ .level = cur_lvl, .key = item.key, .gen = item.gen });
+                continue;
+            }
             self.unsetQueued(item.key);
             pops += 1;
-            if (inc_prof and (pops == 1000 or pops == 5000 or (pops > 5000 and pops % 10000 == 0))) {
-                std.debug.print("inc-prof   propagate pops={d} key={d} lvl={d} qlen={d} upd_log={d} rec={d} cut={d} exh={d} pulled={d}\n", .{
-                    pops, item.key, item.level, self.queue.count(), heap.incremental.?.updated_log.items.len, self.stats.recomputed, self.stats.cut_off, self.stats.exhausted, self.stats.pulled,
-                });
-            }
-            if (!inc_rt.isEntryKey(item.key)) {
-                const id = item.key;
-                if (id >= heap.objects.count() or self.genOf(id) != item.gen) continue; // collected
-                const object = heap.objects.get(id);
-                if (object.* != .thunk) continue;
-                const state = object.thunk.future.stateField(.acquire);
-                if (state != .resolved and state != .errored) continue;
-                const inc = heap.incremental.?;
-                if (!inc.saved[id].valid) continue;
-                // A pull verification of it is in progress further down.
-                if (isIn(&self.pull_active, id)) continue;
-                if (!try self.notePropagateRecompute(item.key)) {
-                    self.abortPropagation(item.key);
-                    return;
-                }
-                if (inc.isSuspect(id)) self.settledOne();
-                try self.recomputeThunk(vm, id, self.genOf(id));
-            } else {
-                const entry = imports.entryAt(inc_rt.entryIndex(item.key)) orelse continue;
-                const st = entry.future.stateField(.acquire);
-                if (st != .resolved and st != .errored) continue;
-                if (isIn(&self.pull_active_entries, entry.index)) continue;
-                if (!try self.notePropagateRecompute(item.key)) {
-                    self.abortPropagation(item.key);
-                    return;
-                }
-                if (entry.suspect) self.settledOne();
-                entry.suspect = false;
-                try self.recomputeEntry(vm, entry);
-            }
+            if (!try self.processQueueItem(vm, item)) return;
         }
         const t1 = if (inc_prof) clock_mod.monotonicNs() else 0;
         self.keepUnreached();
         const t2 = if (inc_prof) clock_mod.monotonicNs() else 0;
-        if (inc_prof) std.debug.print("inc-prof propagate: loop={d:.1}ms keepUnreached={d:.1}ms pops={d} rec={d} cut={d} pulled={d} cmp={d} pairs={d} exh={d} upd={d} reused={d}\n", .{
-            @as(f64, @floatFromInt(t1 - t0)) / 1e6,
-            @as(f64, @floatFromInt(t2 - t1)) / 1e6,
-            pops,
-            self.stats.recomputed,
-            self.stats.cut_off,
-            self.stats.pulled,
-            self.stats.compared,
-            self.stats.pairs,
-            self.stats.exhausted,
-            heap.incremental.?.updates.load(.monotonic),
-            heap.incremental.?.reused.load(.monotonic),
-        });
+        if (inc_prof) {
+            std.debug.print("inc-prof propagate: loop={d:.1}ms keepUnreached={d:.1}ms pops={d}(nested={d}) rec={d} cut={d} pulled={d} cmp={d} pairs={d} exh={d} upd={d} reused={d}\n", .{
+                @as(f64, @floatFromInt(t1 - t0)) / 1e6,
+                @as(f64, @floatFromInt(t2 - t1)) / 1e6,
+                pops,
+                self.nested_pops,
+                self.stats.recomputed,
+                self.stats.cut_off,
+                self.stats.pulled,
+                self.stats.compared,
+                self.stats.pairs,
+                self.stats.exhausted,
+                heap.incremental.?.updates.load(.monotonic),
+                heap.incremental.?.reused.load(.monotonic),
+            });
+        }
     }
 
     /// The queue is empty: no remaining suspect read anything that changed
@@ -725,6 +848,14 @@ pub const Pass = struct {
     /// a recompute): the caller reads it as it stands.
     pub fn verifyThunk(self: *Pass, vm: *VM, id: types.ObjectId) anyerror!bool {
         if (!self.isThunkSuspect(id)) return true;
+        const inc = self.engine.heap.incremental.?;
+        if (self.propagating and !self.level_order_broken and id < self.pass_thunks) {
+            try self.drainUpdated();
+            if (!self.isQueued(id) and !inc.isUpdated(id)) {
+                try self.drainBeforeClean(vm, inc.levels[id]);
+                if (!self.isThunkSuspect(id)) return true;
+            }
+        }
         if (self.cleanByLevel(id)) {
             self.keepClean(id);
             return true;
@@ -748,6 +879,14 @@ pub const Pass = struct {
     /// Settle suspect import entry `entry`; as `verifyThunk`.
     pub fn verifyEntry(self: *Pass, vm: *VM, entry: *imports_mod.ImportEntry) anyerror!bool {
         if (!entry.suspect) return true;
+        if (self.propagating and !self.level_order_broken and entry.index < self.pass_entries) {
+            try self.drainUpdated();
+            const key = inc_rt.entryReaderKey(entry.index);
+            if (!self.isQueued(key)) {
+                try self.drainBeforeClean(vm, self.levelOfKey(key));
+                if (!entry.suspect) return true;
+            }
+        }
         if (self.cleanEntryByLevel(entry)) {
             entry.suspect = false;
             self.stats.green += 1;
@@ -826,7 +965,7 @@ pub const Pass = struct {
         try self.pushFrame(root);
         while (self.frames.items.len > base) {
             const top = self.frames.items.len - 1;
-            const red = (try self.scan(top)) orelse continue; // descended
+            const red = (try self.scan(vm, top)) orelse continue; // descended
             const frame = self.frames.pop().?;
             self.clearPullActive(frame.node);
             self.edge_buf.shrinkRetainingCapacity(frame.start);
@@ -845,7 +984,7 @@ pub const Pass = struct {
     /// Advance frame `index`'s edge scan: true at the first changed edge,
     /// false when all are unchanged, null after pushing a suspect dependency
     /// (the same edge is re-checked once it is settled).
-    fn scan(self: *Pass, index: usize) !?bool {
+    fn scan(self: *Pass, vm: *VM, index: usize) anyerror!?bool {
         const heap = &self.engine.heap;
         const inputs = self.engine.incremental_inputs.?;
         const imports = &self.engine.sources.imports;
@@ -864,6 +1003,11 @@ pub const Pass = struct {
                 .input => |input| if (inputs.changedNow(input)) return true,
                 .import => |import_index| {
                     const entry = imports.entryAt(import_index) orelse return true;
+                    if (entry.suspect and self.propagating and !self.level_order_broken and entry.index < self.pass_entries) {
+                        try self.drainUpdated();
+                        const ekey = inc_rt.entryReaderKey(entry.index);
+                        if (!self.isQueued(ekey)) try self.drainBeforeClean(vm, self.levelOfKey(ekey));
+                    }
                     if (entry.suspect and self.cleanEntryByLevel(entry)) {
                         entry.suspect = false;
                         self.stats.green += 1;
@@ -887,6 +1031,17 @@ pub const Pass = struct {
                     const dep_state = dep_object.thunk.future.stateField(.acquire);
                     if (dep_state != .resolved and dep_state != .errored) return true;
                     const inc = heap.incremental.?;
+                    if (inc.isSuspect(dep.id) and self.propagating and !self.level_order_broken and dep.id < self.pass_thunks) {
+                        try self.drainUpdated();
+                        if (!self.isQueued(dep.id) and !inc.isUpdated(dep.id)) {
+                            try self.drainBeforeClean(vm, inc.levels[dep.id]);
+                            if (dep.id >= heap.objects.count() or self.genOf(dep.id) != dep.gen) return true;
+                            const dep_obj2 = heap.objects.get(dep.id);
+                            if (dep_obj2.* != .thunk) return true;
+                            const dep_st2 = dep_obj2.thunk.future.stateField(.acquire);
+                            if (dep_st2 != .resolved and dep_st2 != .errored) return true;
+                        }
+                    }
                     if (inc.isSuspect(dep.id) and self.cleanByLevel(dep.id)) self.keepClean(dep.id);
                     if (inc.isSuspect(dep.id)) {
                         if (!try self.claimThunk(dep.id)) return true; // in progress
@@ -909,12 +1064,14 @@ pub const Pass = struct {
                     const object = self.engine.heap.objects.get(t.id);
                     if (object.* == .thunk) {
                         const inc = self.engine.heap.incremental.?;
-                        inc.footprints[t.id] |= self.footprintOf(inc.edgesOf(t.id));
+                        const add_fp = self.footprintOf(inc.edgesOf(t.id));
+                        if ((inc.footprints[t.id] & add_fp) != add_fp) inc.footprints[t.id] |= add_fp;
                         inc.markSettled(self.engine.allocator, t.id);
                     }
                 },
                 .entry => |entry| {
-                    entry.footprint |= self.footprintOf(entry.edges);
+                    const add_fp = self.footprintOf(entry.edges);
+                    if ((entry.footprint & add_fp) != add_fp) entry.footprint |= add_fp;
                     entry.suspect = false;
                 },
             }
@@ -957,7 +1114,12 @@ pub const Pass = struct {
     fn recomputeThunk(self: *Pass, vm: *VM, id: types.ObjectId, gen: u32) !void {
         const heap = &self.engine.heap;
         const inc = heap.incremental.?;
-        try self.active.append(self.engine.allocator, self.minReaderLevel(id));
+        self.unsetQueued(id);
+        try self.active.append(self.engine.allocator, .{
+            .key = id,
+            .floor = self.minReaderLevel(id),
+            .edges_start = heap.incEdges().items.len,
+        });
         defer _ = self.active.pop();
         // Collected while its dependencies were verified: nothing holds it.
         if (self.genOf(id) != gen or heap.objects.get(id).* != .thunk) return;
@@ -985,6 +1147,20 @@ pub const Pass = struct {
         thunk.rearmQuiescent(saved.target);
         saved.valid = false;
         self.stats.recomputed += 1;
+        // Isolate the enclosing computation's footprint/edges/naming from this
+        // recompute (which may run nested via pull or low-level queue drain).
+        const outer_acc = heap.incAcc();
+        const saved_acc = outer_acc.*;
+        const outer_edges = heap.incEdges();
+        const saved_edges_len = outer_edges.items.len;
+        const outer_naming = heap.incNaming();
+        const saved_naming = outer_naming.*;
+        outer_acc.* = 0;
+        defer {
+            outer_acc.* = saved_acc;
+            outer_edges.items.len = saved_edges_len;
+            outer_naming.* = saved_naming;
+        }
         // Recomputing a thunk that was only speculatively pre-forced must not
         // emit traces/warnings on the demand path or promote it to demanded;
         // run it with buffered speculative effects while keeping suspect
@@ -992,15 +1168,13 @@ pub const Pass = struct {
         const prev_spec = vm.speculation.active;
         const prev_allow = vm.speculation.allow_verify;
         const journal_start = vm.effect_journal.items.len;
-        if (!was_demanded) {
-            vm.speculation.active = true;
-            vm.speculation.allow_verify = true;
-        }
-        defer if (!was_demanded) {
-            vm.effect_journal.shrinkRetainingCapacity(journal_start);
+        vm.speculation.active = !was_demanded;
+        vm.speculation.allow_verify = !was_demanded;
+        defer {
+            if (!was_demanded) vm.effect_journal.shrinkRetainingCapacity(journal_start);
             vm.speculation.active = prev_spec;
             vm.speculation.allow_verify = prev_allow;
-        };
+        }
         const new = vm_force.forceValue(vm, Value.thunk(id)) catch {
             vm.executionContext().clearFailure();
             try self.markChanged(id);
@@ -1031,9 +1205,15 @@ pub const Pass = struct {
 
     /// Re-import red entry `entry`, keeping the old value when equal.
     fn recomputeEntry(self: *Pass, vm: *VM, entry: *imports_mod.ImportEntry) !void {
+        const heap = &self.engine.heap;
         const imports = &self.engine.sources.imports;
         const entry_key = inc_rt.entryReaderKey(entry.index);
-        try self.active.append(self.engine.allocator, self.minReaderLevel(entry_key));
+        self.unsetQueued(entry_key);
+        try self.active.append(self.engine.allocator, .{
+            .key = entry_key,
+            .floor = self.minReaderLevel(entry_key),
+            .edges_start = heap.incEdges().items.len,
+        });
         defer _ = self.active.pop();
         const path = imports.pathOf(entry.index) orelse {
             entry.changed = true;
@@ -1049,18 +1229,28 @@ pub const Pass = struct {
         try vm.gc_roots.temporary.append(vm.allocator, old);
         imports.resetEntry(self.engine.allocator, entry);
         self.stats.recomputed += 1;
+        const outer_acc = heap.incAcc();
+        const saved_acc = outer_acc.*;
+        const outer_edges = heap.incEdges();
+        const saved_edges_len = outer_edges.items.len;
+        const outer_naming = heap.incNaming();
+        const saved_naming = outer_naming.*;
+        outer_acc.* = 0;
+        defer {
+            outer_acc.* = saved_acc;
+            outer_edges.items.len = saved_edges_len;
+            outer_naming.* = saved_naming;
+        }
         const prev_spec = vm.speculation.active;
         const prev_allow = vm.speculation.allow_verify;
         const journal_start = vm.effect_journal.items.len;
-        if (!was_demanded) {
-            vm.speculation.active = true;
-            vm.speculation.allow_verify = true;
-        }
-        defer if (!was_demanded) {
-            vm.effect_journal.shrinkRetainingCapacity(journal_start);
+        vm.speculation.active = !was_demanded;
+        vm.speculation.allow_verify = !was_demanded;
+        defer {
+            if (!was_demanded) vm.effect_journal.shrinkRetainingCapacity(journal_start);
             vm.speculation.active = prev_spec;
             vm.speculation.allow_verify = prev_allow;
-        };
+        }
         const new = self.engine.reimport(vm, path) catch {
             vm.executionContext().clearFailure();
             entry.changed = true;

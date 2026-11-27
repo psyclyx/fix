@@ -367,6 +367,11 @@ pub const Scheduler = struct {
         fiber_rescue: []?*std.atomic.Value(u8),
     };
 
+    pub const LazyStart = struct {
+        context: *anyopaque,
+        start_fn: *const fn (context: *anyopaque) bool,
+    };
+
     const Controls = struct {
         shutdown_flag: std.atomic.Value(bool) = .init(false),
         /// Helpers that have stopped forcing during shutdown.
@@ -383,6 +388,10 @@ pub const Scheduler = struct {
         /// fiber stack. Helper quiescence includes this count so no worker can
         /// unmap a suspended stack before its completion callback returns.
         external_jobs: std.atomic.Value(u32) = .init(0),
+        /// Optional on-demand helper spawner for resumed incremental images:
+        /// skips thread creation on no-change/cached runs and starts helpers
+        /// on the first real parallel submission after fan-out is enabled.
+        lazy_start: ?LazyStart = null,
     };
 
     const Metrics = struct {
@@ -550,6 +559,20 @@ pub const Scheduler = struct {
 
     pub fn isStarted(self: *const Scheduler) bool {
         return self.controls.started.load(.acquire);
+    }
+
+    pub fn setLazyStart(self: *Scheduler, starter: ?LazyStart) void {
+        if (!self.isStarted()) self.controls.lazy_start = starter;
+    }
+
+    inline fn ensureStartedForSubmit(self: *Scheduler) bool {
+        if (self.controls.started.load(.acquire)) return true;
+        return self.ensureStartedSlow();
+    }
+
+    noinline fn ensureStartedSlow(self: *Scheduler) bool {
+        const starter = self.controls.lazy_start orelse return true;
+        return starter.start_fn(starter.context);
     }
 
     /// Toggle whether workers may start new background tasks. Set true
@@ -875,6 +898,7 @@ pub const Scheduler = struct {
         if (self.worker_count <= 1) return false;
         if (self.config.disable_speculation or self.controls.debug_serial.load(.acquire) or self.controls.no_fanout.load(.acquire)) return false;
         if (submitter_id >= self.worker_count) return false;
+        if (!self.ensureStartedForSubmit()) return false;
         const cap: u32 = @as(u32, self.worker_count - 1) * self.config.spec_backlog_per_helper;
         if (self.pending_tasks.v.load(.monotonic) >= cap) {
             self.bump(submitter_id, "spec_rej");
@@ -918,6 +942,7 @@ pub const Scheduler = struct {
         if (self.worker_count <= 1) return false;
         if (self.config.disable_speculation or self.controls.debug_serial.load(.acquire) or self.controls.no_fanout.load(.acquire)) return false;
         if (submitter_id >= self.worker_count) return false;
+        if (!self.ensureStartedForSubmit()) return false;
         const push_ts: u64 = if (self.config.trace_flows) monotonicNs() else 0;
         const prev: u32 = switch (self.resources.novel_queues[submitter_id].push(
             .{ .task = task, .push_ts = push_ts },
@@ -947,6 +972,7 @@ pub const Scheduler = struct {
     pub fn submitUrgent(self: *Scheduler, task: Task, submitter_id: u8) bool {
         if (self.worker_count <= 1) return false;
         if (self.config.disable_fanout or self.controls.debug_serial.load(.acquire) or self.controls.no_fanout.load(.acquire)) return false;
+        if (!self.ensureStartedForSubmit()) return false;
         if (self.pushOwn(self.resources.urgent_queues, task, submitter_id)) {
             self.bump(submitter_id, "urgent_ok");
             return true;

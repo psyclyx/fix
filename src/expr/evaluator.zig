@@ -1191,6 +1191,19 @@ pub const Engine = struct {
         source_path: ?[]const u8,
         scope: ?Value,
     ) !ChunkId {
+        // Constant folding and cached-unit decoding allocate immutable
+        // constant-pool objects on the heap. Isolate `incNaming` so cache hits
+        // vs fresh compiles never shift an enclosing import's `Naming` counters
+        // or register constant-pool objects under its nominal-reuse scope.
+        const saved_naming = if (self.heap.incremental != null) blk: {
+            const naming = self.heap.incNaming();
+            const prev = naming.*;
+            naming.* = .{};
+            break :blk prev;
+        } else null;
+        defer if (saved_naming) |prev| {
+            self.heap.incNaming().* = prev;
+        };
         try self.requireActiveEvaluation();
         _ = self.ensureTuningPolicy();
         // The run's first file-backed unit names the workload: replay its
@@ -2282,9 +2295,23 @@ pub const Engine = struct {
         // worker's allocation cursor for the bootstrap boundary: do it before
         // any helper can allocate.
         if (!self.execution.scheduler.isStarted() and std.c.getenv("FIX_X_OLDORDER") == null) _ = try self.ensureMainWorker();
-        try self.execution.scheduler.start(helperLoop, self);
+        if (self.image_mapping != null) {
+            // Defer helper thread creation on resumed incremental images:
+            // no-change runs and cached edits finish serially without paying
+            // to spawn N worker threads, while uncached post-propagation work
+            // starts helpers on the first real submission.
+            self.execution.scheduler.setLazyStart(.{ .context = self, .start_fn = startHelpersThunk });
+        } else {
+            try self.execution.scheduler.start(helperLoop, self);
+        }
         self.clearDiagnostics();
         self.store.realization.clearDebugRecords();
+    }
+
+    fn startHelpersThunk(context: *anyopaque) bool {
+        const self: *Engine = @ptrCast(@alignCast(context));
+        self.execution.scheduler.start(helperLoop, self) catch return false;
+        return true;
     }
 
     pub const ParallelInput = struct {
@@ -2317,6 +2344,12 @@ pub const Engine = struct {
             for (inputs, 0..) |_, index| sink.complete(index, null, .{ .err = err, .trace = self.getTrace() });
             return;
         };
+        if (inputs.len > 1) {
+            self.execution.scheduler.start(helperLoop, self) catch |err| {
+                for (inputs, 0..) |_, index| sink.complete(index, null, .{ .err = err, .trace = self.getTrace() });
+                return;
+            };
+        }
 
         const Context = struct {
             ev: *Engine,

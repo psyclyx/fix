@@ -161,11 +161,23 @@ pub const Saved = struct {
 /// revisions: every module captures it.
 pub const Naming = struct {
     name: u64 = 0,
-    counters: [32]u32 = [_]u32{0} ** 32,
+    /// Open-addressed inline table of `(tag40 << 24) | count24` tracking exact
+    /// per-`code` instantiation counts for the first 26 distinct `code`s in
+    /// this scope (1-in-2^40 false collision rate). Prevents a newly compiled
+    /// chunk id in an edited file from colliding mod 32 with an unchanged
+    /// callee's chunk id and shifting its nominal names.
+    slots: [32]u64 = [_]u64{0} ** 32,
+    /// Fallback buckets for scopes that instantiate more than 26 distinct
+    /// `code`s, keeping those loops isolated from the inline table.
+    overflow: [16]u32 = [_]u32{0} ** 16,
+    used: u8 = 0,
     /// Whether this computation may update the previous revision's objects
     /// in place (Adapton's nominal update; see `Tables.in_place`). A
     /// speculative computation never does: it only reuses exact matches.
     update: bool = false,
+
+    const inline_limit: u8 = 26;
+    const count_mask: u64 = 0xFF_FFFF;
 
     /// Scope this naming state to the computation named `name`.
     pub fn scoped(name: u64, update: bool) Naming {
@@ -173,12 +185,42 @@ pub const Naming = struct {
     }
 
     /// The name of the next object instantiating `code`, or 0.
+    /// Places repeated instantiations of the same `(creator, code)` at stride 4
+    /// in `Index.slots` (128 items per 4 KB page) so loops like `map`/`genList`
+    /// probe contiguous memo pages without piling unrelated `code`s onto one
+    /// bucket (e.g. a large attrset with thousands of distinct bindings) or
+    /// forming dense linear-probe clusters. High 32 bits carry a full avalanche
+    /// tag with bit 63 set so names and 32-bit Index tags are always non-zero.
     pub inline fn next(self: *Naming, code: u64) u64 {
         if (self.name == 0) return 0;
-        const slot = &self.counters[@as(usize, @truncate(code ^ (code >> 40))) & 31];
-        const n = mix(mix(self.name ^ 0x9e3779b97f4a7c15, code), slot.*);
-        slot.* +%= 1;
-        return n | 1;
+        const h_code = mix(self.name ^ 0x9e3779b97f4a7c15, code);
+        const raw_tag: u64 = h_code >> 24;
+        const shifted_tag: u64 = (if (raw_tag == 0) 1 else raw_tag) << 24;
+        var pos: usize = @as(usize, @truncate(h_code)) & 31;
+        var idx: u32 = undefined;
+        while (true) : (pos = (pos + 1) & 31) {
+            const s = self.slots[pos];
+            if (s == 0) {
+                if (self.used < inline_limit) {
+                    self.slots[pos] = shifted_tag | 1;
+                    self.used += 1;
+                    idx = 0;
+                } else {
+                    const ob = &self.overflow[@as(usize, @truncate(h_code)) & 15];
+                    idx = ob.*;
+                    ob.* +%= 1;
+                }
+                break;
+            }
+            if ((s & ~count_mask) == shifted_tag) {
+                idx = @truncate(s & count_mask);
+                self.slots[pos] = shifted_tag | ((idx +% 1) & count_mask);
+                break;
+            }
+        }
+        const low32: u32 = @as(u32, @truncate(h_code)) +% (idx *% 4);
+        const high32: u32 = @truncate(mix(h_code, idx) >> 32);
+        return ((@as(u64, high32) << 32) | low32) | (@as(u64, 1) << 63);
     }
 };
 
@@ -481,12 +523,7 @@ pub const Tables = struct {
         return id;
     }
 
-    /// Fast path for opening a revision's memo index without computing
-    /// `freeObjectBits` or scanning the heap: valid whenever `memo` is already
-    /// built (from a previous revision or a loaded image), no GC ran since, and
-    /// all objects created since fit under the 70% load cap. Returns false if
-    /// the caller should compute `freeObjectBits` and call `buildMemo`.
-    pub fn prepareMemoFast(self: *Tables, count: ObjectId, gc_collections: u64) bool {
+    fn applyPendingMemo(self: *Tables, count: ObjectId, gc_collections: u64) bool {
         if (!self.memo_built or gc_collections != self.memo_gc_epoch or self.pending_memo_overflow) return false;
         var added_named: usize = 0;
         var added_strings: usize = 0;
@@ -508,6 +545,24 @@ pub const Tables = struct {
         }
         self.pending_memo_ids.clearRetainingCapacity();
         self.memo_count = count;
+        return true;
+    }
+
+    /// Bring persisted `memo` and `strings` up to date for saving an image
+    /// when no GC ran since the table was built/loaded and all newly created
+    /// objects fit under the 70% load cap. Avoids rebuilding the full index
+    /// and preserves `upsert` (latest-id) semantics across revisions.
+    pub fn syncMemoForSave(self: *Tables, count: ObjectId, gc_collections: u64) bool {
+        return self.applyPendingMemo(count, gc_collections);
+    }
+
+    /// Fast path for opening a revision's memo index without computing
+    /// `freeObjectBits` or scanning the heap: valid whenever `memo` is already
+    /// built (from a previous revision or a loaded image), no GC ran since, and
+    /// all objects created since fit under the 70% load cap. Returns false if
+    /// the caller should compute `freeObjectBits` and call `buildMemo`.
+    pub fn prepareMemoFast(self: *Tables, count: ObjectId, gc_collections: u64) bool {
+        if (!self.applyPendingMemo(count, gc_collections)) return false;
         self.memo_active = true;
         self.reused.store(0, .monotonic);
         self.updates.store(0, .monotonic);
@@ -767,7 +822,7 @@ pub const Tables = struct {
     }
 
     pub inline fn setFootprint(self: *Tables, id: ObjectId, fp: Footprint) void {
-        self.footprints[id] = fp;
+        if (self.footprints[id] != fp) self.footprints[id] = fp;
     }
 };
 
@@ -961,10 +1016,15 @@ pub fn parallelRanges(n: u32, ctx: anytype, comptime func: anytype) void {
     for (threads[1..want]) |t| if (t) |th| th.join();
 }
 
+pub const IndexPair = struct {
+    memo: Index,
+    strings: Index,
+};
+
 /// Build the `(memo, strings)` index pair in parallel from dense `names` and
 /// `sigs` slices. Shared by `Tables.buildMemo` (passing `free`) and image save
 /// (passing `null` over already-zeroed free slots).
-pub fn buildIndexes(names: []const u64, sigs: []const u64, free: ?*const std.DynamicBitSetUnmanaged) !struct { memo: Index, strings: Index } {
+pub fn buildIndexes(names: []const u64, sigs: []const u64, free: ?*const std.DynamicBitSetUnmanaged) !IndexPair {
     const count: ObjectId = @intCast(names.len);
     var named: usize = 0;
     var strings_n: usize = 0;
@@ -1057,9 +1117,10 @@ pub const Index = struct {
         self.* = .{};
     }
 
-    /// Concurrent insert used during parallel `buildIndexes`: keeps the lowest
-    /// `id` for any duplicate `key`, regardless of insertion order. Returns true
-    /// if a previously empty slot was claimed.
+    /// Concurrent insert used during parallel `buildIndexes`: keeps the highest
+    /// `id` for any duplicate `key`, regardless of insertion order (consistent
+    /// with `upsert` keeping newer revisions' objects). Returns true if a
+    /// previously empty slot was claimed.
     pub fn insert(self: *Index, key: u64, id: ObjectId, full_keys: []const u64) bool {
         const tag = tagOf(key);
         const want: u64 = (@as(u64, tag) << 32) | (~id);
@@ -1077,7 +1138,7 @@ pub const Index = struct {
                 if (@as(u32, @truncate(cur >> 32)) != tag) break;
                 const cur_id: ObjectId = ~@as(u32, @truncate(cur));
                 if (full_keys[cur_id] != key) break;
-                if (cur_id <= id) return false;
+                if (cur_id >= id) return false;
                 if (self.slots[i].cmpxchgWeak(cur, want, .monotonic, .monotonic)) |seen| {
                     cur = seen;
                     continue;
@@ -1174,7 +1235,28 @@ test "tables start zeroed" {
     try std.testing.expect(!t.saved[7].valid);
 }
 
-test "compact index handles tag collisions, lowest-id insert, and upsert" {
+test "naming isolates distinct codes that collide mod 32" {
+    const scope_name = importName("/example/nixos-minimal.nix");
+    var rev0 = Naming.scoped(scope_name, true);
+    _ = rev0.next(15); // old chunk id
+    const special_rev0 = rev0.next(24);
+    const eval_rev0 = rev0.next(26);
+
+    var rev1 = Naming.scoped(scope_name, true);
+    // New chunk id after an edit whose low 5 bits equal 24 (103448 & 31 == 24).
+    _ = rev1.next(103448);
+    const special_rev1 = rev1.next(24);
+    const eval_rev1 = rev1.next(26);
+
+    try std.testing.expectEqual(special_rev0, special_rev1);
+    try std.testing.expectEqual(eval_rev0, eval_rev1);
+    // Repeated instantiations of the same code still get distinct stride-4 names.
+    const special_second = rev1.next(24);
+    try std.testing.expect(special_second != special_rev1);
+    try std.testing.expectEqual(@as(u32, @truncate(special_rev1)) +% 4, @as(u32, @truncate(special_second)));
+}
+
+test "compact index handles tag collisions, highest-id insert, and upsert" {
     var keys = [_]u64{ 0, 0, 0, 0, 0, 0 };
     // Two distinct keys sharing both low bucket bits and top 32-bit tag (32-bit tag collision).
     const k1: u64 = (@as(u64, 0xdead_beef) << 32) | 0x0000_0005;
@@ -1186,10 +1268,10 @@ test "compact index handles tag collisions, lowest-id insert, and upsert" {
 
     var idx = try Index.init(4);
     defer idx.deinit();
-    try std.testing.expect(idx.insert(k1, 3, &keys));
+    try std.testing.expect(idx.insert(k1, 1, &keys));
     try std.testing.expect(idx.insert(k2, 2, &keys));
-    try std.testing.expect(!idx.insert(k1, 1, &keys)); // keeps lowest id = 1
-    try std.testing.expectEqual(@as(?ObjectId, 1), idx.get(k1, &keys));
+    try std.testing.expect(!idx.insert(k1, 3, &keys)); // keeps highest id = 3
+    try std.testing.expectEqual(@as(?ObjectId, 3), idx.get(k1, &keys));
     try std.testing.expectEqual(@as(?ObjectId, 2), idx.get(k2, &keys));
     try std.testing.expectEqual(@as(?ObjectId, null), idx.get(0x1234_5678_0000_0005, &keys));
 

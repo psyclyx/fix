@@ -367,7 +367,8 @@ pub fn save(engine: *Engine, io: std.Io, path: []const u8, key_text: []const u8,
 
     // Hugetlb mappings carry MADV_DONTFORK and disappear in a forked child;
     // fall back to synchronous save if any huge pages are active.
-    const effective_mode: SaveMode = if (mode == .detached and @import("base").hugetlb.mappedBytes() == 0) .detached else .sync;
+    const force_sync = std.c.getenv("FIX_INC_SYNC_SAVE") != null;
+    const effective_mode: SaveMode = if (mode == .detached and !force_sync and @import("base").hugetlb.mappedBytes() == 0) .detached else .sync;
 
     const lock = try lockImage(path, .exclusive);
     const stopped = engine.stopWorldForFork();
@@ -527,11 +528,14 @@ fn writeBody(engine: *Engine, sw: *SectionWriter, meta: *MetaOut, key_text: []co
 const save_collect_threshold: u64 = 256 << 20;
 
 fn normalizeForSave(engine: *Engine) !void {
+    const prof = profEnabled();
+    const t0 = if (prof) nowNs() else 0;
     const heap = &engine.heap;
     const inc = heap.incremental.?;
     // Materialize any deferred image free lists so `freeObjectBits` and
     // `writeHeap` see every free slot and range uniformly.
     heap.ensureImageFreeListsLoaded();
+    const t_fl = if (prof) nowNs() else 0;
 
     // Compile non-elided newly-registered deferred bodies (loaded image
     // deferred bodies are already compiled or `.elided`).
@@ -545,6 +549,7 @@ fn normalizeForSave(engine: *Engine) !void {
         const chunk_id = try deferred_compile.compile(table.allocator, &engine.registry, &engine.intern, heap, null, table.let_float, entry, line_index);
         entry.compiled.store(chunk_id + 1, .release);
     }
+    const t_def = if (prof) nowNs() else 0;
 
     var allocated = heap.collection.alloc_since_gc.load(.monotonic);
     for (heap.worker_locals) |*local| allocated += local.gc_alloc_pending;
@@ -556,6 +561,7 @@ fn normalizeForSave(engine: *Engine) !void {
         if (!heap.collection.collect_enabled) engine.collectMajorSerialForSave();
         engine.collectMajorSerialForSave();
     }
+    const t_gc = if (prof) nowNs() else 0;
 
     while (true) {
         heap.gcRetireRangeChunks();
@@ -629,6 +635,18 @@ fn normalizeForSave(engine: *Engine) !void {
     }
     heap.gcRetireRangeChunks();
     heap.gcRetireObjectChunks();
+    if (prof) {
+        const t_end = nowNs();
+        std.debug.print("inc-prof save.normalize: total={d:.1}ms (fl={d:.1}ms def={d:.1}ms gc={d:.1}ms(did={}) scan={d:.1}ms n={d})\n", .{
+            ms(t_end - t0),
+            ms(t_fl - t0),
+            ms(t_def - t_fl),
+            ms(t_gc - t_def),
+            collected,
+            ms(t_end - t_gc),
+            heap.objects.count(),
+        });
+    }
 }
 
 fn writeStableSegmentsPlain(
@@ -886,12 +904,13 @@ fn writeDeferred(engine: *Engine, sw: *SectionWriter, meta: *MetaOut) !void {
     try meta.u64_(try sw.writeBytes(cap_names_blob.items));
 }
 
-fn appendAlignedSlice(allocator: std.mem.Allocator, blob: *std.ArrayListUnmanaged(u8), comptime T: type, items: []const T) !u64 {
+fn appendAlignedSliceAt(allocator: std.mem.Allocator, blob: *std.ArrayListUnmanaged(u8), base_off: usize, comptime T: type, items: []const T) !u64 {
     if (items.len == 0) return 0;
     const align_to = @alignOf(T);
-    const aligned = std.mem.alignForward(usize, blob.items.len, align_to);
-    if (aligned > blob.items.len) try blob.appendNTimes(allocator, 0, aligned - blob.items.len);
-    const off: u64 = blob.items.len;
+    const cur = base_off + blob.items.len;
+    const aligned = std.mem.alignForward(usize, cur, align_to);
+    if (aligned > cur) try blob.appendNTimes(allocator, 0, aligned - cur);
+    const off: u64 = base_off + blob.items.len;
     try blob.appendSlice(allocator, std.mem.sliceAsBytes(items));
     return off;
 }
@@ -899,32 +918,70 @@ fn appendAlignedSlice(allocator: std.mem.Allocator, blob: *std.ArrayListUnmanage
 fn writeChunks(allocator: std.mem.Allocator, sw: *SectionWriter, meta: *MetaOut, registry: *const ChunkRegistry) !void {
     const n = registry.count();
     try meta.u32_(n);
+    const img_n = registry.image_chunk_count;
+    const reuse_img = img_n > 0 and img_n <= n and registry.image_records.len >= img_n;
+    const start_id: types.ChunkId = if (reuse_img) img_n else 0;
+
+    // Fast path when no new chunks were registered since loading the image:
+    // stream the immutable image sections straight out without copying or rehashing.
+    if (reuse_img and start_id == n and registry.image_dedup.len != 0 and std.math.isPowerOfTwo(registry.image_dedup.len)) {
+        try meta.u64_(try sw.writeSlice(ChunkRegistry.ChunkRecord, registry.image_records[0..n]));
+        try meta.u64_(registry.image_blob.len);
+        try meta.u64_(try sw.writeBytes(registry.image_blob));
+        try meta.u64_(registry.image_dedup.len);
+        try meta.u64_(try sw.writeSparseSlice(ChunkRegistry.BaseDedupSlot, registry.image_dedup));
+        try meta.u64_(registry.image_heap_const_chunks.len);
+        try meta.u64_(try sw.writeSlice(types.ChunkId, registry.image_heap_const_chunks));
+        return;
+    }
+
     const records = try allocator.alloc(ChunkRegistry.ChunkRecord, n);
     defer allocator.free(records);
-    var blob: std.ArrayListUnmanaged(u8) = .empty;
-    defer blob.deinit(allocator);
+    var extra_blob: std.ArrayListUnmanaged(u8) = .empty;
+    defer extra_blob.deinit(allocator);
     var heap_consts: std.ArrayListUnmanaged(types.ChunkId) = .empty;
     defer heap_consts.deinit(allocator);
 
+    const base_blob_off: usize = if (reuse_img) std.mem.alignForward(usize, registry.image_blob.len, 8) else 0;
+    if (reuse_img) {
+        @memcpy(records[0..img_n], registry.image_records[0..img_n]);
+        try heap_consts.appendSlice(allocator, registry.image_heap_const_chunks);
+    }
+
     const dedup_min = @max(@as(usize, n) * 10 / 6 + 1, 64);
     const dedup_cap = std.math.ceilPowerOfTwo(usize, dedup_min) catch return error.OutOfMemory;
-    const dedup = try allocator.alloc(ChunkRegistry.BaseDedupSlot, dedup_cap);
+    const reuse_dedup = reuse_img and registry.image_dedup.len >= dedup_cap and std.math.isPowerOfTwo(registry.image_dedup.len);
+    const actual_dedup_cap = if (reuse_dedup) registry.image_dedup.len else dedup_cap;
+    const dedup = try allocator.alloc(ChunkRegistry.BaseDedupSlot, actual_dedup_cap);
     defer allocator.free(dedup);
-    @memset(dedup, .{});
-    const dedup_mask = dedup_cap - 1;
+    const dedup_mask = actual_dedup_cap - 1;
+    if (reuse_dedup) {
+        @memcpy(dedup, registry.image_dedup);
+    } else {
+        @memset(dedup, .{});
+        var rid: types.ChunkId = 0;
+        while (rid < start_id) : (rid += 1) {
+            const ch = registry.chunkView(rid) orelse return error.UnpersistableChunk;
+            const h = ChunkRegistry.structuralHash(&ch);
+            const tag: u32 = @truncate(h >> 32);
+            var pos: usize = @truncate(h & dedup_mask);
+            while (dedup[pos].id_plus1 != 0) : (pos = (pos + 1) & dedup_mask) {}
+            dedup[pos] = .{ .hash32 = tag, .id_plus1 = rid + 1 };
+        }
+    }
 
-    var id: types.ChunkId = 0;
+    var id: types.ChunkId = start_id;
     while (id < n) : (id += 1) {
         const ch = registry.chunkView(id) orelse return error.UnpersistableChunk;
         const name = registry.nameOfFast(id) orelse bytecode.root_name_id;
-        const code_off = try appendAlignedSlice(allocator, &blob, u8, ch.code);
-        const constants_off = try appendAlignedSlice(allocator, &blob, Value, ch.constants);
-        const fn_args_off = try appendAlignedSlice(allocator, &blob, heap_mod.AttrEntry, ch.function_args);
-        const fn_arg_pos_off = try appendAlignedSlice(allocator, &blob, heap_mod.AttrPosEntry, ch.function_arg_pos);
-        const attr_pos_off = try appendAlignedSlice(allocator, &blob, heap_mod.AttrPosEntry, ch.attr_pos);
-        const attr_names_off = try appendAlignedSlice(allocator, &blob, types.InternId, ch.attr_names);
-        const capture_bytes_off = try appendAlignedSlice(allocator, &blob, u8, ch.capture_bytes);
-        const source_map_off = try appendAlignedSlice(allocator, &blob, Chunk.SourceMapEntry, ch.source_map);
+        const code_off = try appendAlignedSliceAt(allocator, &extra_blob, base_blob_off, u8, ch.code);
+        const constants_off = try appendAlignedSliceAt(allocator, &extra_blob, base_blob_off, Value, ch.constants);
+        const fn_args_off = try appendAlignedSliceAt(allocator, &extra_blob, base_blob_off, heap_mod.AttrEntry, ch.function_args);
+        const fn_arg_pos_off = try appendAlignedSliceAt(allocator, &extra_blob, base_blob_off, heap_mod.AttrPosEntry, ch.function_arg_pos);
+        const attr_pos_off = try appendAlignedSliceAt(allocator, &extra_blob, base_blob_off, heap_mod.AttrPosEntry, ch.attr_pos);
+        const attr_names_off = try appendAlignedSliceAt(allocator, &extra_blob, base_blob_off, types.InternId, ch.attr_names);
+        const capture_bytes_off = try appendAlignedSliceAt(allocator, &extra_blob, base_blob_off, u8, ch.capture_bytes);
+        const source_map_off = try appendAlignedSliceAt(allocator, &extra_blob, base_blob_off, Chunk.SourceMapEntry, ch.source_map);
         records[id] = ChunkRegistry.encodeRecord(
             &ch,
             name,
@@ -951,8 +1008,30 @@ fn writeChunks(allocator: std.mem.Allocator, sw: *SectionWriter, meta: *MetaOut,
     }
 
     try meta.u64_(try sw.writeSlice(ChunkRegistry.ChunkRecord, records));
-    try meta.u64_(blob.items.len);
-    try meta.u64_(try sw.writeBytes(blob.items));
+    if (reuse_img) {
+        const total_blob_len: usize = if (extra_blob.items.len == 0) registry.image_blob.len else base_blob_off + extra_blob.items.len;
+        try meta.u64_(total_blob_len);
+        if (total_blob_len == 0) {
+            try meta.u64_(0);
+        } else {
+            try sw.alignPage();
+            const blob_off = sw.pos;
+            if (registry.image_blob.len != 0) try sw.writeAllRaw(registry.image_blob);
+            if (extra_blob.items.len != 0) {
+                const pad = base_blob_off - registry.image_blob.len;
+                if (pad != 0) {
+                    const zeros: [8]u8 = @splat(0);
+                    try sw.writeAllRaw(zeros[0..pad]);
+                }
+                try sw.writeAllRaw(extra_blob.items);
+            }
+            try sw.alignPage();
+            try meta.u64_(blob_off);
+        }
+    } else {
+        try meta.u64_(extra_blob.items.len);
+        try meta.u64_(try sw.writeBytes(extra_blob.items));
+    }
     try meta.u64_(dedup.len);
     try meta.u64_(try sw.writeSparseSlice(ChunkRegistry.BaseDedupSlot, dedup));
     try meta.u64_(heap_consts.items.len);
@@ -1062,47 +1141,107 @@ fn writeHeap(
     try meta.u64_(allocated);
 }
 
-/// Write a synthesized dense array `[0, n)` page-by-page, skipping all-zero
-/// 4 KB pages as sparse holes with zero heap allocation (works for any `@sizeOf(T)`).
+/// Write a synthesized dense array `[0, n)` coalescing consecutive non-zero
+/// 4 KB pages into large `run_buf` writes while skipping all-zero pages as
+/// sparse holes (works for any `@sizeOf(T)`, with a direct typed fast path
+/// when `page_size % @sizeOf(T) == 0`).
 fn writeSparseGenerated(
     sw: *SectionWriter,
+    run_buf: []u8,
     comptime T: type,
     n: u32,
     ctx: anytype,
     comptime fillElem: fn (@TypeOf(ctx), u32) T,
 ) !u64 {
     if (n == 0) return 0;
+    std.debug.assert(run_buf.len >= page_size and run_buf.len % page_size == 0);
     try sw.alignPage();
     const start = sw.pos;
-    var page: [page_size]u8 = @splat(0);
     var page_off: u64 = 0;
-    var in_page: usize = 0;
-    var i: u32 = 0;
-    while (i < n) : (i += 1) {
-        const elem = fillElem(ctx, i);
-        var bytes: []const u8 = std.mem.asBytes(&elem);
-        while (bytes.len != 0) {
-            const take = @min(bytes.len, page_size - in_page);
-            @memcpy(page[in_page..][0..take], bytes[0..take]);
-            in_page += take;
-            bytes = bytes[take..];
-            if (in_page == page_size) {
-                if (!isAllZero(&page)) {
-                    try sw.seekTo(start + page_off);
-                    try sw.writeAllRaw(&page);
+    var run_start_off: u64 = 0;
+    var run_len: usize = 0;
+
+    if (comptime page_size % @sizeOf(T) == 0) {
+        const per_page: u32 = @intCast(page_size / @sizeOf(T));
+        var i: u32 = 0;
+        while (i < n) {
+            const take: u32 = @min(per_page, n - i);
+            const dst_bytes = run_buf[run_len..][0..page_size];
+            const dst_elems: [*]T = @ptrCast(@alignCast(dst_bytes.ptr));
+            var k: u32 = 0;
+            while (k < take) : (k += 1) dst_elems[k] = fillElem(ctx, i + k);
+            if (take < per_page) @memset(dst_bytes[@as(usize, take) * @sizeOf(T) .. page_size], 0);
+            if (isAllZero(dst_bytes)) {
+                if (run_len != 0) {
+                    try sw.seekTo(start + run_start_off);
+                    try sw.writeAllRaw(run_buf[0..run_len]);
+                    run_len = 0;
                 }
-                @memset(&page, 0);
-                page_off += page_size;
-                in_page = 0;
+            } else {
+                if (run_len == 0) run_start_off = page_off;
+                run_len += page_size;
+                if (run_len == run_buf.len) {
+                    try sw.seekTo(start + run_start_off);
+                    try sw.writeAllRaw(run_buf[0..run_len]);
+                    run_len = 0;
+                }
+            }
+            page_off += page_size;
+            i += take;
+        }
+    } else {
+        var page: [page_size]u8 = @splat(0);
+        var in_page: usize = 0;
+        var i: u32 = 0;
+        while (i < n) : (i += 1) {
+            const elem = fillElem(ctx, i);
+            var bytes: []const u8 = std.mem.asBytes(&elem);
+            while (bytes.len != 0) {
+                const take = @min(bytes.len, page_size - in_page);
+                @memcpy(page[in_page..][0..take], bytes[0..take]);
+                in_page += take;
+                bytes = bytes[take..];
+                if (in_page == page_size) {
+                    if (isAllZero(&page)) {
+                        if (run_len != 0) {
+                            try sw.seekTo(start + run_start_off);
+                            try sw.writeAllRaw(run_buf[0..run_len]);
+                            run_len = 0;
+                        }
+                    } else {
+                        if (run_len == 0) run_start_off = page_off;
+                        @memcpy(run_buf[run_len..][0..page_size], &page);
+                        run_len += page_size;
+                        if (run_len == run_buf.len) {
+                            try sw.seekTo(start + run_start_off);
+                            try sw.writeAllRaw(run_buf[0..run_len]);
+                            run_len = 0;
+                        }
+                    }
+                    @memset(&page, 0);
+                    page_off += page_size;
+                    in_page = 0;
+                }
             }
         }
-    }
-    if (in_page != 0) {
-        if (!isAllZero(&page)) {
-            try sw.seekTo(start + page_off);
-            try sw.writeAllRaw(&page);
+        if (in_page != 0) {
+            if (isAllZero(&page)) {
+                if (run_len != 0) {
+                    try sw.seekTo(start + run_start_off);
+                    try sw.writeAllRaw(run_buf[0..run_len]);
+                    run_len = 0;
+                }
+            } else {
+                if (run_len == 0) run_start_off = page_off;
+                @memcpy(run_buf[run_len..][0..page_size], &page);
+                run_len += page_size;
+            }
+            page_off += page_size;
         }
-        page_off += page_size;
+    }
+    if (run_len != 0) {
+        try sw.seekTo(start + run_start_off);
+        try sw.writeAllRaw(run_buf[0..run_len]);
     }
     try sw.seekTo(start + page_off);
     return start;
@@ -1122,6 +1261,8 @@ fn writeIncremental(
     const a = heap.allocator;
     const objects = if (n > 0) @as([*]const Object, @ptrCast(heap.objects.get(0)))[0..n] else &[_]Object{};
 
+    const prof = profEnabled();
+    const t_i0 = if (prof) nowNs() else 0;
     var live_thunks = try std.DynamicBitSetUnmanaged.initEmpty(a, n);
     defer live_thunks.deinit(a);
     var total_edges: u64 = 0;
@@ -1131,6 +1272,7 @@ fn writeIncremental(
             total_edges += inc.edge_refs[i].len;
         }
     }
+    const t_i1 = if (prof) nowNs() else 0;
     if (total_edges > std.math.maxInt(u32)) return error.Unpersistable;
     const total_edges_u32: u32 = @intCast(total_edges);
 
@@ -1150,28 +1292,31 @@ fn writeIncremental(
     };
     const gctx: GenCtx = .{ .inc = inc, .free = free, .live_thunks = &live_thunks, .objects = objects };
 
+    const run_buf = try a.alignedAlloc(u8, .fromByteUnits(page_size), 64 * page_size);
+    defer a.free(run_buf);
+
     try meta.u32_(n);
-    const fp_off = try writeSparseGenerated(sw, u64, n, gctx, struct {
+    const fp_off = try writeSparseGenerated(sw, run_buf, u64, n, gctx, struct {
         fn f(ctx: GenCtx, i: u32) u64 {
             return if (ctx.live_thunks.isSet(i)) ctx.inc.footprints[i] else 0;
         }
     }.f);
-    const names_off = try writeSparseGenerated(sw, u64, n, gctx, struct {
+    const names_off = try writeSparseGenerated(sw, run_buf, u64, n, gctx, struct {
         fn f(ctx: GenCtx, i: u32) u64 {
             return if (!ctx.free.isSet(i)) ctx.inc.names[i] else 0;
         }
     }.f);
-    const sigs_off = try writeSparseGenerated(sw, u64, n, gctx, struct {
+    const sigs_off = try writeSparseGenerated(sw, run_buf, u64, n, gctx, struct {
         fn f(ctx: GenCtx, i: u32) u64 {
             return if (!ctx.free.isSet(i)) ctx.inc.sigs[i] else 0;
         }
     }.f);
-    const levels_off = try writeSparseGenerated(sw, u32, n, gctx, struct {
+    const levels_off = try writeSparseGenerated(sw, run_buf, u32, n, gctx, struct {
         fn f(ctx: GenCtx, i: u32) u32 {
             return if (ctx.live_thunks.isSet(i)) ctx.inc.levels[i] else 0;
         }
     }.f);
-    const saved_off = try writeSparseGenerated(sw, inc_rt.Saved, n, gctx, struct {
+    const saved_off = try writeSparseGenerated(sw, run_buf, inc_rt.Saved, n, gctx, struct {
         fn f(ctx: GenCtx, i: u32) inc_rt.Saved {
             if (!ctx.live_thunks.isSet(i) or !ctx.inc.saved[i].valid) {
                 var zero: inc_rt.Saved = undefined;
@@ -1191,7 +1336,7 @@ fn writeIncremental(
     };
     var edge_at: u32 = 0;
     const erctx: EdgeRefCtx = .{ .inc = inc, .live_thunks = &live_thunks, .edges_base = edges_base, .at = &edge_at };
-    const edge_refs_off = try writeSparseGenerated(sw, inc_rt.EdgeRef, n, erctx, struct {
+    const edge_refs_off = try writeSparseGenerated(sw, run_buf, inc_rt.EdgeRef, n, erctx, struct {
         fn f(ctx: EdgeRefCtx, i: u32) inc_rt.EdgeRef {
             if (!ctx.live_thunks.isSet(i)) return .{};
             const len = ctx.inc.edge_refs[i].len;
@@ -1203,6 +1348,7 @@ fn writeIncremental(
     }.f);
     std.debug.assert(edge_at == total_edges_u32);
 
+    const t_i2 = if (prof) nowNs() else 0;
     // Flattened re-encoded dependency edges into one contiguous page-aligned section.
     var edges_off: u64 = 0;
     if (total_edges_u32 > 0) {
@@ -1227,15 +1373,28 @@ fn writeIncremental(
         if (out_len != 0) try sw.writeAllRaw(std.mem.sliceAsBytes(out_buf[0..out_len]));
         try sw.alignPage();
     }
+    const t_i3 = if (prof) nowNs() else 0;
 
     // Pre-built memo and string indices over live `[0, n)` objects (skipping `free`).
-    var indexes = try inc_rt.buildIndexes(inc.names[0..n], inc.sigs[0..n], free);
-    defer {
-        indexes.memo.deinit();
-        indexes.strings.deinit();
-    }
-    const memo_off = try sw.writeSparseSlice(std.atomic.Value(u64), indexes.memo.slots);
-    const strings_off = try sw.writeSparseSlice(std.atomic.Value(u64), indexes.strings.slots);
+    // When no GC ran since the index was built/loaded and all newly created
+    // objects fit under the 70% load cap, incrementally upsert them in place
+    // instead of rebuilding the full table from scratch.
+    const gc_collections = heap.collection.report.collections.load(.monotonic);
+    const synced_memo = inc.syncMemoForSave(n, gc_collections);
+    var built_indexes: ?inc_rt.IndexPair = if (synced_memo)
+        null
+    else
+        try inc_rt.buildIndexes(inc.names[0..n], inc.sigs[0..n], free);
+    defer if (built_indexes) |*bi| {
+        bi.memo.deinit();
+        bi.strings.deinit();
+    };
+    const memo_index: *const inc_rt.Index = if (built_indexes) |*bi| &bi.memo else &inc.memo;
+    const strings_index: *const inc_rt.Index = if (built_indexes) |*bi| &bi.strings else &inc.strings;
+    const t_i4 = if (prof) nowNs() else 0;
+    const memo_off = try sw.writeSparseSlice(std.atomic.Value(u64), memo_index.slots);
+    const strings_off = try sw.writeSparseSlice(std.atomic.Value(u64), strings_index.slots);
+    const t_i5 = if (prof) nowNs() else 0;
 
     // Pre-built reverse dependency graph for the reloaded heap (all gen=0).
     const entry_edges = try a.alloc([]const inc_rt.Edge, imports.by_index.items.len);
@@ -1247,8 +1406,19 @@ fn writeIncremental(
     }
     var save_rev = try inc_rt.Reverse.build(a, inc, n, entry_edges, @intCast(inputs.count()), false, &live_thunks);
     defer save_rev.deinit(a);
+    const t_i6 = if (prof) nowNs() else 0;
     const rev_offsets_off = try sw.writeSlice(u32, save_rev.offsets);
     const rev_sources_off = try sw.writeSlice(u32, save_rev.sources);
+    const t_i7 = if (prof) nowNs() else 0;
+    if (prof) std.debug.print("inc-prof   save.inc breakdown: live={d:.1}ms dense6={d:.1}ms edges={d:.1}ms buildIdx={d:.1}ms writeIdx={d:.1}ms buildRev={d:.1}ms writeRev={d:.1}ms\n", .{
+        ms(t_i1 - t_i0),
+        ms(t_i2 - t_i1),
+        ms(t_i3 - t_i2),
+        ms(t_i4 - t_i3),
+        ms(t_i5 - t_i4),
+        ms(t_i6 - t_i5),
+        ms(t_i7 - t_i6),
+    });
 
     try meta.u64_(fp_off);
     try meta.u64_(names_off);
@@ -1259,11 +1429,11 @@ fn writeIncremental(
     try meta.u32_(edges_seg);
     try meta.u32_(total_edges_u32);
     try meta.u64_(edges_off);
-    try meta.u64_(indexes.memo.slots.len);
-    try meta.u64_(indexes.memo.count);
+    try meta.u64_(memo_index.slots.len);
+    try meta.u64_(memo_index.count);
     try meta.u64_(memo_off);
-    try meta.u64_(indexes.strings.slots.len);
-    try meta.u64_(indexes.strings.count);
+    try meta.u64_(strings_index.slots.len);
+    try meta.u64_(strings_index.count);
     try meta.u64_(strings_off);
     try meta.u32_(save_rev.thunks);
     try meta.u32_(save_rev.entries);
