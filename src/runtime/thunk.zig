@@ -66,7 +66,7 @@ inline fn nowCreatedTsc() CreatedTsc {
     return timebase.read();
 }
 
-pub const BytecodeThunk = struct {
+pub const BytecodeThunk = extern struct {
     chunk_id: ChunkId,
     upvalue_count: u32,
     storage: Storage,
@@ -83,30 +83,38 @@ pub const BytecodeThunk = struct {
         len: u32,
     };
 
-    const Spilled = struct {
-        ptr: [*]const Value,
+    const Spilled = extern struct {
         segment: u32,
         offset: u32,
     };
 
-    const Storage = union {
+    const Storage = extern union {
         inline_vals: [inline_capacity]Value,
         spilled: Spilled,
     };
+
+    comptime {
+        std.debug.assert(@offsetOf(BytecodeThunk, "chunk_id") == 0);
+        std.debug.assert(@sizeOf(BytecodeThunk) == 24);
+    }
 
     /// The captured upvalues. For inline storage the returned slice
     /// points into `self`, so this MUST be called through a stable
     /// pointer to the thunk (the heap's append-only store gives stable
     /// addresses) — never on a by-value copy of the thunk.
-    pub fn upvalues(self: *const BytecodeThunk) []const Value {
+    pub inline fn upvalues(self: *const BytecodeThunk, values: anytype) []const Value {
         if (self.upvalue_count <= inline_capacity) return self.storage.inline_vals[0..self.upvalue_count];
-        return self.storage.spilled.ptr[0..self.upvalue_count];
+        return values.slice(.{
+            .segment = self.storage.spilled.segment,
+            .offset = self.storage.spilled.offset,
+            .len = self.upvalue_count,
+        });
     }
 
-    /// Re-point spilled captures at their range's current address (a heap
-    /// image reloaded into a fresh process maps segments elsewhere).
-    pub fn relocateSpill(self: *BytecodeThunk, ptr: [*]const Value) void {
-        if (self.upvalue_count > inline_capacity) self.storage.spilled.ptr = ptr;
+    /// Inline-only capture slice (null when spilled).
+    pub inline fn inlineUpvalues(self: *const BytecodeThunk) ?[]const Value {
+        if (self.upvalue_count > inline_capacity) return null;
+        return self.storage.inline_vals[0..self.upvalue_count];
     }
 
     pub fn spillRange(self: *const BytecodeThunk) ?SpillRange {
@@ -130,34 +138,37 @@ pub const BytecodeThunk = struct {
 ///
 /// Mirrors `BytecodeThunk`'s inline/spilled storage to keep both target arms
 /// the same size.
-pub const DeferredThunk = struct {
+pub const DeferredThunk = extern struct {
     deferred_id: u32,
     env_count: u32,
     storage: Storage,
 
     pub const inline_capacity: u32 = BytecodeThunk.inline_capacity;
 
-    const Spilled = struct {
-        ptr: [*]const Value,
+    const Spilled = extern struct {
         segment: u32,
         offset: u32,
     };
 
-    const Storage = union {
+    const Storage = extern union {
         inline_vals: [inline_capacity]Value,
         spilled: Spilled,
     };
 
-    /// The captured environment (the enclosing-scope snapshot). Same
-    /// stable-pointer contract as `BytecodeThunk.upvalues`.
-    pub fn env(self: *const DeferredThunk) []const Value {
-        if (self.env_count <= inline_capacity) return self.storage.inline_vals[0..self.env_count];
-        return self.storage.spilled.ptr[0..self.env_count];
+    comptime {
+        std.debug.assert(@offsetOf(DeferredThunk, "deferred_id") == 0);
+        std.debug.assert(@sizeOf(DeferredThunk) == 24);
     }
 
-    /// See `BytecodeThunk.relocateSpill`.
-    pub fn relocateSpill(self: *DeferredThunk, ptr: [*]const Value) void {
-        if (self.env_count > inline_capacity) self.storage.spilled.ptr = ptr;
+    /// The captured environment (the enclosing-scope snapshot). Same
+    /// stable-pointer contract as `BytecodeThunk.upvalues`.
+    pub inline fn env(self: *const DeferredThunk, values: anytype) []const Value {
+        if (self.env_count <= inline_capacity) return self.storage.inline_vals[0..self.env_count];
+        return values.slice(.{
+            .segment = self.storage.spilled.segment,
+            .offset = self.storage.spilled.offset,
+            .len = self.env_count,
+        });
     }
 
     pub fn spillRange(self: *const DeferredThunk) ?BytecodeThunk.SpillRange {
@@ -277,12 +288,12 @@ pub const Thunk = struct {
         } } });
     }
 
-    pub fn initBytecodeSpilled(chunk_id: ChunkId, upvalues: []const Value, segment: u32, offset: u32) Thunk {
-        std.debug.assert(upvalues.len > BytecodeThunk.inline_capacity);
+    pub fn initBytecodeSpilled(chunk_id: ChunkId, upvalue_count: u32, segment: u32, offset: u32) Thunk {
+        std.debug.assert(upvalue_count > BytecodeThunk.inline_capacity);
         return initWithFuture(Future.init(), .bytecode, .{ .target = .{ .bytecode = .{
             .chunk_id = chunk_id,
-            .upvalue_count = @intCast(upvalues.len),
-            .storage = .{ .spilled = .{ .ptr = upvalues.ptr, .segment = segment, .offset = offset } },
+            .upvalue_count = upvalue_count,
+            .storage = .{ .spilled = .{ .segment = segment, .offset = offset } },
         } } });
     }
 
@@ -301,12 +312,12 @@ pub const Thunk = struct {
         } } });
     }
 
-    pub fn initDeferredSpilled(deferred_id: u32, env: []const Value, segment: u32, offset: u32) Thunk {
-        std.debug.assert(env.len > DeferredThunk.inline_capacity);
+    pub fn initDeferredSpilled(deferred_id: u32, env_count: u32, segment: u32, offset: u32) Thunk {
+        std.debug.assert(env_count > DeferredThunk.inline_capacity);
         return initWithFuture(Future.init(), .deferred, .{ .target = .{ .deferred = .{
             .deferred_id = deferred_id,
-            .env_count = @intCast(env.len),
-            .storage = .{ .spilled = .{ .ptr = env.ptr, .segment = segment, .offset = offset } },
+            .env_count = env_count,
+            .storage = .{ .spilled = .{ .segment = segment, .offset = offset } },
         } } });
     }
 

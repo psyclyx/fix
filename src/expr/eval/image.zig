@@ -9,8 +9,9 @@
 //! order, chunks and deferred bodies re-register in id order, store slots are
 //! refilled segment by segment — so heap values need no remapping. Each
 //! reproduction is checked; any mismatch abandons the image and the engine
-//! evaluates from scratch. The only raw pointers in heap objects (spilled
-//! capture slices) are re-pointed after the stores are filled.
+//! evaluates from scratch. Heap objects carry no raw pointers (spilled
+//! capture slices reference `(segment, offset)` in the value store), so
+//! loaded stores need no pointer relocation.
 //!
 //! Loading is followed by an ordinary revision: inputs are re-checked
 //! against the host and whatever read a changed one is re-armed, so a stale
@@ -124,7 +125,7 @@ const BlockHasher = struct {
         return combineBlockHashes(self.hashes.items);
     }
 };
-const format_version: u32 = 9;
+const format_version: u32 = 10;
 
 pub const Error = error{ ImageMismatch, ImageCorrupt, Unpersistable, UnpersistableSettledThunk, UnpersistableDeferredBody, UnpersistableName, UnpersistableChunk } || std.mem.Allocator.Error;
 
@@ -1181,8 +1182,6 @@ fn readAll(engine: *Engine, in: *In) !void {
         std.debug.print("inc-prof load.runCopies: {d:.1} ms ({d:.2} MB, {d} spans)\n", .{ ms(t - t_prev), @as(f64, @floatFromInt(copy_bytes)) / (1024.0 * 1024.0), copies.items.len });
         t_prev = t;
     }
-    try fixSpills(&engine.heap);
-    mark(prof, "fixSpills", in.at, &at_prev, &t_prev);
     try finishIncremental(&engine.heap, &loaded);
     mark(prof, "finishInc", in.at, &at_prev, &t_prev);
     try readImports(in, engine);
@@ -1394,42 +1393,6 @@ fn readHeap(in: *In, heap: *ObjectHeap) !void {
     heap.collection.alloc_since_gc.store(try in.u64_(), .monotonic);
 }
 
-/// Spilled captures hold a raw pointer into the value store; re-point every
-/// one at the reloaded store (payload targets of unsettled thunks here,
-/// retained targets in `readIncremental`).
-fn fixSpills(heap: *ObjectHeap) !void {
-    var free = try heap.freeObjectBits(heap.allocator);
-    defer free.deinit(heap.allocator);
-    const Fix = struct {
-        heap: *ObjectHeap,
-        free: *const std.DynamicBitSetUnmanaged,
-        fn run(ctx: *const @This(), lo: u32, hi: u32) void {
-            var id = lo;
-            while (id < hi) : (id += 1) {
-                if (ctx.free.isSet(id)) continue;
-                const object = ctx.heap.objects.getMut(id);
-                if (object.* != .thunk) continue;
-                const t = &object.thunk;
-                const raw = t.future.state.load(.monotonic);
-                if (raw == future_mod.poisoned_state) continue;
-                const state = future_mod.stateFieldRaw(raw);
-                if (state != @intFromEnum(future_mod.FutureState.unresolved) and state != @intFromEnum(future_mod.FutureState.evaluating)) continue;
-                relocateTarget(ctx.heap, t.targetKind(), &t.payload.target);
-            }
-        }
-    };
-    const fix: Fix = .{ .heap = heap, .free = &free };
-    runtime.incremental.parallelRanges(heap.objects.count(), &fix, Fix.run);
-}
-
-fn relocateTarget(heap: *ObjectHeap, kind: thunk_mod.TargetKind, target: *thunk_mod.ThunkTarget) void {
-    switch (kind) {
-        .bytecode => if (target.bytecode.spillRange()) |r| target.bytecode.relocateSpill(heap.values.slice(.{ .segment = r.segment, .offset = r.offset, .len = r.len }).ptr),
-        .deferred => if (target.deferred.spillRange()) |r| target.deferred.relocateSpill(heap.values.slice(.{ .segment = r.segment, .offset = r.offset, .len = r.len }).ptr),
-        else => {},
-    }
-}
-
 /// The incremental tables' dense arrays are copied in with the heap's
 /// (`runCopies`); what depends on loaded objects waits for `finishIncremental`.
 const LoadedIncremental = struct {
@@ -1513,7 +1476,6 @@ fn finishIncremental(heap: *ObjectHeap, loaded: *LoadedIncremental) !void {
                 @memcpy(std.mem.asBytes(&target), ctx.loaded.retained_targets[@as(usize, k) * @sizeOf(thunk_mod.ThunkTarget) ..][0..@sizeOf(thunk_mod.ThunkTarget)]);
                 tables.saved[id] = .{ .target = target, .valid = true };
                 tables.saved[id].checkKind(ctx.heap.objects.get(id).thunk.targetKind());
-                relocateTarget(ctx.heap, ctx.heap.objects.get(id).thunk.targetKind(), &tables.saved[id].target);
             }
         }
     };

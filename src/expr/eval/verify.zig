@@ -1121,7 +1121,7 @@ pub const Pass = struct {
         const tb = self.targetOf(idb, b) orelse return false;
         return switch (a.targetKind()) {
             .bytecode => ta.bytecode.chunk_id == tb.bytecode.chunk_id and
-                try self.pushSlices(ta.bytecode.upvalues(), tb.bytecode.upvalues()),
+                try self.pushSlices(ta.bytecode.upvalues(&self.engine.heap.values), tb.bytecode.upvalues(&self.engine.heap.values)),
             .closure => self.pushPair(&ta.closure, &tb.closure),
             .pass_through => self.pushPair(&ta.pass_through, &tb.pass_through),
             .attr_access => ta.attr_access.name == tb.attr_access.name and
@@ -1130,7 +1130,7 @@ pub const Pass = struct {
                 const da = &ta.deferred;
                 const db = &tb.deferred;
                 if (!self.sameDeferred(da.deferred_id, db.deferred_id)) break :blk false;
-                break :blk try self.pushSlices(da.env(), db.env());
+                break :blk try self.pushSlices(da.env(&self.engine.heap.values), db.env(&self.engine.heap.values));
             },
         };
     }

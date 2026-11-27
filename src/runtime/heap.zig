@@ -1318,8 +1318,8 @@ pub const ObjectHeap = struct {
             .closure => self.gcRecordEdge(id, target.closure),
             .pass_through => self.gcRecordEdge(id, target.pass_through),
             .attr_access => self.gcRecordEdge(id, target.attr_access.base),
-            .bytecode => for (target.bytecode.upvalues()) |v| self.gcRecordEdge(id, v),
-            .deferred => for (target.deferred.env()) |v| self.gcRecordEdge(id, v),
+            .bytecode => for (target.bytecode.upvalues(&self.values)) |v| self.gcRecordEdge(id, v),
+            .deferred => for (target.deferred.env(&self.values)) |v| self.gcRecordEdge(id, v),
         }
     }
 
@@ -3506,7 +3506,7 @@ pub const ObjectHeap = struct {
         const pending = try self.beginObjectSlot();
         errdefer self.abortObjectSlot(pending);
         const range = try self.appendValues(upvalues);
-        return self.commitObjectSlot(pending, .{ .thunk = Thunk.initBytecodeSpilled(chunk_id, self.values.slice(range), range.segment, range.offset) });
+        return self.commitObjectSlot(pending, .{ .thunk = Thunk.initBytecodeSpilled(chunk_id, @intCast(upvalues.len), range.segment, range.offset) });
     }
 
     /// `addBytecodeThunk` under incremental evaluation: named, reused, or
@@ -3527,7 +3527,7 @@ pub const ObjectHeap = struct {
             return self.noteNamedThunk(try self.add(.{ .thunk = t }), name, sig);
         }
         const range = try self.appendValues(upvalues);
-        const t = Thunk.initBytecodeSpilled(chunk_id, self.values.slice(range), range.segment, range.offset);
+        const t = Thunk.initBytecodeSpilled(chunk_id, @intCast(upvalues.len), range.segment, range.offset);
         if (update) |id| if (self.installUpdate(id, t, sig)) return id;
         const pending = try self.beginObjectSlot();
         return self.noteNamedThunk(self.commitObjectSlot(pending, .{ .thunk = t }), name, sig);
@@ -3542,7 +3542,7 @@ pub const ObjectHeap = struct {
             const pending = try self.beginObjectSlot();
             errdefer self.abortObjectSlot(pending);
             const range = try self.appendValues(env);
-            return self.commitObjectSlot(pending, .{ .thunk = Thunk.initDeferredSpilled(deferred_id, self.values.slice(range), range.segment, range.offset) });
+            return self.commitObjectSlot(pending, .{ .thunk = Thunk.initDeferredSpilled(deferred_id, @intCast(env.len), range.segment, range.offset) });
         }
         var name: u64 = 0;
         var sig: u64 = 0;
@@ -3558,7 +3558,7 @@ pub const ObjectHeap = struct {
             return self.noteNamedThunk(try self.add(.{ .thunk = t }), name, sig);
         }
         const range = try self.appendValues(env);
-        const t = Thunk.initDeferredSpilled(deferred_id, self.values.slice(range), range.segment, range.offset);
+        const t = Thunk.initDeferredSpilled(deferred_id, @intCast(env.len), range.segment, range.offset);
         if (update) |id| if (self.installUpdate(id, t, sig)) return id;
         const pending = try self.beginObjectSlot();
         return self.noteNamedThunk(self.commitObjectSlot(pending, .{ .thunk = t }), name, sig);
@@ -3592,7 +3592,7 @@ pub const ObjectHeap = struct {
         if (self.incremental == null) {
             if (upvalues.len <= BytecodeThunk.inline_capacity)
                 return self.commitObjectSlot(pending.object, .{ .thunk = Thunk.initBytecode(pending.chunk_id, upvalues) });
-            return self.commitObjectSlot(pending.object, .{ .thunk = Thunk.initBytecodeSpilled(pending.chunk_id, upvalues, pending.range.segment, pending.range.offset) });
+            return self.commitObjectSlot(pending.object, .{ .thunk = Thunk.initBytecodeSpilled(pending.chunk_id, @intCast(upvalues.len), pending.range.segment, pending.range.offset) });
         }
         var name: u64 = 0;
         var sig: u64 = 0;
@@ -3608,7 +3608,7 @@ pub const ObjectHeap = struct {
         const t = if (upvalues.len <= BytecodeThunk.inline_capacity)
             Thunk.initBytecode(pending.chunk_id, upvalues)
         else
-            Thunk.initBytecodeSpilled(pending.chunk_id, upvalues, pending.range.segment, pending.range.offset);
+            Thunk.initBytecodeSpilled(pending.chunk_id, @intCast(upvalues.len), pending.range.segment, pending.range.offset);
         if (update) |id| if (self.installUpdate(id, t, sig)) {
             self.abortObjectSlot(pending.object);
             return id;

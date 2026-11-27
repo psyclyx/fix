@@ -123,16 +123,17 @@ pub fn StableSegments(comptime T: type, comptime params_in: anytype, comptime Vm
             return .{ .segment = chunk.segment, .offset = chunk.offset, .len = len };
         }
 
-        /// Cursor packs (segment_index, used_in_segment) into one u64 so we can
-        /// load it atomically. The writer mutex is the only mutator, so this
-        /// could be plain u64; the atomic wrapper exists so opportunistic
-        /// readers (e.g. `count()`) don't tear.
-        cursor: std.atomic.Value(u64) = .init(0),
-        segments: [segment_count]std.atomic.Value(?[*]T) = blk: {
+        /// Read-hot segment pointer table, isolated onto its own cache lines so
+        /// TLAB refills mutating `cursor` / `write_mu` do not bounce readers
+        /// across cores.
+        segments: [segment_count]std.atomic.Value(?[*]T) align(std.atomic.cache_line) = blk: {
             var arr: [segment_count]std.atomic.Value(?[*]T) = undefined;
             for (&arr) |*s| s.* = .init(null);
             break :blk arr;
         },
+        /// Cursor packs (segment_index, used_in_segment) into one u64 so we can
+        /// load it atomically. Placed on its own cache line away from `segments`.
+        cursor: std.atomic.Value(u64) align(std.atomic.cache_line) = .init(0),
         // Parking, not spinning: since the TLAB round (c900176c) every
         // high-volume store reserves through per-thread TLABs, leaving
         // `write_mu` as the refill/cold lock — but refills do allocator and
@@ -700,11 +701,12 @@ pub fn FlatStore(comptime T: type, comptime params_in: anytype, comptime Vma: ty
             len: u32,
         };
 
-        /// Base of the mmap-reserved region. Immutable after `init`.
-        base: [*]T,
+        /// Base of the mmap-reserved region. Immutable after `init`; isolated
+        /// from `cursor` / `write_mu` so TLAB refills never bounce `get()`.
+        base: [*]T align(std.atomic.cache_line),
         /// Next free slot. Bumped under `write_mu`; loaded atomically by
         /// `count()` so an opportunistic reader doesn't tear.
-        cursor: std.atomic.Value(u32),
+        cursor: std.atomic.Value(u32) align(std.atomic.cache_line),
         write_mu: BlockingMutex,
         huge_policy: ?*hugetlb.Policy,
         /// Hugetlb prefix frontier: bytes `[0, huge_frontier)` of the

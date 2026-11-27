@@ -143,7 +143,7 @@ fn walkTarget(
             try sink.chunk(bytecode.chunk_id);
             try sink.capturedValues(
                 heap,
-                bytecode.upvalues(),
+                bytecode.upvalues(&heap.values),
                 bytecode.upvalue_count > thunk_mod.BytecodeThunk.inline_capacity,
             );
         },
@@ -151,7 +151,7 @@ fn walkTarget(
             const deferred = &target.deferred;
             try sink.capturedValues(
                 heap,
-                deferred.env(),
+                deferred.env(&heap.values),
                 deferred.env_count > thunk_mod.DeferredThunk.inline_capacity,
             );
         },
