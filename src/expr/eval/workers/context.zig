@@ -68,6 +68,17 @@ pub const ExecutionContext = struct {
     /// the same reason as `tryeval_depth`: a nested import VM continues its
     /// caller's walk.
     coerce_depth: u32 = 0,
+    /// Incremental evaluation: the footprint of the computation currently
+    /// running on this fiber (runtime/incremental.zig). Fiber state so nested
+    /// import VMs and migrated resumes keep accumulating into one place;
+    /// `Worker.runFiber` points the heap's per-thread accumulator here.
+    inc_fp: u64 = 0,
+    /// Dependency edges of the computations running on this fiber (a LIFO
+    /// stack of frames; see vm/force.zig `IncFrame`).
+    inc_edges: std.ArrayListUnmanaged(u64) = .empty,
+    /// The running computation's nominal-reuse naming state (runtime/
+    /// incremental.zig `Naming`); thunk bodies and imports scope it.
+    inc_naming: @import("runtime").incremental.Naming = .{},
     /// Head of the in-progress `builtins.scopedImport` path chain. Unlike an
     /// OS-thread-local, this travels with the fiber when work stealing resumes
     /// it on another worker. Frames themselves live on the suspended fiber's
@@ -121,6 +132,9 @@ pub const ExecutionContext = struct {
         std.debug.assert(self.coerce_depth == 0);
         self.pending_failure = null;
         self.error_trace = null;
+        self.inc_fp = 0;
+        self.inc_edges.clearRetainingCapacity();
+        self.inc_naming = .{};
         self.is_demand = false;
         self.parallel_demand = false;
     }

@@ -154,6 +154,13 @@ pub const Options = struct {
     /// on evaluation errors). Forces single-worker, speculation-free evaluation
     /// so the pause point is deterministic.
     debugger: bool = false,
+    /// `fix eval --watch`: after evaluating, keep the engine alive and
+    /// re-evaluate incrementally whenever an input it read changes.
+    watch: bool = false,
+    /// `fix eval --incremental`: resume from the heap image an earlier run of
+    /// the same evaluation saved, redoing only what read a changed file, and
+    /// save the result for the next run.
+    incremental: bool = false,
     /// `fix build --no-link`/`--no-out-link`: skip creating the result symlink.
     no_link: bool = false,
     /// `fix build --dry-run`: evaluate and instantiate, then report the daemon's
@@ -359,6 +366,8 @@ pub const Opt = enum {
     show_trace,
     no_show_trace,
     debugger,
+    watch,
+    incremental,
     color,
     no_color,
     progress,
@@ -532,6 +541,8 @@ const specs = [_]Spec{
     .{ .id = .stats, .long = "--stats", .help = "print evaluator or bytecode corpus statistics", .show_in = stats_cmds },
     .{ .id = .show_trace, .long = "--show-trace", .help = "show full evaluation traces on error", .show_in = eval_cmds },
     .{ .id = .no_show_trace, .long = "--no-show-trace", .help = "truncate long evaluation traces on error (default)", .show_in = eval_cmds },
+    .{ .id = .incremental, .long = "--incremental", .help = "resume from the heap image a previous run of this same\nevaluation saved, redoing only work that read a changed\nfile; save the new state for the next run", .show_in = &[_]Cmd{.eval} },
+    .{ .id = .watch, .long = "--watch", .help = "keep running: re-evaluate incrementally whenever a file the\nevaluation read changes (only affected work is redone)", .show_in = &[_]Cmd{.eval} },
     .{ .id = .debugger, .long = "--debugger", .help = "pause into an interactive debugger at builtins.break\n(forces --workers=1)", .show_in = &[_]Cmd{ .eval, .repl } },
     .{ .id = .color, .long = "--color", .arg = .opt, .metavar = "WHEN", .help = "color diagnostics: auto, always, never", .default_value = "auto", .complete = .{ .color, .none }, .words = presentation.when_words },
     .{ .id = .no_color, .long = "--no-color", .help = "disable color diagnostics" },

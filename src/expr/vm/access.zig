@@ -173,12 +173,16 @@ fn maybeSiblingSweep(self: *VM, obj_id: types.ObjectId, member: Value) void {
 /// entries (token match) are roots. Mark every registered worker's entries at
 /// the stop-the-world point.
 pub fn gcMarkAttrCache(tr: *gc.Tracer, heap: *const heap_mod.ObjectHeap) void {
-    for (thread_caches.registered()) |maybe| {
-        const caches = maybe orelse continue;
-        for (&caches.attr_cache) |*slot| {
-            if (slot.heap_token == heap.token) tr.markValue(heap, slot.value);
+    const Ctx = struct {
+        tr: *gc.Tracer,
+        heap: *const heap_mod.ObjectHeap,
+        fn visit(ctx: @This(), caches: *thread_caches.Caches) void {
+            for (&caches.attr_cache) |*slot| {
+                if (slot.heap_token == ctx.heap.token) ctx.tr.markValue(ctx.heap, slot.value);
+            }
         }
-    }
+    };
+    thread_caches.forEachRegistered(Ctx{ .tr = tr, .heap = heap }, Ctx.visit);
 }
 
 inline fn attrCacheIndex(obj_id: types.ObjectId, name_id: InternId) usize {

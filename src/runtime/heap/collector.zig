@@ -17,6 +17,7 @@ const Value = @import("../value.zig").Value;
 
 const gc_debug = heap_mod.gc_debug;
 const future_mod = @import("../future.zig");
+const thunk_mod = @import("../thunk.zig");
 
 /// Detector: stamp a swept thunk's future state with the poison sentinel.
 /// The alloc-bitmap assert (`gcAssertLive`) only fires on id-based reads;
@@ -105,6 +106,21 @@ const RangeBatch = struct {
     }
 };
 
+/// A resolved thunk retained for incremental re-arming still owns its target's
+/// capture range (runtime/incremental.zig); release the retention with it.
+fn retainedSpillRange(heap: *ObjectHeap, id: ObjectId, t: *const thunk_mod.Thunk) ?thunk_mod.BytecodeThunk.SpillRange {
+    const inc = heap.incremental orelse return null;
+    const saved = &inc.saved[id];
+    if (!saved.valid) return null;
+    saved.checkKind(t.targetKind());
+    saved.valid = false;
+    return switch (t.targetKind()) {
+        .bytecode => saved.target.bytecode.spillRange(),
+        .deferred => saved.target.deferred.spillRange(),
+        else => null,
+    };
+}
+
 /// Free every filled object that `mark_bits` left unmarked. Must run at a
 /// safepoint with no concurrent allocation.
 pub fn sweep(heap: *ObjectHeap, mark_bits: []const u64) SweepStats {
@@ -125,7 +141,7 @@ pub fn sweep(heap: *ObjectHeap, mark_bits: []const u64) SweepStats {
         const is_marked = word < mark_bits.len and (mark_bits[word] & bit != 0);
         if (is_marked) continue;
         const local = &heap.worker_locals[shard];
-        freeObjectRanges(heap, &ranges, heap.objects.get(id));
+        freeObjectRanges(heap, &ranges, id);
         if (comptime gc_debug) poisonSweptObject(heap, id);
         heap.collection.alloc_bits[word] &= ~bit;
         local.gc_free_objects.append(heap.allocator, id) catch {};
@@ -178,17 +194,31 @@ pub const Pacing = struct {
     /// Print one line per collection (`FIX_GC_LOG`).
     log: bool = false,
 };
+
 /// Install the pacing policy. `limit_bytes` is the optional soft limit (0 =
 /// none). `root_always` (`FIX_GC_ROOTS=1`) keeps precise transient rooting
 /// live from evaluation start so a major can reclaim the pre-arming region
 /// too; `collection.bootstrap_end` (captured now) bounds that region below.
+/// Close the bootstrap set: everything allocated so far is never swept. The
+/// boundary must be the bootstrap objects' end, not a chunk end: allocations
+/// landing below it later would be pinned and rooted for the engine's life.
+/// When one partly used chunk is the last reserved, its cursor is that end
+/// (later fills of the chunk get ids at or above it); otherwise the partly
+/// used chunks are retired, their unfilled tails recorded as at arming.
+fn markBootstrapEnd(heap: *ObjectHeap) void {
+    heap.collection.bootstrap_end = heap.allocatedObjectsEnd() orelse blk: {
+        heap.discardObjectTLABs();
+        break :blk heap.objects.count();
+    };
+}
+
 pub fn enablePacing(heap: *ObjectHeap, limit_bytes: u64, root_always: bool) void {
     heap.collection.policy_enabled = true;
     const arm_bytes = heap.collection.pacing.arm_bytes;
     heap.collection.step_bytes = 0;
     heap.collection.limit_bytes = limit_bytes;
-    heap.collection.threshold_bytes = if (limit_bytes > 0) @min(arm_bytes, limit_bytes / 2) else arm_bytes;
-    heap.collection.bootstrap_end = heap.objects.count();
+    heap.collection.threshold_bytes.store(if (limit_bytes > 0) @min(arm_bytes, limit_bytes / 2) else arm_bytes, .monotonic);
+    markBootstrapEnd(heap);
     heap.collection.root_always = root_always;
     heap.collection.root_active = root_always;
     // Detector: with bits live from here (per-fill, gated on root tracking),
@@ -206,7 +236,7 @@ pub fn enableCollect(heap: *ObjectHeap, step_bytes: u64) void {
     heap.collection.limit_bytes = 0;
     // Validation path arms eagerly (bootstrap_end == the arming count, so the
     // pre-arming region is empty).
-    heap.collection.bootstrap_end = heap.objects.count();
+    markBootstrapEnd(heap);
     heap.collection.root_always = true;
     // Detector: presize the alloc bitmap here. `armTracking` only presizes
     // outside constrained mode, so without this the eager path would arm with
@@ -227,7 +257,7 @@ pub fn armTracking(heap: *ObjectHeap) void {
     heap.collection.collect_enabled = true;
     heap.collection.root_active = true; // arming turns rooting on (already on if constrained)
     heap.collection.track_from = heap.objects.count();
-    heap.collection.threshold_bytes = std.math.maxInt(u64);
+    heap.collection.threshold_bytes.store(std.math.maxInt(u64), .monotonic);
     // A partially used object TLAB contains reserved ids below the tracking
     // boundary. Discard it so every subsequent object enters the young-slot
     // lists; the discarded tails are recorded so the heap census keeps
@@ -296,13 +326,13 @@ fn pace(heap: *ObjectHeap) void {
     c.collect_requested.store(false, .monotonic);
     heap.gcResetAllocCounters();
     if (c.step_bytes > 0) {
-        c.alloc_trigger = c.step_bytes;
+        c.alloc_trigger.store(c.step_bytes, .monotonic);
         return;
     }
     const min_nursery_bytes = c.pacing.min_nursery_bytes;
     var nursery = @max(min_nursery_bytes, (c.old_bytes *| c.pacing.growth_percent) / 100);
     if (c.limit_bytes > 0) nursery = @min(nursery, @max(c.limit_bytes -| c.old_bytes, min_nursery_bytes / 4));
-    c.alloc_trigger = nursery;
+    c.alloc_trigger.store(nursery, .monotonic);
 }
 
 /// Called by the evaluator after every collection (after `noteMinor` /
@@ -462,7 +492,7 @@ fn sweepYoungListInto(heap: *ObjectHeap, src_ids: []const ObjectId, dst: *HeapLo
             st.promoted += 1;
         } else {
             // Detector builds retain the slot so stale reads trap reliably.
-            freeObjectRanges(heap, ranges, heap.objects.get(id));
+            freeObjectRanges(heap, ranges, id);
             if (comptime gc_debug) {
                 poisonSweptObject(heap, id);
                 if (word < heap.collection.alloc_bits.len) _ = @atomicRmw(u64, &heap.collection.alloc_bits[word], .And, ~bit, .monotonic);
@@ -551,7 +581,10 @@ pub fn verifyMarkClosed(heap: *ObjectHeap, mark_bits: []const u64) void {
 /// upvalue/env storage records its segment range and is reclaimed either here
 /// (unresolved dead thunk) or immediately after a force publishes its result.
 /// `attrs_merge`/`boxed_int` own no ranges.
-fn freeObjectRanges(heap: *ObjectHeap, ranges: *RangeBatch, obj: *const Object) void {
+fn freeObjectRanges(heap: *ObjectHeap, ranges: *RangeBatch, id: ObjectId) void {
+    const obj = heap.objects.get(id);
+    // A recycled slot must not answer to its previous occupant.
+    if (heap.incremental) |inc| inc.clearName(id);
     // Detector: poison the freed range so a dangling raw `getList`/`materializeAttrs`
     // slice (owner swept while a Zig local held the slice — the class the
     // reuse-off object-read assert can't see) traps on next access instead
@@ -604,7 +637,11 @@ fn freeObjectRanges(heap: *ObjectHeap, ranges: *RangeBatch, obj: *const Object) 
         .builtin_closure => |c| if (c.args.len > 0) ranges.add(si_values, .{ .segment = c.args.segment, .offset = c.args.offset, .len = c.args.len }),
         .partial_app => |p| if (p.args.len > 0) ranges.add(si_values, .{ .segment = p.args.segment, .offset = p.args.offset, .len = p.args.len }),
         .context_string => |c| if (c.context.len > 0) ranges.add(si_attrs, .{ .segment = c.context.segment, .offset = c.context.offset, .len = c.context.len }),
-        .thunk => |t| if (t.targetSpillRange()) |r| ranges.add(si_values, .{ .segment = r.segment, .offset = r.offset, .len = r.len }),
+        .thunk => |*t| {
+            if (t.targetSpillRange() orelse retainedSpillRange(heap, id, t)) |r|
+                ranges.add(si_values, .{ .segment = r.segment, .offset = r.offset, .len = r.len });
+            if (heap.incremental) |inc| inc.noteFreed(id);
+        },
         .heap_string => |hs| if (hs.bytes.len > 0) ranges.add(si_bytes, .{ .segment = hs.bytes.segment, .offset = hs.bytes.offset, .len = hs.bytes.len }),
         .merge_attrs, .boxed_int, .heap_string_inline => {},
     }

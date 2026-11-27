@@ -26,8 +26,47 @@ pub const FileCache = struct {
     /// Protects the hashmap structure only. Held briefly during
     /// lookup / insert, never across I/O.
     map_mu: sync.BlockingMutex = .{},
+    /// Incremental evaluation: told about every host-state read, cached or
+    /// not, so the evaluator can record what each computation depended on.
+    observer: ?Observer = null,
+    /// Contents and listings displaced by `invalidate`. Engine readers
+    /// borrow them without retaining (source text outlives the parse), so
+    /// they are freed only with the cache.
+    retired_contents: std.ArrayListUnmanaged(ImmutableBytes) = .empty,
+    retired_listings: std.ArrayListUnmanaged([]DirEntry) = .empty,
+    retired_mu: sync.BlockingMutex = .{},
 
     const max_read_bytes = 128 * 1024 * 1024;
+
+    /// What one read observed about `path`, in the cache's own semantics
+    /// (lstat existence, lstat kind, followed directory test, bytes, listing,
+    /// link target, executable bit). `null` payloads mean the read failed.
+    pub const Observation = union(enum) {
+        exists: bool,
+        kind: ?FileKind,
+        directory_following: bool,
+        contents: ?[]const u8,
+        listing: ?[]const DirEntry,
+        link: ?[]const u8,
+        executable: ?bool,
+    };
+
+    pub const Observer = struct {
+        context: *anyopaque,
+        observe: *const fn (context: *anyopaque, path: []const u8, observation: Observation) void,
+    };
+
+    inline fn note(self: *FileCache, path: []const u8, observation: Observation) void {
+        if (self.observer) |o| self.noteCanonical(o, path, observation);
+    }
+
+    fn noteCanonical(self: *FileCache, o: Observer, path: []const u8, observation: Observation) void {
+        // Report under the key the entry is cached by, so invalidation finds it.
+        if (!std.fs.path.isAbsolute(path) or !needsNormalize(path)) return o.observe(o.context, path, observation);
+        const canonical = std.fs.path.resolve(self.allocator, &.{path}) catch return o.observe(o.context, path, observation);
+        defer self.allocator.free(canonical);
+        o.observe(o.context, canonical, observation);
+    }
 
     pub const FileKind = enum {
         regular,
@@ -128,6 +167,54 @@ pub const FileCache = struct {
             self.allocator.destroy(entry);
         }
         self.entries.deinit(self.allocator);
+        for (self.retired_contents.items) |*contents| contents.release();
+        self.retired_contents.deinit(self.allocator);
+        for (self.retired_listings.items) |entries| self.freeDirEntries(entries);
+        self.retired_listings.deinit(self.allocator);
+    }
+
+    /// Forget everything cached about `path` (and its parent's listing) so the
+    /// next read goes to the host. Displaced bytes are retired, not freed:
+    /// existing borrowers keep reading what they read before.
+    pub fn invalidate(self: *FileCache, path: []const u8) void {
+        self.map_mu.lock();
+        const found = self.entries.get(path);
+        self.map_mu.unlock();
+        if (found) |entry| {
+            entry.mu.lock();
+            defer entry.mu.unlock();
+            entry.exists_known = false;
+            entry.exists = false;
+            entry.kind = null;
+            if (entry.contents) |contents| self.retire(.{ .contents = contents });
+            entry.contents = null;
+            if (entry.dir_entries) |entries| self.retire(.{ .listing = entries });
+            entry.dir_entries = null;
+        }
+        const parent_path = std.fs.path.dirname(path) orelse return;
+        self.map_mu.lock();
+        const parent = self.entries.get(parent_path);
+        self.map_mu.unlock();
+        if (parent) |entry| {
+            entry.mu.lock();
+            defer entry.mu.unlock();
+            if (entry.dir_entries) |entries| self.retire(.{ .listing = entries });
+            entry.dir_entries = null;
+        }
+    }
+
+    fn retire(self: *FileCache, displaced: union(enum) { contents: ImmutableBytes, listing: []DirEntry }) void {
+        self.retired_mu.lock();
+        defer self.retired_mu.unlock();
+        switch (displaced) {
+            .contents => |contents| self.retired_contents.append(self.allocator, contents) catch {},
+            .listing => |entries| self.retired_listings.append(self.allocator, entries) catch {},
+        }
+    }
+
+    /// The canonical key `path` is cached (and observed) under.
+    pub fn canonicalKey(self: *FileCache, path: []const u8) ![]u8 {
+        return self.canonicalPath(path);
     }
 
     pub fn setIo(self: *FileCache, io: std.Io) void {
@@ -135,6 +222,12 @@ pub const FileCache = struct {
     }
 
     pub fn pathExists(self: *FileCache, path: []const u8) !bool {
+        const result = self.pathExistsImpl(path);
+        if (result) |exists| self.note(path, .{ .exists = exists }) else |_| {}
+        return result;
+    }
+
+    fn pathExistsImpl(self: *FileCache, path: []const u8) !bool {
         const entry = try self.entryFor(path);
         entry.mu.lock();
         defer entry.mu.unlock();
@@ -162,6 +255,12 @@ pub const FileCache = struct {
     /// in `pathExists` requires a directory, and (unlike `fileType`'s lstat)
     /// must resolve a final symlink to its target.
     pub fn isDirectoryFollowing(self: *FileCache, path: []const u8) !bool {
+        const result = self.isDirectoryFollowingImpl(path);
+        if (result) |is_dir| self.note(path, .{ .directory_following = is_dir }) else |_| {}
+        return result;
+    }
+
+    fn isDirectoryFollowingImpl(self: *FileCache, path: []const u8) !bool {
         const io = self.io orelse return error.FileIoUnavailable;
         const entry = try self.entryFor(path);
         const stat = std.Io.Dir.cwd().statFile(io, entry.path, .{ .follow_symlinks = true }) catch return false;
@@ -183,6 +282,12 @@ pub const FileCache = struct {
     }
 
     pub fn readFile(self: *FileCache, path: []const u8) ![]const u8 {
+        const result = self.readFileImpl(path);
+        self.note(path, .{ .contents = result catch null });
+        return result;
+    }
+
+    fn readFileImpl(self: *FileCache, path: []const u8) ![]const u8 {
         const entry = try self.entryFor(path);
         entry.mu.lock();
         defer entry.mu.unlock();
@@ -241,6 +346,12 @@ pub const FileCache = struct {
     /// Return a retained immutable handle for a file, populating the same
     /// cache entry used by `readFile` on a cold miss.
     pub fn retainFile(self: *FileCache, path: []const u8) !ImmutableBytes {
+        const result = self.retainFileImpl(path);
+        self.note(path, .{ .contents = if (result) |handle| handle.bytes() else |_| null });
+        return result;
+    }
+
+    fn retainFileImpl(self: *FileCache, path: []const u8) !ImmutableBytes {
         const entry = try self.entryFor(path);
         entry.mu.lock();
         defer entry.mu.unlock();
@@ -282,6 +393,12 @@ pub const FileCache = struct {
     }
 
     pub fn fileType(self: *FileCache, path: []const u8) !FileKind {
+        const result = self.fileTypeImpl(path);
+        self.note(path, .{ .kind = result catch null });
+        return result;
+    }
+
+    fn fileTypeImpl(self: *FileCache, path: []const u8) !FileKind {
         const entry = try self.entryFor(path);
         entry.mu.lock();
         defer entry.mu.unlock();
@@ -307,6 +424,12 @@ pub const FileCache = struct {
     /// this does not take the per-entry mutex or memoize on the `Entry`; it
     /// stats the file fresh on every call.
     pub fn isExecutable(self: *FileCache, path: []const u8) !bool {
+        const result = self.isExecutableImpl(path);
+        self.note(path, .{ .executable = result catch null });
+        return result;
+    }
+
+    fn isExecutableImpl(self: *FileCache, path: []const u8) !bool {
         const entry = try self.entryFor(path);
         const io = self.io orelse return error.FileIoUnavailable;
         const stat = try std.Io.Dir.cwd().statFile(io, entry.path, .{ .follow_symlinks = false });
@@ -318,6 +441,12 @@ pub const FileCache = struct {
     /// re-reads the symlink target fresh on every call and returns a newly
     /// allocated copy the caller owns.
     pub fn readLink(self: *FileCache, path: []const u8) ![]u8 {
+        const result = self.readLinkImpl(path);
+        self.note(path, .{ .link = result catch null });
+        return result;
+    }
+
+    fn readLinkImpl(self: *FileCache, path: []const u8) ![]u8 {
         const entry = try self.entryFor(path);
         const io = self.io orelse return error.FileIoUnavailable;
         var buffer: [std.fs.max_path_bytes]u8 = undefined;
@@ -335,6 +464,12 @@ pub const FileCache = struct {
     /// serialise on the entry mutex and see the populated cache. Used by
     /// the readDir-children prefetch hook to fire once per directory.
     pub fn readDirCold(self: *FileCache, path: []const u8, cold: ?*bool) ![]const DirEntry {
+        const result = self.readDirColdImpl(path, cold);
+        self.note(path, .{ .listing = result catch null });
+        return result;
+    }
+
+    fn readDirColdImpl(self: *FileCache, path: []const u8, cold: ?*bool) ![]const DirEntry {
         const entry = try self.entryFor(path);
         entry.mu.lock();
         defer entry.mu.unlock();

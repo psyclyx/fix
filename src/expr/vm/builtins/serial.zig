@@ -353,6 +353,12 @@ fn xmlThunkValue(self: *VM, id: ObjectId) anyerror!?Value {
     // Lazy XML treats those as still unevaluated so speculation stays
     // invisible — the rendered output matches the no-helper case.
     if (!thunk.isDemanded()) return null;
+    if (thunk.isSuspect()) {
+        // Verify (incremental revision) before reading, then look again.
+        _ = try vm_force.forceValue(self, Value.thunk(id));
+        return xmlThunkValue(self, id);
+    }
+    vm_force.incObserve(self, id);
     return xmlVisibleValue(self, thunk.payload.result);
 }
 

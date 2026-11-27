@@ -1,0 +1,435 @@
+//! Incremental evaluation (docs/incremental.md): revisions must yield exactly
+//! what a fresh engine computes, while reusing work that read nothing changed.
+
+const std = @import("std");
+const Engine = @import("../../evaluator.zig").Engine;
+
+const testing = std.testing;
+const io = std.testing.io;
+
+const Project = struct {
+    tmp: std.testing.TmpDir,
+    root: []u8,
+
+    fn init() !Project {
+        var tmp = std.testing.tmpDir(.{});
+        errdefer tmp.cleanup();
+        const cwd = try std.process.currentPathAlloc(io, testing.allocator);
+        defer testing.allocator.free(cwd);
+        const root = try std.fs.path.resolve(testing.allocator, &.{ cwd, ".zig-cache", "tmp", &tmp.sub_path });
+        return .{ .tmp = tmp, .root = root };
+    }
+
+    fn deinit(self: *Project) void {
+        testing.allocator.free(self.root);
+        self.tmp.cleanup();
+    }
+
+    fn write(self: *Project, name: []const u8, data: []const u8) !void {
+        if (std.fs.path.dirname(name)) |dir| try self.tmp.dir.createDirPath(io, dir);
+        try self.tmp.dir.writeFile(io, .{ .sub_path = name, .data = data });
+    }
+
+    fn remove(self: *Project, name: []const u8) !void {
+        try self.tmp.dir.deleteFile(io, name);
+    }
+
+    /// Source text evaluating `name` (a file in the project) as the root.
+    fn importSource(self: *Project, allocator: std.mem.Allocator, name: []const u8) ![]u8 {
+        return std.fmt.allocPrint(allocator, "import {s}/{s}", .{ self.root, name });
+    }
+};
+
+fn render(ev: *Engine, source: []const u8) ![]u8 {
+    const value = ev.evaluate(source) catch |err| return std.fmt.allocPrint(testing.allocator, "<error {s}>", .{@errorName(err)});
+    ev.forceDeep(value) catch |err| return std.fmt.allocPrint(testing.allocator, "<error {s}>", .{@errorName(err)});
+    var out: std.Io.Writer.Allocating = .init(testing.allocator);
+    defer out.deinit();
+    try ev.writeValue(&out.writer, value);
+    return out.toOwnedSlice();
+}
+
+fn renderFresh(source: []const u8, workers: u8) ![]u8 {
+    var ev = try Engine.init(testing.allocator, .{ .worker_count = workers });
+    defer ev.deinit();
+    ev.setFileIo(io);
+    return render(&ev, source);
+}
+
+test "incremental: a revision recomputes exactly what read the changed input" {
+    var p = try Project.init();
+    defer p.deinit();
+    try p.write("a.nix",
+        \\{ x = import ./b.nix; y = import ./c.nix; z = builtins.readFile ./d.txt;
+        \\  names = builtins.attrNames (builtins.readDir ./dir);
+        \\  extra = if builtins.pathExists ./opt.nix then import ./opt.nix else "none"; }
+    );
+    try p.write("b.nix", "1");
+    try p.write("c.nix", "{ v = 2; w = import ./b.nix; }");
+    try p.write("d.txt", "hi");
+    try p.write("dir/one", "");
+
+    const source = try p.importSource(testing.allocator, "a.nix");
+    defer testing.allocator.free(source);
+
+    var ev = try Engine.init(testing.allocator, .{ .worker_count = 0 });
+    defer ev.deinit();
+    ev.setFileIo(io);
+    try ev.enableIncremental();
+
+    const first = try render(&ev, source);
+    defer testing.allocator.free(first);
+    try testing.expectEqualStrings("{ extra = \"none\"; names = [ \"one\" ]; x = 1; y = { v = 2; w = 1; }; z = \"hi\"; }", first);
+
+    // Nothing changed: nothing is invalidated.
+    const idle = try ev.beginRevision();
+    try testing.expectEqual(@as(usize, 0), idle.changed_inputs);
+    try testing.expectEqual(@as(u64, 0), idle.suspect_thunks);
+
+    // An edit to b.nix reaches x and y.w, and only those.
+    try p.write("b.nix", "10");
+    const r1 = try ev.beginRevision();
+    try testing.expectEqual(@as(usize, 1), r1.changed_inputs);
+    try testing.expect(r1.suspect_thunks > 0);
+    const second = try render(&ev, source);
+    defer testing.allocator.free(second);
+    try testing.expectEqualStrings("{ extra = \"none\"; names = [ \"one\" ]; x = 10; y = { v = 2; w = 10; }; z = \"hi\"; }", second);
+
+    // Rewriting identical bytes is not a change.
+    try p.write("d.txt", "hi");
+    const same = try ev.beginRevision();
+    try testing.expectEqual(@as(usize, 0), same.changed_inputs);
+
+    // Contents, listings, and existence are all inputs.
+    try p.write("d.txt", "yo");
+    try p.write("dir/two", "");
+    try p.write("opt.nix", "\"here\"");
+    const r2 = try ev.beginRevision();
+    try testing.expect(r2.changed_inputs >= 3);
+    const third = try render(&ev, source);
+    defer testing.allocator.free(third);
+    try testing.expectEqualStrings("{ extra = \"here\"; names = [ \"one\" \"two\" ]; x = 10; y = { v = 2; w = 10; }; z = \"yo\"; }", third);
+
+    const fresh = try renderFresh(source, 0);
+    defer testing.allocator.free(fresh);
+    try testing.expectEqualStrings(fresh, third);
+
+    // Removing a file read through pathExists flips the guarded branch back.
+    try p.remove("opt.nix");
+    _ = try ev.beginRevision();
+    const fourth = try render(&ev, source);
+    defer testing.allocator.free(fourth);
+    try testing.expectEqualStrings("{ extra = \"none\"; names = [ \"one\" \"two\" ]; x = 10; y = { v = 2; w = 10; }; z = \"yo\"; }", fourth);
+}
+
+test "incremental: unaffected work is reused across a revision" {
+    var p = try Project.init();
+    defer p.deinit();
+    // `big` does real work and reads only big.nix; `small` reads small.nix.
+    try p.write("big.nix", "builtins.foldl' (a: b: a + b) 0 (builtins.genList (i: i) 20000)");
+    try p.write("small.nix", "1");
+    try p.write("root.nix", "{ big = import ./big.nix; small = import ./small.nix; }");
+    const source = try p.importSource(testing.allocator, "root.nix");
+    defer testing.allocator.free(source);
+
+    var ev = try Engine.init(testing.allocator, .{ .worker_count = 0 });
+    defer ev.deinit();
+    ev.setFileIo(io);
+    try ev.enableIncremental();
+    const first = try render(&ev, source);
+    defer testing.allocator.free(first);
+
+    try p.write("small.nix", "2");
+    const r = try ev.beginRevision();
+    // Only the small import and the thunks that forced it are invalidated:
+    // the genList/foldl' work over big.nix survives.
+    try testing.expectEqual(@as(u32, 1), r.suspect_imports);
+    try testing.expect(r.suspect_thunks < 10);
+    const second = try render(&ev, source);
+    defer testing.allocator.free(second);
+    try testing.expectEqualStrings("{ big = 199990000; small = 2; }", second);
+}
+
+/// Random project: files f0..f(n-1), each an attrset whose fields import
+/// lower-numbered files, read data files, branch on existence, and list a
+/// directory. Random edits rewrite constants, data, existence, and listings.
+const Fuzz = struct {
+    // See `fuzzRun`.
+    rng: std.Random.DefaultPrng,
+    project: *Project,
+    files: usize,
+    buf: std.ArrayListUnmanaged(u8) = .empty,
+
+    fn int(self: *Fuzz, bound: usize) usize {
+        return self.rng.random().uintLessThan(usize, bound);
+    }
+
+    fn writeFile(self: *Fuzz, index: usize) !void {
+        self.buf.clearRetainingCapacity();
+        try self.buf.print(testing.allocator, "rec {{ k = {d};", .{self.int(100)});
+        if (index > 0) {
+            const dep = self.int(index);
+            try self.buf.print(testing.allocator, " dep = (import ./f{d}.nix).k + 1;", .{dep});
+            const other = self.int(index);
+            try self.buf.print(testing.allocator, " deep = (import ./f{d}.nix);", .{other});
+        }
+        try self.buf.print(testing.allocator, " data = builtins.readFile ./d{d}.txt;", .{self.int(4)});
+        const o = self.int(3);
+        try self.buf.print(testing.allocator, " opt = if builtins.pathExists ./o{d}.nix then import ./o{d}.nix else null;", .{ o, o });
+        try self.buf.appendSlice(testing.allocator, " ls = builtins.attrNames (builtins.readDir ./dir);");
+        try self.buf.print(testing.allocator, " lazy = builtins.length (builtins.genList (x: x * {d}) {d});", .{ self.int(9), self.int(50) });
+        // Environment-capture flows: closures, rec, strict lets, merges.
+        try self.buf.print(testing.allocator, " fn = x: x + k + {d};", .{self.int(7)});
+        if (index > 0) {
+            const j = self.int(index);
+            try self.buf.print(testing.allocator, " use = (import ./f{d}.nix).fn {d};", .{ j, self.int(5) });
+            try self.buf.print(testing.allocator, " merged = ((import ./f{d}.nix) // {{ extra = {d}; }}).k;", .{ self.int(index), self.int(5) });
+            try self.buf.print(testing.allocator, " twice = map (import ./f{d}.nix).fn [ 1 2 ];", .{self.int(index)});
+        }
+        try self.buf.print(testing.allocator, " r = rec {{ a = builtins.readFile ./d{d}.txt; b = a + \"-\"; c = builtins.stringLength b; }};", .{self.int(4)});
+        try self.buf.print(testing.allocator, " strict = let s = builtins.readFile ./d{d}.txt; n = builtins.stringLength s; in {{ len = n * 2; f = y: n + y; }};", .{self.int(4)});
+        try self.buf.appendSlice(testing.allocator, " dirmap = builtins.mapAttrs (n: t: n + t) (builtins.readDir ./dir);");
+        // Wide captures spill to the value store (raw pointers in the heap).
+        try self.buf.print(testing.allocator, " spillf = p: q: r: [ (p + q + r + k) (q * r) ]; spill = spillf {d} (k + 1) (builtins.stringLength (builtins.readFile ./d{d}.txt));", .{ self.int(5), self.int(4) });
+        try self.buf.appendSlice(testing.allocator, " }");
+        var name: [16]u8 = undefined;
+        try self.project.write(try std.fmt.bufPrint(&name, "f{d}.nix", .{index}), self.buf.items);
+    }
+
+    /// Module-system-shaped files: `mK.nix` is a function of the merged
+    /// configuration (a fixpoint over all modules, see `fuzzRoot`), reading
+    /// other modules' options through it, with recursive lets and
+    /// attrset maps, so re-executions rebuild the fixpoint.
+    const modules = 4;
+
+    fn writeModule(self: *Fuzz, index: usize) !void {
+        self.buf.clearRetainingCapacity();
+        const b = &self.buf;
+        const a = testing.allocator;
+        try b.print(a, "cfg: let base{d} = {d}; twice = base{d} * 2; in {{ a{d} = base{d} + {d};", .{ index, self.int(50), index, index, index, self.int(3) });
+        try b.print(a, " s{d} = builtins.readFile ./d{d}.txt;", .{ index, self.int(4) });
+        const j = self.int(modules);
+        try b.print(a, " b{d} = cfg.a{d} + twice;", .{ index, j });
+        try b.print(a, " l{d} = map (x: x + cfg.a{d}) [ 1 {d} ];", .{ index, self.int(modules), self.int(9) });
+        try b.print(a, " m{d} = builtins.mapAttrs (n: v: v + {d}) {{ x = cfg.a{d}; y = {d}; }};", .{ index, self.int(4), self.int(modules), self.int(9) });
+        try b.print(a, " r{d} = rec {{ p = cfg.s{d}; q = p + \"!\"; n = builtins.stringLength q; }};", .{ index, self.int(modules) });
+        if (self.int(2) == 0) try b.print(a, " e{d} = cfg.b{d} + 1;", .{ index, self.int(modules) });
+        // `lib.setAttrByPath`'s shape: a recursive closure capturing a lazy
+        // argument that a nested thunk forces later.
+        try b.print(a, " p{d} = (value: let len = 2; at = n: if n == len then value else {{ x = at (n + 1); }}; in at 0) cfg.s{d};", .{ index, self.int(modules) });
+        try b.appendSlice(a, " }");
+        var name: [16]u8 = undefined;
+        try self.project.write(try std.fmt.bufPrint(&name, "m{d}.nix", .{index}), self.buf.items);
+    }
+
+    fn edit(self: *Fuzz) !void {
+        var name: [16]u8 = undefined;
+        switch (self.int(7)) {
+            5, 6 => try self.writeModule(self.int(modules)),
+            0, 1 => try self.writeFile(self.int(self.files)),
+            2 => try self.project.write(try std.fmt.bufPrint(&name, "d{d}.txt", .{self.int(4)}), try std.fmt.bufPrint(name[8..], "v{d}", .{self.int(10)})),
+            3 => {
+                const o = self.int(3);
+                const path = try std.fmt.bufPrint(&name, "o{d}.nix", .{o});
+                if (self.int(2) == 0) self.project.remove(path) catch {} else try self.project.write(path, "\"opt\"");
+            },
+            else => {
+                const path = try std.fmt.bufPrint(&name, "dir/e{d}", .{self.int(4)});
+                if (self.int(2) == 0) self.project.remove(path) catch {} else try self.project.write(path, "");
+            },
+        }
+    }
+};
+
+/// The root: every file, and a fixpoint merging every module (the shape of
+/// the NixOS module system's `config`).
+fn fuzzRoot(fuzz: *Fuzz) !void {
+    for (0..Fuzz.modules) |i| try fuzz.writeModule(i);
+    var root_buf: std.ArrayListUnmanaged(u8) = .empty;
+    defer root_buf.deinit(testing.allocator);
+    const a = testing.allocator;
+    try root_buf.appendSlice(a, "let mods = [");
+    for (0..Fuzz.modules) |i| try root_buf.print(a, " (import ./m{d}.nix)", .{i});
+    try root_buf.appendSlice(a, " ]; config = builtins.foldl' (acc: m: acc // m config) { } mods; in [");
+    for (0..fuzz.files) |i| try root_buf.print(a, " (import ./f{d}.nix)", .{i});
+    try root_buf.appendSlice(a, " config ]");
+    try fuzz.project.write("root.nix", root_buf.items);
+}
+
+fn fuzzRun(seed: u64, workers: u8) !void {
+    var p = try Project.init();
+    defer p.deinit();
+    var fuzz: Fuzz = .{ .rng = .init(seed), .project = &p, .files = 6 };
+    defer fuzz.buf.deinit(testing.allocator);
+    for (0..4) |i| {
+        var name: [16]u8 = undefined;
+        try p.write(try std.fmt.bufPrint(&name, "d{d}.txt", .{i}), "init");
+    }
+    try p.write("dir/e0", "");
+    for (0..fuzz.files) |i| try fuzz.writeFile(i);
+    try fuzzRoot(&fuzz);
+    const source = try p.importSource(testing.allocator, "root.nix");
+    defer testing.allocator.free(source);
+
+    var ev = try Engine.init(testing.allocator, .{ .worker_count = workers });
+    defer ev.deinit();
+    ev.setFileIo(io);
+    try ev.enableIncremental();
+
+    for (0..30) |step| {
+        const got = try render(&ev, source);
+        defer testing.allocator.free(got);
+        const want = try renderFresh(source, workers);
+        defer testing.allocator.free(want);
+        // A fuzz that only ever renders errors proves nothing.
+        if (std.mem.startsWith(u8, want, "<error")) {
+            std.debug.print("seed {d} step {d}: fresh evaluation failed: {s}\n", .{ seed, step, want });
+            return error.FuzzProjectInvalid;
+        }
+        if (!std.mem.eql(u8, want, got)) {
+            std.debug.print("seed {d} workers {d} step {d}\n want: {s}\n  got: {s}\n", .{ seed, workers, step, want, got });
+            return error.IncrementalDiverged;
+        }
+        for (0..1 + fuzz.int(2)) |_| try fuzz.edit();
+        _ = try ev.beginRevision();
+        // Collections between revisions: retained targets must stay traced,
+        // re-armed thunks must keep their captures, and recycled ids must not
+        // inherit a dead thunk's footprint or target.
+        switch (fuzz.int(3)) {
+            0 => _ = ev.collectNow(),
+            1 => _ = ev.collectMajorNow(),
+            else => {},
+        }
+    }
+}
+
+/// `FIX_FUZZ_SEEDS=n` widens every fuzz run to n seeds.
+fn seeds(default: u64) u64 {
+    const text = std.c.getenv("FIX_FUZZ_SEEDS") orelse return default;
+    return std.fmt.parseInt(u64, std.mem.span(text), 10) catch default;
+}
+
+test "incremental: random edits match a fresh evaluation (1 worker)" {
+    for (0..seeds(8)) |seed| try fuzzRun(seed, 1);
+}
+
+test "incremental: random edits match a fresh evaluation (4 workers)" {
+    for (100..100 + seeds(6)) |seed| try fuzzRun(seed, 4);
+}
+
+// --- heap images: incremental evaluation across processes -------------------
+
+/// One "process": a fresh engine that loads the previous image (if any),
+/// starts a revision against the current files, evaluates, and saves. The
+/// previous step's engine stays alive until this one has loaded, so the
+/// reloaded stores land at different addresses (as in a new process) and raw
+/// pointers that escaped relocation would be caught.
+const ImageSession = struct {
+    previous: ?*Engine = null,
+
+    fn deinit(self: *ImageSession) void {
+        if (self.previous) |ev| {
+            ev.deinit();
+            testing.allocator.destroy(ev);
+        }
+        self.previous = null;
+    }
+
+    fn step(self: *ImageSession, source: []const u8, image_path: []const u8, workers: u8, expect_loaded: ?bool) ![]u8 {
+        const ev = try testing.allocator.create(Engine);
+        ev.* = Engine.init(testing.allocator, .{ .worker_count = workers }) catch |err| {
+            testing.allocator.destroy(ev);
+            return err;
+        };
+        var adopted = false;
+        defer if (!adopted) {
+            ev.deinit();
+            testing.allocator.destroy(ev);
+        };
+        ev.setFileIo(io);
+        try ev.enableIncremental();
+        const loaded = try ev.loadImage(image_path, source);
+        self.deinit();
+        if (expect_loaded) |want| try testing.expectEqual(want, loaded == .loaded);
+        if (loaded == .mismatch) return error.ImageMismatchInTest;
+        if (loaded == .loaded) _ = try ev.beginRevision();
+        const out = try render(ev, source);
+        errdefer testing.allocator.free(out);
+        try ev.saveImage(image_path, source);
+        self.previous = ev;
+        adopted = true;
+        return out;
+    }
+};
+
+fn imageStep(source: []const u8, image_path: []const u8, workers: u8, expect_loaded: ?bool) ![]u8 {
+    var session: ImageSession = .{};
+    defer session.deinit();
+    return session.step(source, image_path, workers, expect_loaded);
+}
+
+test "image: a later process reuses an earlier one's evaluation" {
+    var p = try Project.init();
+    defer p.deinit();
+    try p.write("a.nix", "{ x = import ./b.nix; y = builtins.readFile ./c.txt; z = map (n: n * 2) [ 1 2 3 ]; }");
+    try p.write("b.nix", "{ v = 1; }");
+    try p.write("c.txt", "hi");
+    const source = try p.importSource(testing.allocator, "a.nix");
+    defer testing.allocator.free(source);
+    const image_path = try std.fs.path.join(testing.allocator, &.{ p.root, "state.img" });
+    defer testing.allocator.free(image_path);
+
+    const first = try imageStep(source, image_path, 0, false);
+    defer testing.allocator.free(first);
+    try testing.expectEqualStrings("{ x = { v = 1; }; y = \"hi\"; z = [ 2 4 6 ]; }", first);
+
+    const again = try imageStep(source, image_path, 0, true);
+    defer testing.allocator.free(again);
+    try testing.expectEqualStrings(first, again);
+
+    try p.write("b.nix", "{ v = 2; w = 3; }");
+    const edited = try imageStep(source, image_path, 0, true);
+    defer testing.allocator.free(edited);
+    try testing.expectEqualStrings("{ x = { v = 2; w = 3; }; y = \"hi\"; z = [ 2 4 6 ]; }", edited);
+}
+
+fn imageFuzzRun(seed: u64, workers: u8) !void {
+    var p = try Project.init();
+    defer p.deinit();
+    var fuzz: Fuzz = .{ .rng = .init(seed), .project = &p, .files = 6 };
+    defer fuzz.buf.deinit(testing.allocator);
+    for (0..4) |i| {
+        var name: [16]u8 = undefined;
+        try p.write(try std.fmt.bufPrint(&name, "d{d}.txt", .{i}), "init");
+    }
+    try p.write("dir/e0", "");
+    for (0..fuzz.files) |i| try fuzz.writeFile(i);
+    try fuzzRoot(&fuzz);
+    const source = try p.importSource(testing.allocator, "root.nix");
+    defer testing.allocator.free(source);
+    const image_path = try std.fs.path.join(testing.allocator, &.{ p.root, "state.img" });
+    defer testing.allocator.free(image_path);
+
+    var session: ImageSession = .{};
+    defer session.deinit();
+    for (0..12) |step| {
+        const got = try session.step(source, image_path, workers, step > 0);
+        defer testing.allocator.free(got);
+        const want = try renderFresh(source, workers);
+        defer testing.allocator.free(want);
+        if (std.mem.startsWith(u8, want, "<error")) return error.FuzzProjectInvalid;
+        if (!std.mem.eql(u8, want, got)) {
+            std.debug.print("image seed {d} workers {d} step {d}\n want: {s}\n  got: {s}\n", .{ seed, workers, step, want, got });
+            return error.IncrementalDiverged;
+        }
+        for (0..1 + fuzz.int(2)) |_| try fuzz.edit();
+    }
+}
+
+test "image: random edits across processes match a fresh evaluation (1 worker)" {
+    for (0..seeds(5)) |seed| try imageFuzzRun(seed, 1);
+}
+
+test "image: random edits across processes match a fresh evaluation (4 workers)" {
+    for (200..200 + seeds(4)) |seed| try imageFuzzRun(seed, 4);
+}

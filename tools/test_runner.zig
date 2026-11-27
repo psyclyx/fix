@@ -33,7 +33,13 @@ pub fn main(init: std.process.Init.Minimal) void {
     var failed: usize = 0;
     var leaked: usize = 0;
 
+    // `FIX_TEST_FILTER=substring` runs only the matching tests.
+    const filter: ?[]const u8 = init.environ.getPosix("FIX_TEST_FILTER");
     for (test_fns, 0..) |test_fn, index| {
+        if (filter) |f| if (std.mem.indexOf(u8, test_fn.name, f) == null) {
+            skipped += 1;
+            continue;
+        };
         testing.allocator_instance = .{};
         testing.io_instance = .init(testing.allocator, .{
             .argv0 = .init(init.args),

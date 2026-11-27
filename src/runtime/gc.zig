@@ -1057,6 +1057,55 @@ test "gc census excludes object TLAB tails discarded at arming" {
     try std.testing.expectEqual(@as(u32, 2), snap.live_count);
 }
 
+test "gc bootstrap boundary is the bootstrap objects' end, not a chunk end" {
+    // Objects allocated after the bootstrap set closes must be collectable:
+    // a boundary at the end of the partly used chunk pinned (and rooted)
+    // whatever the evaluation placed in the rest of it.
+    const allocator = std.testing.allocator;
+    var heap = try ObjectHeap.init(allocator, 1);
+    defer heap.deinit();
+    _ = try heap.addList(&.{Value.int(1)});
+    heap_collector.enablePacing(&heap, 0, true);
+    const later = try heap.addList(&.{Value.int(2)});
+    try std.testing.expect(later >= heap.collection.bootstrap_end);
+    try std.testing.expect(later >= heap.gcSweepFloor());
+}
+
+test "gc sweep with precise rooting never frees a TLAB tail discarded at arming" {
+    // `root_always` puts the sweep floor at `bootstrap_end`, below the tail
+    // that arming discards. Freeing those never-filled ids, and then handing
+    // the tail to the free list again at image save, listed one slot twice.
+    const allocator = std.testing.allocator;
+    var heap = try ObjectHeap.init(allocator, 1);
+    defer heap.deinit();
+    heap_collector.enablePacing(&heap, 0, true);
+    _ = try heap.addList(&.{Value.int(1)});
+    heap_collector.armTracking(&heap);
+    try std.testing.expect(heap.discarded_object_tails.items.len == 1);
+    const tail = heap.discarded_object_tails.items[0];
+
+    const words = (@as(usize, heap.objects.count()) + 63) >> 6;
+    const marks = try allocator.alloc(u64, words);
+    defer allocator.free(marks);
+    @memset(marks, 0);
+    _ = heap_collector.sweep(&heap, marks);
+
+    heap.gcRetireObjectChunks();
+    var seen = try std.DynamicBitSetUnmanaged.initEmpty(allocator, heap.objects.count());
+    defer seen.deinit(allocator);
+    var tail_ids: u32 = 0;
+    for (heap.gc_shared_free_objects.items) |id| {
+        try std.testing.expect(!seen.isSet(id));
+        seen.set(id);
+        if (id >= tail[0] and id < tail[1]) tail_ids += 1;
+    }
+    for (heap.worker_locals) |*local| for (local.gc_free_objects.items) |id| {
+        try std.testing.expect(!seen.isSet(id));
+        seen.set(id);
+    };
+    try std.testing.expectEqual(tail[1] - tail[0], tail_ids);
+}
+
 test "gc reclaim: sweep frees unreachable objects + ranges, allocator reuses them" {
     const allocator = std.testing.allocator;
     var heap = try ObjectHeap.init(allocator, 1);
@@ -1475,10 +1524,10 @@ test "allocation volume requests a collection at the pacer trigger" {
     try std.testing.expect(!heap.collection.collect_requested.load(.monotonic));
     // Allocate past the minimum nursery; the flushed counter crosses the
     // trigger and requests exactly one safepoint collection.
-    heap.collection.alloc_trigger = 4 * ObjectHeap.gc_alloc_flush_bytes;
+    heap.collection.alloc_trigger.store(4 * ObjectHeap.gc_alloc_flush_bytes, .monotonic);
     while (!heap.collection.collect_requested.load(.monotonic))
         _ = try heap.addBoxedInt(1 << 60);
-    try std.testing.expect(heap.collection.alloc_since_gc.load(.monotonic) >= heap.collection.alloc_trigger);
+    try std.testing.expect(heap.collection.alloc_since_gc.load(.monotonic) >= heap.collection.alloc_trigger.load(.monotonic));
     heap_collector.afterCollect(&heap);
     try std.testing.expect(!heap.collection.collect_requested.load(.monotonic));
     try std.testing.expectEqual(@as(u64, 0), heap.collection.alloc_since_gc.load(.monotonic));
@@ -1490,11 +1539,11 @@ test "pacer: nursery follows the old generation, majors when it doubles" {
     heap_collector.enablePacing(&heap, 0, false);
     heap_collector.armLazy(&heap);
     const min = heap.collection.pacing.min_nursery_bytes;
-    try std.testing.expectEqual(min, heap.collection.alloc_trigger);
+    try std.testing.expectEqual(min, heap.collection.alloc_trigger.load(.monotonic));
 
     heap_collector.noteMajor(&heap, 1 << 30);
     heap_collector.afterCollect(&heap);
-    try std.testing.expectEqual(@as(u64, 1 << 30), heap.collection.alloc_trigger);
+    try std.testing.expectEqual(@as(u64, 1 << 30), heap.collection.alloc_trigger.load(.monotonic));
     try std.testing.expect(!heap_collector.shouldMajor(&heap));
     heap_collector.noteMinor(&heap, (1 << 30) - 1);
     try std.testing.expect(!heap_collector.shouldMajor(&heap));
@@ -1508,7 +1557,7 @@ test "pacer: nursery follows the old generation, majors when it doubles" {
     heap_collector.armLazy(&limited);
     heap_collector.noteMajor(&limited, (1 << 30) - (8 << 20));
     heap_collector.afterCollect(&limited);
-    try std.testing.expectEqual(min / 4, limited.collection.alloc_trigger);
+    try std.testing.expectEqual(min / 4, limited.collection.alloc_trigger.load(.monotonic));
 }
 
 test "minor sweep publishes every allocation worker's storage for reuse" {

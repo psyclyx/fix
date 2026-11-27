@@ -48,7 +48,7 @@ pub fn walkObject(
             try sink.valueRange(heap, partial.args);
         },
         .context_string => |string| try sink.attrRange(heap, string.context),
-        .thunk => |*thunk| try walkThunk(Sink, sink, heap, thunk),
+        .thunk => |*thunk| try walkThunk(Sink, sink, heap, id, thunk),
         // Live-byte accounting for string text, for sinks that tally it.
         .heap_string => |string| if (comptime @hasDecl(Sink, "stringBytes")) sink.stringBytes(string.bytes.len),
         .boxed_int, .heap_string_inline => {},
@@ -59,6 +59,7 @@ fn walkThunk(
     comptime Sink: type,
     sink: *Sink,
     heap: *const ObjectHeap,
+    id: ObjectId,
     thunk: *const thunk_mod.Thunk,
 ) Sink.Error!void {
     const raw_state = thunk.future.state.load(.acquire);
@@ -69,32 +70,90 @@ fn walkThunk(
     }
 
     switch (@as(FutureState, @enumFromInt(future_mod.stateFieldRaw(raw_state)))) {
-        .resolved => try sink.value(heap, thunk.payload.result),
+        .resolved => {
+            try sink.value(heap, thunk.payload.result);
+            try walkRetainedTarget(Sink, sink, heap, id, thunk);
+        },
         // `.errored` reuses the result bits as a heap-owned FailureRef (or an
         // inline degraded error code); `.blackhole` is terminal. Neither is a
         // Value payload.
-        .errored, .blackhole => {},
-        .unresolved, .evaluating => switch (thunk.targetKind()) {
-            .closure => try sink.value(heap, thunk.payload.target.closure),
-            .pass_through => try sink.value(heap, thunk.payload.target.pass_through),
-            .attr_access => try sink.value(heap, thunk.payload.target.attr_access.base),
-            .bytecode => {
-                const target = &thunk.payload.target.bytecode;
-                try sink.chunk(target.chunk_id);
-                try sink.capturedValues(
-                    heap,
-                    target.upvalues(),
-                    target.upvalue_count > thunk_mod.BytecodeThunk.inline_capacity,
-                );
-            },
-            .deferred => {
-                const target = &thunk.payload.target.deferred;
-                try sink.capturedValues(
-                    heap,
-                    target.env(),
-                    target.env_count > thunk_mod.DeferredThunk.inline_capacity,
-                );
-            },
+        .errored => try walkRetainedTarget(Sink, sink, heap, id, thunk),
+        .blackhole => {},
+        .unresolved => try walkTarget(Sink, sink, heap, thunk.targetKind(), &thunk.payload.target),
+        .evaluating => {
+            try walkTarget(Sink, sink, heap, thunk.targetKind(), &thunk.payload.target);
+            // A binding cell an incremental re-execution took back
+            // (`ObjectHeap.reclaimCell`) still retains its old binding.
+            try walkRetainedTarget(Sink, sink, heap, id, thunk);
+        },
+    }
+}
+
+/// Incremental evaluation keeps a resolved thunk's target so a revision can
+/// re-arm it (runtime/incremental.zig); its captures stay live and owned.
+inline fn walkRetainedTarget(
+    comptime Sink: type,
+    sink: *Sink,
+    heap: *const ObjectHeap,
+    id: ObjectId,
+    thunk: *const thunk_mod.Thunk,
+) Sink.Error!void {
+    const inc = heap.incremental orelse return;
+    const saved = &inc.saved[id];
+    if (saved.valid) saved.checkKind(thunk.targetKind());
+    if (saved.valid) try walkTarget(Sink, sink, heap, thunk.targetKind(), &saved.target);
+    try walkDependencies(Sink, sink, heap, inc.edgesOf(id));
+}
+
+/// A computation's recorded dependencies stay live while it does (the
+/// dependency graph is the memo table: a revision verifies through it, and
+/// re-executions get its nodes back by name).
+pub inline fn walkDependencies(
+    comptime Sink: type,
+    sink: *Sink,
+    heap: *const ObjectHeap,
+    deps: []const u64,
+) Sink.Error!void {
+    const inc = heap.incremental orelse return;
+    const incremental = @import("../incremental.zig");
+    for (deps) |edge| switch (incremental.decodeEdge(edge)) {
+        .thunk => |dep| {
+            if (dep.id >= heap.objects.count()) continue;
+            if (inc.gens[dep.id] & ((1 << 30) - 1) != dep.gen) continue;
+            if (heap.objects.get(dep.id).* != .thunk) continue;
+            try sink.value(heap, Value.thunk(dep.id));
+        },
+        else => {},
+    };
+}
+
+fn walkTarget(
+    comptime Sink: type,
+    sink: *Sink,
+    heap: *const ObjectHeap,
+    kind: thunk_mod.TargetKind,
+    target: *const thunk_mod.ThunkTarget,
+) Sink.Error!void {
+    switch (kind) {
+        .closure => try sink.value(heap, target.closure),
+        .pass_through => try sink.value(heap, target.pass_through),
+        .attr_access => try sink.value(heap, target.attr_access.base),
+        .bytecode => {
+            const bytecode = &target.bytecode;
+            try sink.chunk(bytecode.chunk_id);
+            try sink.capturedValues(
+                heap,
+                bytecode.upvalues(),
+                bytecode.upvalue_count > thunk_mod.BytecodeThunk.inline_capacity,
+            );
+        },
+        .deferred => {
+            const deferred = &target.deferred;
+            try sink.capturedValues(
+                heap,
+                deferred.env(),
+                deferred.env_count > thunk_mod.DeferredThunk.inline_capacity,
+            );
         },
     }
 }

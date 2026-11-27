@@ -61,6 +61,11 @@ describing the invariants that changes must preserve.
 - [gc](gc.md) — non-moving generational collector used to reclaim evaluator
   heap storage
 
+**Incremental evaluation**
+- [incremental](incremental.md) — revisions over fingerprinted host inputs;
+  in-place re-arming of exactly the thunks that read a changed file
+  (`fix eval --watch`, repl `:reload`)
+
 **Operating**
 - [build](build.md) — module layout, `-D` flags, lint, tests
 - [cli](cli.md) — commands + introspection tools

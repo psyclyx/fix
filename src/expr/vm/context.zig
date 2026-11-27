@@ -114,6 +114,11 @@ pub const BufferPool = struct {
 };
 
 /// A single call frame.
+pub const SuspectHook = struct {
+    context: *anyopaque,
+    verify: *const fn (context: *anyopaque, vm: *VM, thunk_id: types.ObjectId) anyerror!bool,
+};
+
 pub const Frame = struct {
     /// The chunk being executed.
     chunk_ptr: *const Chunk,
@@ -323,6 +328,13 @@ pub const VM = struct {
     /// waiter-mutex variants: with one OS thread, fibers interleave only at
     /// yield points and do not need atomic ownership changes.
     solo: bool,
+    /// Incremental-evaluation tables (`heap.incremental`, captured at VM
+    /// construction: the engine enables incremental mode before it builds
+    /// any VM). Kept beside `solo` so the force fast path tests a VM field.
+    incremental: ?*@import("runtime").incremental.Tables,
+    /// Verifies a suspect outcome before it is read (incremental revision;
+    /// set by the engine on every VM it builds).
+    suspect_hook: ?SuspectHook = null,
 
     /// Fiber-local mode, priority inheritance, and work budgets.
     speculation: SpeculationState = .{},
@@ -425,6 +437,7 @@ pub const VM = struct {
             .frames = frames,
             .frames_len = 0,
             .solo = options.workers.isSolo(),
+            .incremental = options.heap.incremental,
             .lazy_shells_visible = options.lazy_shells_visible,
             .policy = options.policy,
             .heap_string_min = options.heap_string_min,

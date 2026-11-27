@@ -49,8 +49,15 @@ threadlocal var local: ?*Caches = null;
 /// allocator that supplied it, not to whichever one reaches `unregister`.
 threadlocal var local_owner: std.mem.Allocator = undefined;
 
-const max_workers = 256;
-var registry: [max_workers]?*Caches = @splat(null);
+/// Every registered thread's bundle, process-wide. Slots are per thread, not
+/// per worker id: several engines (each with its own worker 0, 1, ...) may
+/// run in one process. A collector marks only entries whose token is its
+/// heap's (tokens are process-unique), so other engines' entries are inert.
+/// Guarded by `registry_mu`: one engine's collection can walk it while
+/// another engine's workers start or stop.
+const max_registered = 1024;
+var registry: [max_registered]?*Caches = @splat(null);
+var registry_mu: @import("base").sync.SpinMutex = .{};
 
 /// Return this OS thread's cache bundle, allocating it from `gpa` on first VM
 /// use. The bundle is near one megabyte and lives for the life of the thread.
@@ -68,22 +75,41 @@ pub noinline fn get(gpa: std.mem.Allocator) *Caches {
     return caches;
 }
 
-/// Publish this worker's cache roots for the stop-the-world collector.
+/// Publish this thread's cache roots for the stop-the-world collector.
 pub fn register(gpa: std.mem.Allocator, worker_id: u8) void {
-    registry[worker_id] = get(gpa);
+    _ = worker_id;
+    const caches = get(gpa);
+    registry_mu.lock();
+    defer registry_mu.unlock();
+    var free: ?usize = null;
+    for (&registry, 0..) |slot, i| {
+        if (slot == caches) return;
+        if (slot == null and free == null) free = i;
+    }
+    registry[free orelse @panic("VM thread cache registry full")] = caches;
 }
 
 /// Remove the collector-visible pointer and release this OS thread's bundle.
 /// Idempotent so worker teardown can be structural even when its run loop
 /// already unregistered on exit.
 pub fn unregister(worker_id: u8) void {
-    registry[worker_id] = null;
-    if (local) |caches| {
-        local_owner.destroy(caches);
-        local = null;
+    _ = worker_id;
+    const caches = local orelse return;
+    {
+        registry_mu.lock();
+        defer registry_mu.unlock();
+        for (&registry) |*slot| if (slot.* == caches) {
+            slot.* = null;
+        };
     }
+    local_owner.destroy(caches);
+    local = null;
 }
 
-pub fn registered() []const ?*Caches {
-    return &registry;
+/// Call `visit(context, caches)` for every registered bundle (under the
+/// registry lock).
+pub fn forEachRegistered(context: anytype, comptime visit: fn (@TypeOf(context), *Caches) void) void {
+    registry_mu.lock();
+    defer registry_mu.unlock();
+    for (&registry) |slot| if (slot) |caches| visit(context, caches);
 }

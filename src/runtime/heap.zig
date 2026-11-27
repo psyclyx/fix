@@ -41,6 +41,7 @@ const FailureFrame = @import("failure.zig").FailureFrame;
 const FailureRef = @import("failure.zig").FailureRef;
 pub const inspection = @import("heap/inspection.zig");
 const reuse = @import("heap/reuse.zig");
+pub const incremental = @import("incremental.zig");
 const RangeFreeList = reuse.RangeFreeList;
 const nextSetBit = reuse.nextSetBit;
 const nextClearBit = reuse.nextClearBit;
@@ -543,6 +544,23 @@ pub const HeapLocal = struct {
     /// read at thunk creation to tag demand-created thunks for the
     /// `-Dprof-main` creation-context probe.
     spec_ctx: bool = false,
+    /// Incremental evaluation: the footprint accumulator of the computation
+    /// running on this worker thread (see runtime/incremental.zig). Points at
+    /// the running fiber's accumulator, installed by `Worker.runFiber` on
+    /// every resume like `spec_ctx`; null means `inc_default` (work outside
+    /// any evaluator fiber).
+    inc_acc: ?*incremental.Footprint = null,
+    inc_default: incremental.Footprint = 0,
+    /// Likewise the running computation's dependency-edge buffer (frames
+    /// push and truncate it LIFO; see vm/force.zig `IncFrame`).
+    inc_edges: ?*std.ArrayListUnmanaged(incremental.Edge) = null,
+    inc_edges_default: std.ArrayListUnmanaged(incremental.Edge) = .empty,
+    /// Likewise the running computation's nominal-reuse naming state.
+    inc_naming: ?*incremental.Naming = null,
+    inc_naming_default: incremental.Naming = .{},
+    /// This worker's bump buffer into the incremental edge store.
+    inc_edge_tlab: incremental.EdgeStore.Tlab = .{},
+
     // Per-worker reclamation caches. Minor sweep returns each allocation
     // worker's dead storage to that same worker, then the STW coordinator
     // publishes unused entries to shared overflow. Only the owning mutator
@@ -579,6 +597,7 @@ pub const HeapLocal = struct {
     object_fresh_refills: u64 = 0,
 
     fn deinit(self: *HeapLocal, allocator: std.mem.Allocator) void {
+        self.inc_edges_default.deinit(allocator);
         self.gc_free_objects.deinit(allocator);
         inline for (range_stores) |row|
             @field(self, row.free).deinit(allocator);
@@ -607,7 +626,9 @@ pub const HeapCollectionState = struct {
     /// Pre-arming trigger only: reserved bytes at which the safepoint arms
     /// tracking (`collector.armLazy`). Disarmed (maxInt) once armed — from
     /// then on the allocation pacer below decides.
-    threshold_bytes: u64 = std.math.maxInt(u64),
+    /// Atomic: helpers already running (import prefetch) read it at TLAB
+    /// refill while the main thread installs the policy.
+    threshold_bytes: std.atomic.Value(u64) = .init(std.math.maxInt(u64)),
     /// Validation override (`FIX_GC_STEP_MB`): collect every this many bytes
     /// of allocation, ignoring the pacer.
     step_bytes: u64 = 0,
@@ -622,9 +643,9 @@ pub const HeapCollectionState = struct {
     /// Allocation pacer. Bytes allocated since the last collection, flushed
     /// from per-worker `HeapLocal.gc_alloc_pending` in coarse increments.
     alloc_since_gc: std.atomic.Value(u64) = .init(0),
-    /// `alloc_since_gc` value that requests the next collection. Written only
-    /// with the world stopped.
-    alloc_trigger: u64 = std.math.maxInt(u64),
+    /// `alloc_since_gc` value that requests the next collection. Written with
+    /// the world stopped (or at policy install); read by allocating workers.
+    alloc_trigger: std.atomic.Value(u64) = .init(std.math.maxInt(u64)),
     /// Estimated live bytes in the old generation: the full live set after a
     /// major, plus each later minor's survivors.
     old_bytes: u64 = 0,
@@ -699,6 +720,9 @@ pub const ObjectHeap = struct {
     /// allocator can reuse heap addresses, so a stale slot would match
     /// pointer equality even though it refers to a freed heap.
     token: u64,
+    /// Incremental-evaluation tables (null unless enabled; see
+    /// `enableIncremental`).
+    incremental: ?*incremental.Tables = null,
     /// Collection policy, barriers, bitmaps, and parallel minor-sweep state.
     collection: HeapCollectionState,
     /// Shared immutable singletons for `[]` and `{}`: every empty list/attrs
@@ -772,6 +796,10 @@ pub const ObjectHeap = struct {
     }
 
     pub fn deinit(self: *ObjectHeap) void {
+        if (self.incremental) |inc| {
+            inc.deinit(self.allocator);
+            self.allocator.destroy(inc);
+        }
         self.effect_groups.deinit(self.allocator);
         self.failure_store.deinit();
         self.discarded_object_tails.deinit(self.allocator);
@@ -825,6 +853,26 @@ pub const ObjectHeap = struct {
         }
     }
 
+    /// One past every object allocated so far, when that is a point all later
+    /// allocations lie at or above: no partly used object chunk, or exactly
+    /// one that is the last reserved (its cursor). Null otherwise.
+    pub fn allocatedObjectsEnd(self: *const ObjectHeap) ?ObjectId {
+        const count = self.objects.count();
+        var open: ?ObjectId = null;
+        var partial: usize = 0;
+        for (self.worker_locals) |*l| {
+            if (l.object.end <= l.object.cursor) continue;
+            partial += 1;
+            if (ObjectStore.globalIdOf(l.object.segment, l.object.end) == count)
+                open = ObjectStore.globalIdOf(l.object.segment, l.object.cursor);
+        }
+        return switch (partial) {
+            0 => count,
+            1 => open,
+            else => null,
+        };
+    }
+
     /// Discard every worker's partially-used object TLAB at GC arming: the
     /// reserved ids below the new tracking boundary must not be handed out
     /// again (so subsequent allocations enter the young-slot lists). Record
@@ -840,6 +888,44 @@ pub const ObjectHeap = struct {
             }
             l.object = .{};
         }
+    }
+
+    /// Ids of object slots currently on a free list (their contents are stale
+    /// dead objects). Caller owns the result; world stopped.
+    pub fn freeObjectBits(self: *const ObjectHeap, allocator: std.mem.Allocator) !std.DynamicBitSetUnmanaged {
+        var bits = try std.DynamicBitSetUnmanaged.initEmpty(allocator, self.objects.count());
+        for (self.gc_shared_free_objects.items) |id| bits.set(id);
+        for (self.worker_locals) |*local| for (local.gc_free_objects.items) |id| bits.set(id);
+        return bits;
+    }
+
+    /// Image save (world stopped): copy borrowed, compiler-owned attr
+    /// positions into the heap's own store, so the object carries no
+    /// process-local pointer. The copy is owned by the attrset like any
+    /// dynamically built positions.
+    pub fn internalizeAttrPositions(self: *ObjectHeap, attrs: *AttrsObject) !void {
+        if (!attrs.positions.isBorrowed()) return;
+        const len = attrs.positions.len;
+        const src = attrs.positions.storage.borrowed[0..len];
+        const range = try self.reserveAttrPositionsLocal(len);
+        @memcpy(self.attr_positions.sliceMut(range), src);
+        attrs.positions = AttrPositions.fromRange(range);
+    }
+
+    /// Image save (world stopped): hand every reserved-but-unfilled object
+    /// slot — current worker chunks and the tails discarded at arming — to
+    /// the shared free list, so the image describes each slot as live or free.
+    pub fn gcRetireObjectChunks(self: *ObjectHeap) void {
+        self.discardObjectTLABs();
+        // Slots below the sweep floor (a tail retired when the bootstrap set
+        // closed) must stay unused: an object placed there would be pinned.
+        const floor = self.gcSweepFloor();
+        for (self.discarded_object_tails.items) |tail| {
+            var id = @max(tail[0], floor);
+            while (id < tail[1]) : (id += 1) self.gc_shared_free_objects.append(self.allocator, id) catch return;
+        }
+        self.discarded_object_tails.clearRetainingCapacity();
+        self.gc_shared_free_count.store(self.gc_shared_free_objects.items.len, .release);
     }
 
     pub fn objectSnapshot(self: *const ObjectHeap, allocator: std.mem.Allocator) !ObjectSnapshot {
@@ -1058,6 +1144,306 @@ pub const ObjectHeap = struct {
 
     pub inline fn currentLocal(self: *ObjectHeap) *HeapLocal {
         return &self.worker_locals[worker_id_mod.currentId()];
+    }
+
+    /// Turn on incremental-evaluation tracking (footprints and retained
+    /// targets; see runtime/incremental.zig). Must precede evaluation.
+    pub fn enableIncremental(self: *ObjectHeap) !void {
+        if (self.incremental != null) return;
+        const tables = try self.allocator.create(incremental.Tables);
+        errdefer self.allocator.destroy(tables);
+        tables.* = try incremental.Tables.init(object_max_slots);
+        self.incremental = tables;
+    }
+
+    /// Incremental revision (world stopped): flag every settled thunk whose
+    /// footprint intersects `changed` as suspect (it may be stale) and collect
+    /// it for verification (expr/eval/verify.zig).
+    pub fn incrementalMarkSuspects(self: *ObjectHeap, allocator: std.mem.Allocator, changed: incremental.Footprint, out: *std.ArrayListUnmanaged(ObjectId)) !void {
+        const inc = self.incremental orelse return;
+        const count = self.objects.count();
+        var id: ObjectId = 0;
+        while (id < count) : (id += 1) {
+            if (inc.footprints[id] & changed == 0) continue;
+            const object = self.objects.getMut(id);
+            if (object.* != .thunk) continue;
+            const thunk = &object.thunk;
+            const state = thunk.future.stateField(.monotonic);
+            if (state != .resolved and state != .errored) continue;
+            thunk.markSuspect();
+            try out.append(allocator, id);
+        }
+    }
+
+    /// The footprint accumulator of the computation running on this thread.
+    pub inline fn incAcc(self: *ObjectHeap) *incremental.Footprint {
+        const local = self.currentLocal();
+        return local.inc_acc orelse &local.inc_default;
+    }
+
+    /// Install the running fiber's accumulator and edge buffer (null: the
+    /// thread defaults).
+    pub inline fn setIncContext(self: *ObjectHeap, acc: ?*incremental.Footprint, edges: ?*std.ArrayListUnmanaged(incremental.Edge), naming: ?*incremental.Naming) void {
+        const local = self.currentLocal();
+        local.inc_acc = acc;
+        local.inc_edges = edges;
+        local.inc_naming = naming;
+    }
+
+    /// The running thread's buffer into the incremental edge store.
+    pub inline fn incEdgeTlab(self: *ObjectHeap) *incremental.EdgeStore.Tlab {
+        return &self.currentLocal().inc_edge_tlab;
+    }
+
+    /// The running computation's nominal-reuse naming state.
+    pub inline fn incNaming(self: *ObjectHeap) *incremental.Naming {
+        const local = self.currentLocal();
+        return local.inc_naming orelse &local.inc_naming_default;
+    }
+
+    /// Nominal reuse (runtime/incremental.zig `Naming`): name the object
+    /// about to be built from `code`, `values` and `extra`, and return the
+    /// previous revision's identical object if there is one (still a `tag`).
+    inline fn reuseNamed(self: *ObjectHeap, code: u64, values: []const Value, extra: u64, tag: std.meta.Tag(Object), name_out: *u64, sig_out: *u64) ?ObjectId {
+        const inc = self.incremental.?;
+        const name = self.incNaming().next(code);
+        name_out.* = name;
+        if (name == 0) return null;
+        const sig = incremental.signature(code, values, extra);
+        sig_out.* = sig;
+        const id = inc.lookup(name, sig) orelse return null;
+        if (std.meta.activeTag(self.objects.get(id).*) != tag) return null;
+        _ = inc.reused.fetchAdd(1, .monotonic);
+        return id;
+    }
+
+    /// Nominal reuse of a thunk (see `reuseNamed`): the previous revision's
+    /// identical thunk, or one of the same name to update in place (Adapton;
+    /// `installUpdate`), or nothing.
+    pub const ThunkReuse = union(enum) { fresh, old: ObjectId, update: ObjectId };
+
+    pub inline fn reuseNamedThunk(self: *ObjectHeap, code: u64, values: []const Value, extra: u64, name_out: *u64, sig_out: *u64) ThunkReuse {
+        const inc = self.incremental.?;
+        const naming = self.incNaming();
+        const name = naming.next(code);
+        name_out.* = name;
+        if (name == 0) return .fresh;
+        const sig = incremental.signature(code, values, extra);
+        sig_out.* = sig;
+        const id = inc.lookupName(name) orelse return .fresh;
+        if (self.objects.get(id).* != .thunk) return .fresh;
+        if (inc.sigs[id] == sig) {
+            _ = inc.reused.fetchAdd(1, .monotonic);
+            return .{ .old = id };
+        }
+        if (!naming.update or !inc.in_place.load(.acquire)) return .fresh;
+        return .{ .update = id };
+    }
+
+    /// Install `new`'s target into the previous revision's thunk `id` (same
+    /// name, different content), keeping `id`'s identity: everything that
+    /// captured the old thunk now sees the new computation. An unevaluated
+    /// thunk just takes the target; a settled one keeps its value (for early
+    /// cutoff), retains the new target, and is flagged updated: it is red,
+    /// and every thunk that read it is dirtied. False when the slot can't be
+    /// updated (its readers are untracked, or it is being evaluated): the
+    /// caller allocates fresh.
+    pub fn installUpdate(self: *ObjectHeap, id: ObjectId, new: Thunk, sig: u64) bool {
+        const inc = self.incremental.?;
+        const t = &self.objects.getMut(id).thunk;
+        if (t.targetKind() != new.targetKind()) return false;
+        const raw = t.future.state.load(.acquire);
+        if (raw == future_mod.poisoned_state) return false;
+        switch (@as(future_mod.FutureState, @enumFromInt(future_mod.stateFieldRaw(raw)))) {
+            .unresolved => {
+                // Take the slot (a racing force parks until the reset).
+                const busy = (raw & ~future_mod.state_field_mask) | @intFromEnum(future_mod.FutureState.evaluating);
+                if (t.future.state.cmpxchgStrong(raw, busy, .acquire, .monotonic) != null) return false;
+                self.gcReleaseThunkSpill(t);
+                t.payload = new.payload;
+                t.future.reset();
+            },
+            .resolved, .errored => {
+                const saved = &inc.saved[id];
+                // Its readers recorded an edge only if it had a footprint (an
+                // errored thunk retains its target regardless).
+                if (!saved.valid or inc.footprints[id] == 0) return false;
+                saved.checkKind(t.targetKind());
+                const old_range: ?BytecodeThunk.SpillRange = switch (t.targetKind()) {
+                    .bytecode => saved.target.bytecode.spillRange(),
+                    .deferred => saved.target.deferred.spillRange(),
+                    else => null,
+                };
+                if (old_range) |r| if (self.collection.root_active)
+                    self.currentLocal().gc_free_values.push(self.allocator, r.segment, r.offset, r.len);
+                saved.target = new.payload.target;
+                inc.sigs[id] = sig;
+                self.noteUpdate();
+                self.logUpdated(id, t);
+                return true;
+            },
+            else => return false,
+        }
+        inc.sigs[id] = sig;
+        self.noteUpdate();
+        return true;
+    }
+
+    /// An object's meaning changed in place: caches keyed by object identity
+    /// (the token-keyed thread caches, lazy derivations) may be stale.
+    fn noteUpdate(self: *ObjectHeap) void {
+        _ = self.incremental.?.updates.fetchAdd(1, .monotonic);
+        self.token = next_heap_token.fetchAdd(1, .monotonic);
+    }
+
+    /// Settled thunk `id` was updated in place: it is red (recomputed by the
+    /// verification pass, which then pushes any change to its readers), and
+    /// suspect until then, so nothing reads its old value meanwhile.
+    fn logUpdated(self: *ObjectHeap, id: ObjectId, t: *Thunk) void {
+        const inc = self.incremental.?;
+        _ = incremental.Tables.setBit(inc.updated, id);
+        t.markSuspect();
+        inc.updated_log.append(self.allocator, .{ .id = id, .gen = inc.gens[id] & ((1 << 30) - 1) }) catch @panic("incremental: update log exhausted");
+    }
+
+    /// A named thunk with an inline target (closure, pass-through, attribute
+    /// access): reused, updated in place, or added.
+    pub inline fn addNamedThunk(self: *ObjectHeap, thunk: Thunk, code: u64, values: []const Value, extra: u64) !ObjectId {
+        if (self.incremental == null) return self.add(.{ .thunk = thunk });
+        return self.addNamedThunkIncremental(thunk, code, values, extra);
+    }
+
+    fn addNamedThunkIncremental(self: *ObjectHeap, thunk: Thunk, code: u64, values: []const Value, extra: u64) !ObjectId {
+        var name: u64 = 0;
+        var sig: u64 = 0;
+        switch (self.reuseNamedThunk(code, values, extra, &name, &sig)) {
+            .old => |id| return id,
+            .update => |id| if (self.installUpdate(id, thunk, sig)) return id,
+            .fresh => {},
+        }
+        return self.noteNamedThunk(try self.add(.{ .thunk = thunk }), name, sig);
+    }
+
+    pub const closure_thunk_code_tag: u64 = 6 << 40;
+    pub const pass_through_code_tag: u64 = 7 << 40;
+    pub const attr_access_code_tag: u64 = 8 << 40;
+    pub const builtin_closure_code_tag: u64 = 9 << 40;
+    pub const partial_app_code_tag: u64 = 10 << 40;
+    pub const binding_cell_code_tag: u64 = 11 << 40;
+
+    /// Note a freshly created object's name (public for the VM's binding
+    /// cells).
+    pub fn noteNamedPublic(self: *ObjectHeap, id: ObjectId, name: u64, sig: u64) ObjectId {
+        return self.noteNamedThunk(id, name, sig);
+    }
+
+    /// Binding cells (recursive `let`): the cell's identity is chosen at
+    /// `cell_init`, before its value exists, so a re-execution takes the
+    /// previous revision's cell by name alone and compares at `cell_set`
+    /// (`rebindCell`). Returns the claimed old cell, or null.
+    pub fn reclaimCell(self: *ObjectHeap, name: u64, claimer: future_mod.ClaimerId) ?ObjectId {
+        const inc = self.incremental.?;
+        if (!inc.in_place.load(.acquire) or !self.incNaming().update) return null;
+        const id = inc.lookupName(name) orelse return null;
+        const object = self.objects.getMut(id);
+        if (object.* != .thunk) return null;
+        const t = &object.thunk;
+        if (t.targetKind() != .pass_through) return null;
+        if (incremental.Tables.testBit(inc.updated, id)) return null;
+        const raw = t.future.state.load(.acquire);
+        if (raw == future_mod.poisoned_state) return null;
+        const busy = (raw & ~future_mod.state_field_mask) | @intFromEnum(future_mod.FutureState.evaluating);
+        switch (@as(future_mod.FutureState, @enumFromInt(future_mod.stateFieldRaw(raw)))) {
+            .unresolved => {
+                if (t.future.state.cmpxchgStrong(raw, busy, .acquire, .monotonic) != null) return null;
+                t.future.claimer.store(claimer, .release);
+                _ = incremental.Tables.setBit(inc.updated, id); // "fresh" binding: no comparison
+            },
+            .resolved => {
+                if (!inc.saved[id].valid) return null;
+                // Park the old value in the (unobservable) placeholder target,
+                // where the collector traces it, until `rebindCell`.
+                const old = t.payload.result;
+                if (t.future.state.cmpxchgStrong(raw, busy, .acquire, .monotonic) != null) return null;
+                t.payload = .{ .target = .{ .pass_through = old } };
+                t.future.claimer.store(claimer, .release);
+            },
+            else => return null,
+        }
+        return id;
+    }
+
+    /// `cell_set` on a cell taken by `reclaimCell`. If the binding is the
+    /// one the cell had, the cell is settled again with its old value;
+    /// otherwise it keeps the old value for cutoff, retains the new binding,
+    /// and is updated (red; its readers dirtied). False when `id` is an
+    /// ordinary cell (publish as usual).
+    pub fn rebindCell(self: *ObjectHeap, id: ObjectId, value: Value) bool {
+        const inc = self.incremental orelse return false;
+        const t = &self.objects.getMut(id).thunk;
+        if (!inc.isMemoized(id)) return false;
+        if (incremental.Tables.testBit(inc.updated, id)) {
+            // Taken unevaluated: publish as a fresh binding.
+            incremental.Tables.clearBit(inc.updated, id);
+            return false;
+        }
+        if (t.future.stateField(.acquire) != .evaluating) return false;
+        const saved = &inc.saved[id];
+        if (!saved.valid) return false;
+        const old = t.payload.target.pass_through;
+        const same = saved.target.pass_through.bits == value.bits;
+        if (!same) {
+            saved.target = .{ .pass_through = value };
+            self.noteUpdate();
+            // Suspect before the value is visible again.
+            self.logUpdated(id, t);
+        } else _ = inc.reused.fetchAdd(1, .monotonic);
+        t.resolve(old);
+        return true;
+    }
+
+    const deferred_code_tag: u64 = 1 << 40;
+    const list_code_tag: u64 = 2 << 40;
+    const closure_code_tag: u64 = 3 << 40;
+    const attrs_code_tag: u64 = 4 << 40;
+    const string_code_tag: u64 = 5 << 40;
+
+    fn positionsDigest(entries: []const AttrPosEntry) u64 {
+        return std.hash.Wyhash.hash(entries.len, std.mem.sliceAsBytes(entries));
+    }
+
+    /// `noteNamed` for a fresh thunk, which is also born with its creator's
+    /// footprint so far: its target may be built from what the creator read,
+    /// so whoever reads it must record the edge (an in-place update of it is
+    /// then visible to them; `installUpdate`).
+    inline fn noteNamedThunk(self: *ObjectHeap, id: ObjectId, name: u64, sig: u64) ObjectId {
+        if (self.incremental) |inc| {
+            const birth = self.incAcc().*;
+            if (birth != 0) inc.footprints[id] = birth;
+        }
+        return self.noteNamed(id, name, sig);
+    }
+
+    inline fn noteNamed(self: *ObjectHeap, id: ObjectId, name: u64, sig: u64) ObjectId {
+        if (name != 0) {
+            const inc = self.incremental.?;
+            inc.names[id] = name;
+            inc.sigs[id] = sig;
+        }
+        return id;
+    }
+
+    /// The running computation's dependency-edge buffer.
+    pub inline fn incEdges(self: *ObjectHeap) *std.ArrayListUnmanaged(incremental.Edge) {
+        const local = self.currentLocal();
+        return local.inc_edges orelse &local.inc_edges_default;
+    }
+
+    /// Record that the running computation read `edge`'s value.
+    /// (No deduplication here: the buffer's tail may belong to an enclosing
+    /// frame. Frames deduplicate their own slice when they publish.)
+    pub inline fn incRecord(self: *ObjectHeap, edge: incremental.Edge) void {
+        self.incEdges().append(self.allocator, edge) catch @panic("incremental: dependency buffer exhausted");
     }
 
     /// Update this worker thread's creation-context flag (see
@@ -1661,7 +2047,7 @@ pub const ObjectHeap = struct {
     /// (non-moving) collection to run at the next forceThunk safepoint — it marks
     /// live, promotes survivors in place, and frees dead ranges to the free lists.
     inline fn gcCheckThreshold(self: *ObjectHeap) void {
-        if (self.totalReservedBytes() >= self.collection.threshold_bytes) self.collection.collect_requested.store(true, .monotonic);
+        if (self.totalReservedBytes() >= self.collection.threshold_bytes.load(.monotonic)) self.collection.collect_requested.store(true, .monotonic);
     }
 
     /// Register the collect callback. Fired at
@@ -1807,7 +2193,7 @@ pub const ObjectHeap = struct {
         const n = local.gc_alloc_pending;
         local.gc_alloc_pending = 0;
         const total = self.collection.alloc_since_gc.fetchAdd(n, .monotonic) + n;
-        if (total >= self.collection.alloc_trigger and !self.collection.collect_requested.load(.monotonic))
+        if (total >= self.collection.alloc_trigger.load(.monotonic) and !self.collection.collect_requested.load(.monotonic))
             self.collection.collect_requested.store(true, .monotonic);
     }
 
@@ -1939,7 +2325,9 @@ pub const ObjectHeap = struct {
     /// Lowest ObjectId a major sweep may reclaim: the pre-arming boundary in
     /// constrained mode (`collection.root_always`), else the arming boundary (pre-arming
     /// region pinned). Doubles as the detector's read-after-free assert floor.
-    inline fn gcSweepFloor(self: *const ObjectHeap) ObjectId {
+    /// Lowest id a sweep may free: everything below it is pinned for the
+    /// heap's life and must be treated as a root by a full mark.
+    pub inline fn gcSweepFloor(self: *const ObjectHeap) ObjectId {
         return if (self.collection.root_always) self.collection.bootstrap_end else self.collection.track_from;
     }
 
@@ -1950,8 +2338,23 @@ pub const ObjectHeap = struct {
     pub fn gcPresizeAllocBits(self: *ObjectHeap) void {
         if (comptime !gc_debug) return;
         const words = (@as(usize, object_max_slots) + 63) >> 6;
+        // Already sized (before any thread could set a bit): keep the bits.
+        if (self.collection.alloc_bits.len == words) return;
         self.collection.alloc_bits = self.allocator.realloc(self.collection.alloc_bits, words) catch self.collection.alloc_bits;
         @memset(self.collection.alloc_bits, 0);
+    }
+
+    /// Detector build, after a heap image load: every loaded slot at or
+    /// above the sweep floor that is not on a free list is allocated.
+    pub fn gcMarkLoadedAllocated(self: *ObjectHeap) void {
+        if (comptime !gc_debug) return;
+        const n = self.objects.count();
+        if ((@as(usize, n) + 63) >> 6 > self.collection.alloc_bits.len) self.gcPresizeAllocBits();
+        gcSetBitRange(self.collection.alloc_bits, self.gcSweepFloor(), n);
+        for (self.gc_shared_free_objects.items) |id| {
+            const word = id >> 6;
+            if (word < self.collection.alloc_bits.len) self.collection.alloc_bits[word] &= ~(@as(u64, 1) << @intCast(id & 63));
+        }
     }
 
     pub fn gcReconstructAllocBits(self: *ObjectHeap) void {
@@ -1970,6 +2373,11 @@ pub const ObjectHeap = struct {
             const hi = ObjectStore.globalIdOf(wl.object.segment, wl.object.end);
             if (hi > lo) gcClearBitRange(self.collection.alloc_bits, lo, hi);
         }
+        // Exclude TLAB tails discarded at arming: reserved, never filled, and
+        // above the sweep floor when every allocation is rooted precisely
+        // (`root_always`). Sweeping one would put its ids on a free list that
+        // `gcRetireObjectChunks` later extends with the same tail again.
+        for (self.discarded_object_tails.items) |r| gcClearBitRange(self.collection.alloc_bits, r[0], r[1]);
         // Exclude slots already on any worker's object free list (freed by a
         // prior collection, not yet reused).
         for (self.worker_locals) |*wl| {
@@ -2459,11 +2867,14 @@ pub const ObjectHeap = struct {
 
     pub fn addList(self: *ObjectHeap, items: []const Value) !ObjectId {
         if (items.len == 0) if (self.empty_list_id) |id| return id;
+        var name: u64 = 0;
+        var sig: u64 = 0;
+        if (self.incremental != null) if (self.reuseNamed(list_code_tag, items, 0, .list, &name, &sig)) |old| return old;
         const pending = try self.beginObjectSlot();
         errdefer self.abortObjectSlot(pending);
         const range = try self.reserveValuesLocal(@intCast(items.len));
         @memcpy(self.values.sliceMut(range), items);
-        return self.commitObjectSlot(pending, .{ .list = range });
+        return self.noteNamed(self.commitObjectSlot(pending, .{ .list = range }), name, sig);
     }
 
     pub fn addConcatenatedLists(self: *ObjectHeap, left_id: ObjectId, right_id: ObjectId) !ObjectId {
@@ -2718,7 +3129,17 @@ pub const ObjectHeap = struct {
         values: []const Value,
         positions: AttrPositions,
     ) !ObjectId {
-        return self.addAttrsFromValuesImpl(names, values, positions, .presorted_unique);
+        return self.addAttrsFromValuesNominal(names, values, positions, .presorted_unique);
+    }
+
+    fn addAttrsFromValuesNominal(self: *ObjectHeap, names: []const InternId, values: []const Value, positions: AttrPositions, ordering: AttrOrdering) !ObjectId {
+        if (self.incremental == null) return self.addAttrsFromValuesImpl(names, values, positions, ordering);
+        var name: u64 = 0;
+        var sig: u64 = 0;
+        const pos_digest: u64 = if (positions.kind == .borrowed) positionsDigest(positions.storage.borrowed[0..positions.len]) else positions.len;
+        const extra = incremental.mix(std.hash.Wyhash.hash(0, std.mem.sliceAsBytes(names)), pos_digest);
+        if (self.reuseNamed(attrs_code_tag, values, extra, .attrs, &name, &sig)) |old| return old;
+        return self.noteNamed(try self.addAttrsFromValuesImpl(names, values, positions, ordering), name, sig);
     }
 
     /// `attrs_new_named`: names carry no ordering guarantee.
@@ -2728,7 +3149,7 @@ pub const ObjectHeap = struct {
         values: []const Value,
         positions: AttrPositions,
     ) !ObjectId {
-        return self.addAttrsFromValuesImpl(names, values, positions, .unordered);
+        return self.addAttrsFromValuesNominal(names, values, positions, .unordered);
     }
 
     /// `attrs_new_srt` fast path: the compiler guarantees the pairs
@@ -2741,7 +3162,11 @@ pub const ObjectHeap = struct {
         pairs: []const Value,
         positions: []const AttrPosEntry,
     ) !ObjectId {
-        return self.addAttrsFromStackPairsImpl(pairs, positions, true);
+        if (self.incremental == null) return self.addAttrsFromStackPairsImpl(pairs, positions, true);
+        var name: u64 = 0;
+        var sig: u64 = 0;
+        if (self.reuseNamed(attrs_code_tag | 1, pairs, positionsDigest(positions), .attrs, &name, &sig)) |old| return old;
+        return self.noteNamed(try self.addAttrsFromStackPairsImpl(pairs, positions, true), name, sig);
     }
 
     fn addAttrsFromStackPairsImpl(
@@ -2813,16 +3238,31 @@ pub const ObjectHeap = struct {
     }
 
     pub fn addClosure(self: *ObjectHeap, chunk_id: ChunkId, upvalues: []const Value) !ObjectId {
+        var name: u64 = 0;
+        var sig: u64 = 0;
+        if (self.incremental != null) if (self.reuseNamed(closure_code_tag | chunk_id, upvalues, 0, .closure, &name, &sig)) |old| return old;
         const pending = try self.beginObjectSlot();
         errdefer self.abortObjectSlot(pending);
         const range = try self.appendValues(upvalues);
-        return self.commitObjectSlot(pending, .{ .closure = .{
+        return self.noteNamed(self.commitObjectSlot(pending, .{ .closure = .{
             .chunk_id = chunk_id,
             .upvalues = range,
-        } });
+        } }), name, sig);
     }
 
-    pub fn addBuiltinClosure(self: *ObjectHeap, builtin_id: u16, args: []const Value) !ObjectId {
+    pub inline fn addBuiltinClosure(self: *ObjectHeap, builtin_id: u16, args: []const Value) !ObjectId {
+        if (self.incremental == null) return self.addBuiltinClosureFresh(builtin_id, args);
+        return self.addBuiltinClosureNamed(builtin_id, args);
+    }
+
+    fn addBuiltinClosureNamed(self: *ObjectHeap, builtin_id: u16, args: []const Value) !ObjectId {
+        var name: u64 = 0;
+        var sig: u64 = 0;
+        if (self.incremental != null) if (self.reuseNamed(builtin_closure_code_tag | builtin_id, args, 0, .builtin_closure, &name, &sig)) |old| return old;
+        return self.noteNamed(try self.addBuiltinClosureFresh(builtin_id, args), name, sig);
+    }
+
+    fn addBuiltinClosureFresh(self: *ObjectHeap, builtin_id: u16, args: []const Value) !ObjectId {
         const pending = try self.beginObjectSlot();
         errdefer self.abortObjectSlot(pending);
         const range = try self.appendValues(args);
@@ -2838,7 +3278,19 @@ pub const ObjectHeap = struct {
 
     /// Build a partial-application object from `func` (an arity>1 closure
     /// or another PAP's underlying closure) and the args supplied so far.
-    pub fn addPartialApp(self: *ObjectHeap, func: Value, args: []const Value) !ObjectId {
+    pub inline fn addPartialApp(self: *ObjectHeap, func: Value, args: []const Value) !ObjectId {
+        if (self.incremental == null) return self.addPartialAppFresh(func, args);
+        return self.addPartialAppNamed(func, args);
+    }
+
+    fn addPartialAppNamed(self: *ObjectHeap, func: Value, args: []const Value) !ObjectId {
+        var name: u64 = 0;
+        var sig: u64 = 0;
+        if (self.incremental != null) if (self.reuseNamed(partial_app_code_tag, args, func.bits, .partial_app, &name, &sig)) |old| return old;
+        return self.noteNamed(try self.addPartialAppFresh(func, args), name, sig);
+    }
+
+    fn addPartialAppFresh(self: *ObjectHeap, func: Value, args: []const Value) !ObjectId {
         const pending = try self.beginObjectSlot();
         errdefer self.abortObjectSlot(pending);
         const range = try self.appendValues(args);
@@ -2865,6 +3317,25 @@ pub const ObjectHeap = struct {
     /// existing segments and allocation is not a GC safepoint, so the
     /// input slices stay valid throughout.
     pub fn addHeapStringParts(self: *ObjectHeap, parts: []const []const u8, total: u32) !ObjectId {
+        var sig: u64 = 0;
+        if (self.incremental) |inc| {
+            var h = std.hash.Wyhash.init(string_code_tag);
+            for (parts) |s| h.update(s);
+            sig = h.final() | 1;
+            if (inc.lookupString(sig)) |id| {
+                const want: std.meta.Tag(Object) = if (total <= InlineStringObject.capacity) .heap_string_inline else .heap_string;
+                if (std.meta.activeTag(self.objects.get(id).*) == want) {
+                    _ = inc.reused.fetchAdd(1, .monotonic);
+                    return id;
+                }
+            }
+        }
+        const id = try self.addHeapStringPartsFresh(parts, total);
+        if (self.incremental) |inc| inc.sigs[id] = sig; // unnamed: content-addressed
+        return id;
+    }
+
+    fn addHeapStringPartsFresh(self: *ObjectHeap, parts: []const []const u8, total: u32) !ObjectId {
         // Short text lives inline in the slot: one allocation, no range.
         if (total <= InlineStringObject.capacity) {
             var obj: InlineStringObject = .{ .len = @intCast(total), .text = undefined };
@@ -2911,28 +3382,70 @@ pub const ObjectHeap = struct {
     }
 
     pub fn addBytecodeThunk(self: *ObjectHeap, chunk_id: ChunkId, upvalues: []const Value) !ObjectId {
+        if (self.incremental != null) return self.addBytecodeThunkNamed(chunk_id, upvalues);
         // Inline-storage thunks (<= inline_capacity upvalues) need no
         // `values`-store allocation — `initBytecode` copies them into the
         // thunk. Only wider captures spill to a stable slice.
-        if (upvalues.len <= BytecodeThunk.inline_capacity) {
+        if (upvalues.len <= BytecodeThunk.inline_capacity)
             return self.add(.{ .thunk = Thunk.initBytecode(chunk_id, upvalues) });
-        }
         const pending = try self.beginObjectSlot();
         errdefer self.abortObjectSlot(pending);
         const range = try self.appendValues(upvalues);
         return self.commitObjectSlot(pending, .{ .thunk = Thunk.initBytecodeSpilled(chunk_id, self.values.slice(range), range.segment, range.offset) });
     }
 
+    /// `addBytecodeThunk` under incremental evaluation: named, reused, or
+    /// updated in place.
+    fn addBytecodeThunkNamed(self: *ObjectHeap, chunk_id: ChunkId, upvalues: []const Value) !ObjectId {
+        var name: u64 = 0;
+        var sig: u64 = 0;
+        var update: ?ObjectId = null;
+        switch (self.reuseNamedThunk(chunk_id, upvalues, 0, &name, &sig)) {
+            .old => |id| return id,
+            .update => |id| update = id,
+            .fresh => {},
+        }
+        if (upvalues.len <= BytecodeThunk.inline_capacity) {
+            const t = Thunk.initBytecode(chunk_id, upvalues);
+            if (update) |id| if (self.installUpdate(id, t, sig)) return id;
+            return self.noteNamedThunk(try self.add(.{ .thunk = t }), name, sig);
+        }
+        const range = try self.appendValues(upvalues);
+        const t = Thunk.initBytecodeSpilled(chunk_id, self.values.slice(range), range.segment, range.offset);
+        if (update) |id| if (self.installUpdate(id, t, sig)) return id;
+        const pending = try self.beginObjectSlot();
+        return self.noteNamedThunk(self.commitObjectSlot(pending, .{ .thunk = t }), name, sig);
+    }
+
     /// A deferred-compile thunk (lazy per-attr compilation). Same inline
     /// (<= inline_capacity) vs. spilled-slice storage split as `addBytecodeThunk`.
     pub fn addDeferredThunk(self: *ObjectHeap, deferred_id: u32, env: []const Value) !ObjectId {
-        if (env.len <= DeferredThunk.inline_capacity) {
-            return self.add(.{ .thunk = Thunk.initDeferred(deferred_id, env) });
+        if (self.incremental == null) {
+            if (env.len <= DeferredThunk.inline_capacity)
+                return self.add(.{ .thunk = Thunk.initDeferred(deferred_id, env) });
+            const pending = try self.beginObjectSlot();
+            errdefer self.abortObjectSlot(pending);
+            const range = try self.appendValues(env);
+            return self.commitObjectSlot(pending, .{ .thunk = Thunk.initDeferredSpilled(deferred_id, self.values.slice(range), range.segment, range.offset) });
         }
-        const pending = try self.beginObjectSlot();
-        errdefer self.abortObjectSlot(pending);
+        var name: u64 = 0;
+        var sig: u64 = 0;
+        var update: ?ObjectId = null;
+        switch (self.reuseNamedThunk(deferred_code_tag | deferred_id, env, 0, &name, &sig)) {
+            .old => |id| return id,
+            .update => |id| update = id,
+            .fresh => {},
+        }
+        if (env.len <= DeferredThunk.inline_capacity) {
+            const t = Thunk.initDeferred(deferred_id, env);
+            if (update) |id| if (self.installUpdate(id, t, sig)) return id;
+            return self.noteNamedThunk(try self.add(.{ .thunk = t }), name, sig);
+        }
         const range = try self.appendValues(env);
-        return self.commitObjectSlot(pending, .{ .thunk = Thunk.initDeferredSpilled(deferred_id, self.values.slice(range), range.segment, range.offset) });
+        const t = Thunk.initDeferredSpilled(deferred_id, self.values.slice(range), range.segment, range.offset);
+        if (update) |id| if (self.installUpdate(id, t, sig)) return id;
+        const pending = try self.beginObjectSlot();
+        return self.noteNamedThunk(self.commitObjectSlot(pending, .{ .thunk = t }), name, sig);
     }
 
     /// Wrap `value` in a pre-resolved, undemanded thunk. Used by the
@@ -2960,9 +3473,31 @@ pub const ObjectHeap = struct {
 
     pub fn commitBytecodeThunk(self: *ObjectHeap, pending: PendingBytecodeThunk) !ObjectId {
         const upvalues = self.values.slice(pending.range);
-        if (upvalues.len <= BytecodeThunk.inline_capacity)
-            return self.commitObjectSlot(pending.object, .{ .thunk = Thunk.initBytecode(pending.chunk_id, upvalues) });
-        return self.commitObjectSlot(pending.object, .{ .thunk = Thunk.initBytecodeSpilled(pending.chunk_id, upvalues, pending.range.segment, pending.range.offset) });
+        if (self.incremental == null) {
+            if (upvalues.len <= BytecodeThunk.inline_capacity)
+                return self.commitObjectSlot(pending.object, .{ .thunk = Thunk.initBytecode(pending.chunk_id, upvalues) });
+            return self.commitObjectSlot(pending.object, .{ .thunk = Thunk.initBytecodeSpilled(pending.chunk_id, upvalues, pending.range.segment, pending.range.offset) });
+        }
+        var name: u64 = 0;
+        var sig: u64 = 0;
+        var update: ?ObjectId = null;
+        switch (self.reuseNamedThunk(pending.chunk_id, upvalues, 0, &name, &sig)) {
+            .old => |old| {
+                self.rollbackBytecodeThunk(pending);
+                return old;
+            },
+            .update => |id| update = id,
+            .fresh => {},
+        }
+        const t = if (upvalues.len <= BytecodeThunk.inline_capacity)
+            Thunk.initBytecode(pending.chunk_id, upvalues)
+        else
+            Thunk.initBytecodeSpilled(pending.chunk_id, upvalues, pending.range.segment, pending.range.offset);
+        if (update) |id| if (self.installUpdate(id, t, sig)) {
+            self.abortObjectSlot(pending.object);
+            return id;
+        };
+        return self.noteNamedThunk(self.commitObjectSlot(pending.object, .{ .thunk = t }), name, sig);
     }
 
     /// Return a thunk target's spilled captures once evaluation has unwound

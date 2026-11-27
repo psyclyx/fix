@@ -235,6 +235,7 @@ eval is just the "pin everything" caller of the same machinery.
 | `--gc-budget SIZE` | soft evaluator-heap limit (MiB, or a `k`/`m`/`g` suffix; `0` = never collect; default none — the heap is paced by its live set) → [gc.md](gc.md) |
 | `--hugetlb auto\|on\|off` | back the evaluation heap with explicit 2 MB huge pages (default `auto`: only when the kernel pool has ≥256 MB unreserved capacity). Provision the pool with `sysctl vm.nr_hugepages=N` → [perf/hugetlb.md](perf/hugetlb.md) |
 | `--show-trace` | full evaluation traces on error |
+| `--watch` (eval) | keep running: after printing, re-evaluate whenever a file the evaluation read changes, redoing only the work that read it; file arguments are evaluated as `import <file>` → [incremental.md](incremental.md) |
 | `--debugger` (eval, repl) | pause into the interactive debug console at `builtins.break` and on evaluation errors; forces `--workers=1`. See [The debugger](#the-debugger). |
 | `--color[=auto\|always\|never]` / `--no-color` | color diagnostics; auto disables color off-TTY or under `NO_COLOR`, then selects truecolor from `COLORTERM`, 256-color from `TERM`, or ANSI-16 |
 | `--progress` / `--no-progress` | enable / disable timestamped progress records on stderr |

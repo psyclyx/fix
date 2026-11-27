@@ -199,6 +199,19 @@ pub const RangeFreeList = struct {
         return total;
     }
 
+    /// Visit every free range (`cb(ctx, segment, offset, len)`), in no
+    /// particular order.
+    pub fn forEachRange(self: *const RangeFreeList, ctx: anytype, comptime cb: fn (@TypeOf(ctx), u32, u32, u32) anyerror!void) !void {
+        var it = self.map.iterator();
+        while (it.next()) |entry| {
+            const len = entry.key_ptr.*;
+            for (entry.value_ptr.*.ranges.items) |bits| {
+                const loc = unpack(bits);
+                try cb(ctx, loc.segment, loc.offset, len);
+            }
+        }
+    }
+
     pub fn markBitmap(self: *const RangeFreeList, comptime StoreT: type, bitmap: []u64, slot_count: u32) void {
         var it = self.map.iterator();
         while (it.next()) |entry| {

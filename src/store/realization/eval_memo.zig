@@ -12,6 +12,10 @@ pub const SourceMemoHit = struct { store_path: []u8, nar_hash: []u8 };
 
 pub const EvalMemo = struct {
     allocator: std.mem.Allocator,
+    /// Incremental evaluation records every computation's reads; a memo hit
+    /// would hand a value to a second computation without its reads, so
+    /// lookups miss while set (the memos still fill, harmlessly).
+    bypass: bool = false,
     lazy_drv_cache: std.AutoHashMapUnmanaged(u32, LazyDrvEntry) = .empty,
     lazy_drv_mu: sync.SpinMutex = .{},
     source_memo: std.StringHashMapUnmanaged(SourceMemoEntry) = .empty,
@@ -64,6 +68,7 @@ pub const EvalMemo = struct {
         filter_id: ?u32,
         token: ?u64,
     ) !?SourceMemoHit {
+        if (self.bypass) return null;
         const key = try sourceKey(self.allocator, path, name, recursive, filter_id);
         defer self.allocator.free(key);
         self.source_memo_mu.lock();
@@ -111,6 +116,7 @@ pub const EvalMemo = struct {
     }
 
     pub fn lookupLazyDerivation(self: *EvalMemo, attrs_id: u32, token: u64) ?u64 {
+        if (self.bypass) return null;
         self.lazy_drv_mu.lock();
         defer self.lazy_drv_mu.unlock();
         const entry = self.lazy_drv_cache.get(attrs_id) orelse return null;

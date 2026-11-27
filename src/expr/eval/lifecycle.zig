@@ -67,7 +67,15 @@ fn destroy(engine: anytype) void {
     engine.regexes.deinit();
     engine.effects.deinit();
     engine.store.realization.releaseRecipePayloads();
+    engine.sources.files.observer = null;
     engine.sources.files.deinit();
+    for (engine.image_sources.items) |text| engine.allocator.free(text);
+    engine.image_sources.deinit(engine.allocator);
+    if (engine.incremental_inputs) |inputs| {
+        inputs.deinit();
+        engine.allocator.destroy(inputs);
+        engine.incremental_inputs = null;
+    }
     engine.heap.deinit();
 
     // AST arenas outlive the heap thunks that point into deferred entries and

@@ -463,6 +463,17 @@ pub fn StableSegments(comptime T: type, comptime params_in: anytype, comptime Vm
 
         pub const Paired: type = params.paired_second orelse void;
         const paired_enabled = params.paired_second != null;
+        /// Element type of the primary plane, and whether a second plane
+        /// rides beside it (for raw image dumps).
+        pub const Elem = T;
+        pub const has_second = paired_enabled;
+
+        /// Whether `segment` has backing storage. A reservation larger than
+        /// a segment's remaining capacity skips it, leaving earlier segments
+        /// unbacked; their ids are never handed out.
+        pub fn segmentBacked(self: *const Self, segment: u32) bool {
+            return self.segments[segment].load(.acquire) != null;
+        }
         /// Bytes per slot across both planes (T alone when unpaired).
         /// Public: byte-accounting consumers (committed-RSS proxies) must
         /// see the true two-plane cost, not @sizeOf of any one element.

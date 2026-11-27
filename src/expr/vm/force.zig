@@ -9,6 +9,7 @@ const builtin = @import("builtin");
 const vm_mod = @import("context.zig");
 const types = @import("runtime").types;
 const Value = @import("runtime").value.Value;
+const ObjectHeap = @import("runtime").heap.ObjectHeap;
 const ObjectId = types.ObjectId;
 const thunk_mod = @import("runtime").thunk;
 const future_mod = @import("runtime").future;
@@ -106,12 +107,16 @@ pub fn gcUnregisterWorkerCaches(worker_id: u8) void {
 
 /// Mark every registered worker's live memo entries. STW-only (peers parked).
 pub fn gcMarkThunkMemo(tr: *gc.Tracer, heap: *const heap_mod.ObjectHeap) void {
-    for (thread_caches.registered()) |maybe| {
-        const caches = maybe orelse continue;
-        for (&caches.thunk_memo) |*slot| {
-            if (slot.token == heap.token) tr.markValue(heap, slot.value);
+    const Ctx = struct {
+        tr: *gc.Tracer,
+        heap: *const heap_mod.ObjectHeap,
+        fn visit(ctx: @This(), caches: *thread_caches.Caches) void {
+            for (&caches.thunk_memo) |*slot| {
+                if (slot.token == ctx.heap.token) ctx.tr.markValue(ctx.heap, slot.value);
+            }
         }
-    }
+    };
+    thread_caches.forEachRegistered(Ctx{ .tr = tr, .heap = heap }, Ctx.visit);
 }
 
 inline fn memoSlotIndex(chunk: u32, up0: u64, up1: u64) usize {
@@ -268,9 +273,14 @@ pub inline fn forceValueImpl(self: *VM, value: Value, demand: bool) anyerror!Val
     // matched on `discriminant == .thunk`, so the object slot must be
     // a `Thunk`.
     const thunk = self.heap.getThunkAssumeValid(value.asObjectId());
-    if (thunk.future.stateField(.acquire) == .resolved) {
+    const raw_state = thunk.future.state.load(.acquire);
+    if (future_mod.stateFieldRaw(raw_state) == @intFromEnum(future_mod.FutureState.resolved)) {
         const real_demand = demand and !self.speculation.active;
-        if (thunk.hasEffects()) try observeEffectGroup(self, self.heap.effect_groups.of(value.asObjectId()), real_demand);
+        // One mask covers every outcome annotation a reader must honor.
+        if (raw_state & (future_mod.flag_has_effects | future_mod.flag_footprint | future_mod.flag_suspect) != 0) {
+            if (raw_state & future_mod.flag_suspect != 0) return verifyThenForce(self, value, demand);
+            try observeOutcomeFlags(self, value.asObjectId(), raw_state, real_demand);
+        }
         if (real_demand) {
             // Discovery probe: main is the first real demander of an
             // already-resolved thunk ⇒ a helper resolved it ahead of demand.
@@ -295,6 +305,28 @@ pub inline fn forceValueImpl(self: *VM, value: Value, demand: bool) anyerror!Val
     return forceThunkImpl(self, value, demand);
 }
 
+/// A suspect outcome (incremental revision) is verified — kept, or recomputed
+/// in place — before it is read; then the force starts over.
+noinline fn verifyThenForce(self: *VM, value: Value, demand: bool) anyerror!Value {
+    if (try verifySuspect(self, value.asObjectId())) return forceValueImpl(self, value, demand);
+    // Under verification further down this pass: read it as it stands.
+    return forceThunkImpl(self, value, demand);
+}
+
+/// True when the thunk was settled (look again); false to read it as is.
+fn verifySuspect(self: *VM, thunk_id: types.ObjectId) !bool {
+    const hook = self.suspect_hook orelse @panic("incremental: suspect outcome outside a verification pass");
+    return hook.verify(hook.context, self, thunk_id);
+}
+
+/// Cold half of the resolved fast path: charge the outcome's footprint
+/// (incremental evaluation) and commit or propagate its effect group.
+noinline fn observeOutcomeFlags(self: *VM, thunk_id: types.ObjectId, raw_state: u32, demand: bool) !void {
+    if (raw_state & future_mod.flag_footprint != 0) incObserve(self, thunk_id);
+    if (raw_state & future_mod.flag_has_effects != 0)
+        try observeEffectGroup(self, self.heap.effect_groups.of(thunk_id), demand);
+}
+
 /// Follow a chain of forwarding thunks to the WHNF at its end. Resolved links
 /// can be read directly behind their state acquire; an unresolved or busy link
 /// goes through the normal force protocol. In particular, a helper that reaches
@@ -307,6 +339,8 @@ fn derefForwarder(self: *VM, start: Value, demand: bool) anyerror!Value {
         const t = self.heap.getThunkAssumeValid(r.asObjectId());
         if (@intFromEnum(t.future.stateField(.acquire)) != @intFromEnum(future_mod.FutureState.resolved))
             return forceValueImpl(self, r, demand);
+        if (t.isSuspect()) return forceValueImpl(self, r, demand);
+        incObserve(self, r.asObjectId());
         if (t.hasEffects()) try observeEffectGroup(self, self.heap.effect_groups.of(r.asObjectId()), demand and !self.speculation.active);
         if (demand) t.markDemanded();
         r = t.payload.result;
@@ -662,6 +696,120 @@ inline fn resolveDispatch(self: *VM, thunk: *Thunk, value: Value) void {
     if (self.solo) thunk.resolveSolo(value) else thunk.resolve(value);
 }
 
+// --- incremental evaluation (runtime/incremental.zig) ----------------------
+
+/// Reading a resolved (or errored) thunk's outcome makes the current
+/// computation depend on everything that thunk read.
+pub inline fn incObserve(self: *VM, thunk_id: types.ObjectId) void {
+    const inc = self.incremental orelse return;
+    const fp = inc.footprint(thunk_id);
+    if (fp == 0) return;
+    self.heap.incAcc().* |= fp;
+    // Only outcomes that read a mutable input can ever change: edges to
+    // anything else would never be red.
+    self.heap.incRecord(incremental_rt.thunkEdge(thunk_id, inc.gens[thunk_id]));
+}
+
+const incremental_rt = @import("runtime").incremental;
+
+/// One claimed thunk body's footprint scope. The accumulator lives in the
+/// running fiber (installed by `Worker.runFiber`), so the pointer stays valid
+/// across a park and a migration to another worker.
+const IncFrame = struct {
+    acc: *@import("runtime").incremental.Footprint,
+    outer: @import("runtime").incremental.Footprint,
+    revision: u64,
+    edges: *std.ArrayListUnmanaged(incremental_rt.Edge),
+    edges_start: usize,
+    thunk_id: types.ObjectId,
+    inc: *incremental_rt.Tables,
+    allocator: std.mem.Allocator,
+    /// The thunk's footprint before the body ran (its birth, or its last).
+    birth: @import("runtime").incremental.Footprint,
+    /// The body names what it creates after the thunk (nominal reuse).
+    naming: *incremental_rt.Naming,
+    outer_naming: incremental_rt.Naming,
+
+    inline fn enter(self: *VM, thunk: *const Thunk, thunk_id: types.ObjectId) ?IncFrame {
+        const inc = self.incremental orelse return null;
+        const acc = self.heap.incAcc();
+        const edges = self.heap.incEdges();
+        const naming = self.heap.incNaming();
+        const outer_naming = naming.*;
+        naming.* = incremental_rt.Naming.scoped(inc.names[thunk_id], !self.speculation.active);
+        const frame: IncFrame = .{
+            .birth = inc.footprints[thunk_id],
+            .naming = naming,
+            .outer_naming = outer_naming,
+            .acc = acc,
+            .outer = acc.*,
+            .revision = inc.revision.load(.acquire),
+            .edges = edges,
+            .edges_start = edges.items.len,
+            .thunk_id = thunk_id,
+            .inc = inc,
+            .allocator = self.heap.allocator,
+        };
+        // A body's footprint is what *it* reads, plus what its creator had
+        // read when it created the thunk (`ObjectHeap.noteNamedThunk`), so
+        // that its readers record an edge to it and see an in-place update;
+        // a re-armed thunk keeps its last footprint (docs/incremental.md).
+        // The accumulator starts empty, though: what the body creates is born
+        // with what the body read, not with its own birth (that would charge
+        // every descendant with the first creator's reads).
+        acc.* = 0;
+        // Copy the target before the payload union flips to the result, in
+        // case the outcome must stay re-armable (`incPublish`).
+        inc.saved[thunk_id] = .{ .target = thunk.payload.target };
+        return frame;
+    }
+
+    /// Pop this body's edges and charge the enclosing computation with
+    /// having read this thunk (only an outcome that read a mutable input can
+    /// change, so only then is the edge worth keeping).
+    inline fn leave(frame: IncFrame) void {
+        frame.naming.* = frame.outer_naming;
+        const own = frame.acc.* | frame.birth;
+        frame.acc.* = own | frame.outer;
+        frame.edges.items.len = frame.edges_start;
+        if (own != 0) {
+            const edge = incremental_rt.thunkEdge(frame.thunk_id, frame.inc.gens[frame.thunk_id]);
+            frame.edges.append(frame.allocator, edge) catch @panic("incremental: dependency buffer exhausted");
+        }
+    }
+};
+
+const IncPublish = enum {
+    /// Publish and release the target's captures as usual.
+    release,
+    /// Publish, keeping the target (and the capture range it owns) so a
+    /// revision can re-arm it.
+    retain,
+    /// The body was claimed before a revision that ran while it was parked;
+    /// it may have read pre-revision state. Do not publish: reset it.
+    straddled,
+};
+
+/// At publication of a claimed body's outcome: record its footprint and
+/// decide what publication keeps (see `IncPublish`).
+/// A deterministic failure always keeps its target: its failure record lives
+/// outside the heap, so a heap image re-arms errored thunks instead of
+/// carrying the record (image.zig).
+inline fn incPublish(self: *VM, frame: ?IncFrame, thunk: *Thunk, thunk_id: types.ObjectId, errored: bool) IncPublish {
+    const f = frame orelse return .release;
+    const inc = self.incremental.?;
+    if (inc.revision.load(.acquire) != f.revision) return .straddled;
+    const fp = f.acc.* | f.birth;
+    inc.setFootprint(thunk_id, fp);
+    inc.levels[thunk_id] = inc.levelOf(f.edges.items[f.edges_start..]);
+    inc.setEdges(self.heap.allocator, thunk_id, f.edges.items[f.edges_start..], self.heap.incEdgeTlab()) catch @panic("incremental: edge store exhausted");
+    if (fp == 0 and !errored) return .release;
+    inc.saved[thunk_id].checkKind(thunk.targetKind());
+    inc.saved[thunk_id].valid = true;
+    if (fp != 0) thunk.markHasFootprint();
+    return .retain;
+}
+
 pub fn forceThunkImpl(self: *VM, thunk_val: Value, demand: bool) anyerror!Value {
     pollForCollection(self, thunk_val, demand);
     const t = prof.start(.force_thunk_slow);
@@ -673,6 +821,10 @@ pub fn forceThunkImpl(self: *VM, thunk_val: Value, demand: bool) anyerror!Value 
     while (true) {
         switch (tryForceDispatch(self, thunk)) {
             .already_resolved => |v| {
+                if (self.incremental != null) {
+                    if (thunk.isSuspect()) if (try verifySuspect(self, thunk_id)) continue;
+                    incObserve(self, thunk_id);
+                }
                 if (thunk.hasEffects()) try observeEffectGroup(self, self.heap.effect_groups.of(thunk_id), real_demand);
                 if (real_demand) thunk.markDemanded();
                 return if (v.isThunk()) try derefForwarder(self, v, real_demand) else v;
@@ -682,6 +834,10 @@ pub fn forceThunkImpl(self: *VM, thunk_val: Value, demand: bool) anyerror!Value 
                 return error.RecursiveThunk;
             },
             .errored => |failure| {
+                if (thunk.isSuspect()) {
+                    if (try verifySuspect(self, thunk_id)) continue;
+                }
+                incObserve(self, thunk_id);
                 if (thunk.hasEffects()) try observeEffectGroup(self, self.heap.effect_groups.of(thunk_id), real_demand);
                 self.executionContext().install(failure);
                 if (real_demand)
@@ -701,6 +857,13 @@ pub fn forceThunkImpl(self: *VM, thunk_val: Value, demand: bool) anyerror!Value 
 /// claimed lifecycle in one cold helper leaves outcome dispatch auditable and
 /// adds no allocation, synchronization, or atomic operation to the force path.
 fn forceClaimedThunk(self: *VM, thunk: *Thunk, thunk_id: types.ObjectId, real_demand: bool) anyerror!Value {
+    // Incremental tracking is per-engine and fixed before any VM exists, so
+    // specialize the claimed body: the untracked copy is the plain protocol.
+    if (self.incremental != null) return forceClaimedThunkAs(true, self, thunk, thunk_id, real_demand);
+    return forceClaimedThunkAs(false, self, thunk, thunk_id, real_demand);
+}
+
+fn forceClaimedThunkAs(comptime tracked: bool, self: *VM, thunk: *Thunk, thunk_id: types.ObjectId, real_demand: bool) anyerror!Value {
     // Discovery probe: main out-ran the helpers — this thunk was not resolved
     // ahead of demand, so main must compute it itself.
     var age_t: u64 = std.math.maxInt(u64);
@@ -722,7 +885,9 @@ fn forceClaimedThunk(self: *VM, thunk: *Thunk, thunk_id: types.ObjectId, real_de
     defer if (comptime prof.enabled) prof.ageForceEnd(age_t);
 
     try enforceSpeculationBudget(self, thunk, thunk_id);
-    const memo_key = claimedMemoKey(self, thunk);
+    // The cross-thunk result memo would hand this thunk another thunk's value
+    // without its footprint; incremental evaluation always runs the body.
+    const memo_key = if (!tracked) claimedMemoKey(self, thunk) else null;
     if (memo_key) |key|
         if (reuseMemoizedThunk(self, thunk, thunk_id, key, real_demand)) |value| return value;
 
@@ -755,6 +920,11 @@ fn forceClaimedThunk(self: *VM, thunk: *Thunk, thunk_id: types.ObjectId, real_de
         }
     }
 
+    // Incremental evaluation: this body accumulates its own footprint, which
+    // the forcer inherits.
+    const inc_frame: ?IncFrame = if (tracked) IncFrame.enter(self, thunk, thunk_id) else null;
+    defer if (tracked) if (inc_frame) |frame| frame.leave();
+
     const effect_checkpoint = self.effect_journal.items.len;
     const effect_epoch = self.effect_epoch;
     const pp = if (comptime prof_path.enabled) prof_path.enter(pathKey(self, &thunk.payload.target, thunk.targetKind())) else @as(usize, 0);
@@ -776,13 +946,15 @@ fn forceClaimedThunk(self: *VM, thunk: *Thunk, thunk_id: types.ObjectId, real_de
     if (@frameAddress() < self.executionContextConst().stack_limit)
         return finishClaimedThunkFailure(
             self,
+            inc_frame,
             thunk,
             thunk_id,
             effect_checkpoint,
             vm_trace.stackOverflow(self),
         );
-    const result = evalThunkTarget(self, &thunk.payload.target, thunk.targetKind()) catch |err|
-        return finishClaimedThunkFailure(self, thunk, thunk_id, effect_checkpoint, err);
+    // Inlined as it was before the claimed body gained a tracked twin.
+    const result = @call(.always_inline, evalThunkTarget, .{ self, &thunk.payload.target, thunk.targetKind() }) catch |err|
+        return finishClaimedThunkFailure(self, inc_frame, thunk, thunk_id, effect_checkpoint, err);
 
     // A tail call may leave a forwarding thunk. Force through it before
     // publishing. The outer thunk still contains its evaluation target, so the
@@ -792,12 +964,12 @@ fn forceClaimedThunk(self: *VM, thunk: *Thunk, thunk_id: types.ObjectId, real_de
     rootKeep(self, result);
     const whnf = if (result.isThunk())
         derefForwarder(self, result, real_demand) catch |err|
-            return finishClaimedThunkFailure(self, thunk, thunk_id, effect_checkpoint, err)
+            return finishClaimedThunkFailure(self, inc_frame, thunk, thunk_id, effect_checkpoint, err)
     else
         result;
     rootKeep(self, whnf);
     if (self.speculation.active) attachSpeculativeEffects(self, thunk, thunk_id, effect_checkpoint) catch |err| {
-        publishThunkFailure(self, thunk, thunk_id, err);
+        publishThunkFailureIn(self, inc_frame, thunk, thunk_id, err);
         trace_log.forceExit(self.vm_trace, self.workerId(), thunk_id, false);
         return err;
     };
@@ -809,7 +981,15 @@ fn forceClaimedThunk(self: *VM, thunk: *Thunk, thunk_id: types.ObjectId, real_de
             prof_dup.recordStructural(dup_chunk, dup_shash, cy);
         }
     }
-    self.heap.gcReleaseThunkSpill(thunk);
+    switch (incPublish(self, inc_frame, thunk, thunk_id, false)) {
+        .release => self.heap.gcReleaseThunkSpill(thunk),
+        .retain => {},
+        .straddled => {
+            thunk.reset();
+            trace_log.forceExit(self.vm_trace, self.workerId(), thunk_id, false);
+            return whnf;
+        },
+    }
     resolveDispatch(self, thunk, whnf);
     self.heap.gcRecordEdge(thunk_id, whnf);
     if (memo_key) |key| {
@@ -839,6 +1019,7 @@ fn forceClaimedThunk(self: *VM, thunk: *Thunk, thunk_id: types.ObjectId, real_de
 /// effects and the terminal/reset transition must be identical for both paths.
 fn finishClaimedThunkFailure(
     self: *VM,
+    inc_frame: ?IncFrame,
     thunk: *Thunk,
     thunk_id: types.ObjectId,
     effect_checkpoint: usize,
@@ -847,12 +1028,12 @@ fn finishClaimedThunkFailure(
     if (self.speculation.active and !isTransientThunkError(err)) {
         attachSpeculativeEffects(self, thunk, thunk_id, effect_checkpoint) catch |effect_err| {
             self.executionContext().clearFailure();
-            publishThunkFailure(self, thunk, thunk_id, effect_err);
+            publishThunkFailureIn(self, inc_frame, thunk, thunk_id, effect_err);
             trace_log.forceExit(self.vm_trace, self.workerId(), thunk_id, false);
             return effect_err;
         };
     }
-    publishThunkFailure(self, thunk, thunk_id, err);
+    publishThunkFailureIn(self, inc_frame, thunk, thunk_id, err);
     trace_log.forceExit(self.vm_trace, self.workerId(), thunk_id, false);
     return err;
 }
@@ -1118,7 +1299,7 @@ pub fn evalThunkClosure(self: *VM, closure_val: Value) anyerror!Value {
 }
 
 pub fn makeThunk(self: *VM, closure: Value) !Value {
-    const id = try self.heap.addThunk(Thunk.init(closure));
+    const id = try self.heap.addNamedThunk(Thunk.init(closure), ObjectHeap.closure_thunk_code_tag, &.{closure}, 0);
     recordCreateForClosure(self, id, closure);
     // Solo: nobody could ever run the speculation, and `submit()` would
     // reject it anyway — skip the eligibility predicate (two dependent,
@@ -1142,7 +1323,7 @@ pub fn makeThunk(self: *VM, closure: Value) !Value {
 pub fn makeCell(self: *VM, val: Value) !Value {
     // "Cell" is just a pass-through thunk: the underlying value gets forced
     // and the result memoized in the thunk's resolved slot.
-    const id = try self.heap.addThunk(Thunk.initPassThrough(val));
+    const id = try self.heap.addNamedThunk(Thunk.initPassThrough(val), ObjectHeap.pass_through_code_tag, &.{val}, 0);
     recordCreatePassThrough(self, id);
     return Value.thunk(id);
 }
@@ -1155,6 +1336,19 @@ pub fn makeCell(self: *VM, val: Value) !Value {
 /// and wakes parked waiters.
 pub fn makeBindingCell(self: *VM) !Value {
     const id = try self.heap.addThunk(Thunk.initBindingCell(self.executionContextConst().claimer_id));
+    recordCreatePassThrough(self, id);
+    return Value.thunk(id);
+}
+
+/// `makeBindingCell` for a `let` slot (`code` names the binding site):
+/// under incremental evaluation the cell is named, and a re-execution takes
+/// the previous revision's cell of that name (`ObjectHeap.reclaimCell`).
+pub fn makeNamedBindingCell(self: *VM, code: u64) !Value {
+    if (self.incremental == null) return makeBindingCell(self);
+    const claimer = self.executionContextConst().claimer_id;
+    const name = self.heap.incNaming().next(ObjectHeap.binding_cell_code_tag | code);
+    if (name != 0) if (self.heap.reclaimCell(name, claimer)) |id| return Value.thunk(id);
+    const id = self.heap.noteNamedPublic(try self.heap.addThunk(Thunk.initBindingCell(claimer)), name, 1);
     recordCreatePassThrough(self, id);
     return Value.thunk(id);
 }
@@ -1251,6 +1445,11 @@ fn isTransientThunkError(err: anyerror) bool {
 }
 
 fn publishThunkFailure(self: *VM, thunk: *thunk_mod.Thunk, thunk_id: ObjectId, err: anyerror) void {
+    publishThunkFailureIn(self, null, thunk, thunk_id, err);
+}
+
+/// `publishThunkFailure` from inside a claimed body's incremental frame.
+fn publishThunkFailureIn(self: *VM, frame: ?IncFrame, thunk: *thunk_mod.Thunk, thunk_id: ObjectId, err: anyerror) void {
     if (isTransientThunkError(err)) {
         const ctx = self.executionContext();
         if (ctx.pending()) |failure| if (failure.err() != err) ctx.clearFailure();
@@ -1266,6 +1465,10 @@ fn publishThunkFailure(self: *VM, thunk: *thunk_mod.Thunk, thunk_id: ObjectId, e
     // All fallible sticky-error setup has succeeded and the evaluating frame
     // has unwound. Release spilled captures immediately before overwriting the
     // target arm. Transient/reset paths above deliberately retain them.
-    self.heap.gcReleaseThunkSpill(thunk);
+    switch (incPublish(self, frame, thunk, thunk_id, true)) {
+        .release => self.heap.gcReleaseThunkSpill(thunk),
+        .retain => {},
+        .straddled => return thunk.reset(),
+    }
     thunk.markErrored(failure);
 }

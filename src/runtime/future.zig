@@ -36,6 +36,14 @@ pub const flag_demanded: u32 = 1 << 8;
 pub const flag_kind_shift: u5 = 9;
 pub const flag_kind_mask: u32 = 0b111 << flag_kind_shift;
 pub const flag_has_effects: u32 = 1 << 12;
+/// Incremental evaluation: the outcome read a mutable input (its footprint is
+/// nonzero), so observers must charge that footprint. Lets the resolved fast
+/// path test this and `flag_has_effects` with one mask.
+pub const flag_footprint: u32 = 1 << 13;
+/// Incremental evaluation: during a revision's verification pass, the
+/// outcome may be stale (it read an input that changed) and must be verified
+/// before anyone reads it. Never set outside that serial pass.
+pub const flag_suspect: u32 = 1 << 14;
 
 pub inline fn stateFieldRaw(raw: u32) u32 {
     return raw & state_field_mask;
@@ -347,6 +355,16 @@ pub const Future = struct {
         self.claimer.store(invalid_claimer, .release);
         self.transition(.resolved, .release);
         self.wakeFiberWaiters();
+    }
+
+    /// Incremental re-arm: return a terminal (resolved/errored) future to
+    /// `.unresolved`, keeping only the target-kind bits. Quiescent callers
+    /// only (no claimer, no waiters): the engine holds the world stopped.
+    pub fn rearmQuiescent(self: *Future) void {
+        std.debug.assert(self.waiters.load(.monotonic) == 0);
+        const raw = self.state.load(.monotonic);
+        self.claimer.store(invalid_claimer, .monotonic);
+        self.state.store((raw & flag_kind_mask) | @intFromEnum(FutureState.unresolved), .release);
     }
 
     /// Drop back to `.unresolved` and wake waiters so they can retry.

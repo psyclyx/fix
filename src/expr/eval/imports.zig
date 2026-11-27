@@ -26,10 +26,13 @@ pub const Registry = struct {
     /// distinct lets old normal-evaluation helpers finish against `entries`
     /// while a serial debug run starts from a clean import graph.
     replay_entries: std.StringHashMapUnmanaged(*ImportEntry) = .empty,
+    /// Ordinary entries by `ImportEntry.index` (dependency edges name them).
+    by_index: std.ArrayListUnmanaged(*ImportEntry) = .empty,
     mu: SpinMutex = .{},
 
     pub fn deinit(self: *Registry, allocator: std.mem.Allocator) void {
         self.order.deinit(allocator);
+        self.by_index.deinit(allocator);
         clearEntries(&self.entries, allocator);
         clearEntries(&self.replay_entries, allocator);
     }
@@ -45,9 +48,53 @@ pub const Registry = struct {
         while (it.next()) |kv| {
             const entry = kv.value_ptr.*;
             allocator.free(kv.key_ptr.*);
+            allocator.free(entry.edges);
             allocator.destroy(entry);
         }
         entries.clearAndFree(allocator);
+    }
+
+    /// Incremental revision (world stopped): reset every settled entry whose
+    /// evaluation read a changed input, so the next import re-evaluates the
+    /// file. Returns how many were reset.
+    pub fn markSuspects(self: *Registry, changed: u64) u32 {
+        self.mu.lock();
+        defer self.mu.unlock();
+        var count: u32 = 0;
+        for (self.by_index.items) |entry| {
+            entry.changed = false;
+            if (entry.footprint & changed == 0) continue;
+            const state = entry.future.stateField(.monotonic);
+            if (state != .resolved and state != .errored) continue;
+            entry.suspect = true;
+            count += 1;
+        }
+        return count;
+    }
+
+    pub fn suspectCount(self: *Registry) u32 {
+        self.mu.lock();
+        defer self.mu.unlock();
+        var count: u32 = 0;
+        for (self.by_index.items) |entry| count += @intFromBool(entry.suspect);
+        return count;
+    }
+
+    /// Return a settled entry to unevaluated (world quiescent), keeping its
+    /// identity (index, path) for the dependency edges that name it.
+    pub fn resetEntry(self: *Registry, allocator: std.mem.Allocator, entry: *ImportEntry) void {
+        _ = self;
+        allocator.free(entry.edges);
+        entry.* = .{ .future = future_mod.Future.init(), .index = entry.index, .path = entry.path, .changed = entry.changed };
+    }
+
+    pub fn entryAt(self: *Registry, index: u32) ?*ImportEntry {
+        return if (index < self.by_index.items.len) self.by_index.items[index] else null;
+    }
+
+    pub fn pathOf(self: *Registry, index: u32) ?[]const u8 {
+        const entry = self.entryAt(index) orelse return null;
+        return if (entry.path.len == 0) null else entry.path;
     }
 
     pub fn lookupOrCreate(
@@ -66,7 +113,11 @@ pub const Registry = struct {
         errdefer allocator.free(key);
         const entry = try allocator.create(ImportEntry);
         errdefer allocator.destroy(entry);
-        entry.* = .{ .future = future_mod.Future.init() };
+        entry.* = .{ .future = future_mod.Future.init(), .index = @intCast(self.by_index.items.len), .path = key };
+        if (!replay) try self.by_index.append(allocator, entry);
+        errdefer if (!replay) {
+            _ = self.by_index.pop();
+        };
         try entries.put(allocator, key, entry);
         // Best-effort: the manifest just loses one entry on OOM.
         if (!replay) self.order.append(allocator, key) catch {};
@@ -84,4 +135,17 @@ pub const ImportEntry = struct {
     effect_group: u32 = 0,
     /// Borrowed immutable failure owned by the engine's failure store.
     failure: ?FailureRef = null,
+    /// Incremental evaluation: the mutable inputs this import's evaluation
+    /// read (runtime/incremental.zig). Published with `result`.
+    footprint: u64 = 0,
+    /// Position in `Registry.by_index` (dependency edges name entries by it).
+    index: u32 = 0,
+    /// The registry key (borrowed from the map).
+    path: []const u8 = "",
+    /// Dependency edges of the evaluation that produced `result` (owned).
+    edges: []u64 = &.{},
+    /// Verification-pass state (eval/verify.zig): pending verification, and
+    /// whether this revision's re-evaluation changed the result.
+    suspect: bool = false,
+    changed: bool = false,
 };

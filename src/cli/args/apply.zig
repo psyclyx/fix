@@ -78,6 +78,8 @@ pub fn apply(
         .show_trace => options.show_trace = true,
         .no_show_trace => options.show_trace = false,
         .debugger => options.debugger = true,
+        .watch => options.watch = true,
+        .incremental => options.incremental = true,
         .color => options.color = if (v0) |value| (presentation.parseWhen(value) orelse return error.InvalidColorMode) else .always,
         .no_color => options.color = .never,
         .progress => options.progress = .enabled,

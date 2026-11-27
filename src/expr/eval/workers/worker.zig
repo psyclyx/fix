@@ -364,6 +364,7 @@ pub const Worker = struct {
             f.vm.deinit();
             f.scratch.deinit();
             f.local_trace.deinit();
+            f.ctx.inc_edges.deinit(self.allocator);
             self.allocator.destroy(f);
         }
         self.fibers.deinit(self.allocator);
@@ -715,6 +716,8 @@ pub const Worker = struct {
         // the heap flag is per worker THREAD, so refresh it on every
         // resume. `forceValueSpeculative` keeps it in sync mid-quantum.
         f.vm.heap.setSpecCtx(f.vm.speculation.active);
+        // Likewise the incremental footprint accumulator: the fiber's own.
+        f.vm.heap.setIncContext(&f.ctx.inc_fp, &f.ctx.inc_edges, &f.ctx.inc_naming);
         // Creation-budget re-base: the per-worker `thunks_created` counter
         // advanced while this fiber was parked (other fibers' creations)
         // and may belong to a different worker now (migration). Re-base
@@ -725,6 +728,7 @@ pub const Worker = struct {
         f.in_runfiber.store(1, .release);
         if (comptime prof.enabled) prof.enterFiber(&f.prof_stack);
         f.inner.resume_();
+        f.vm.heap.setIncContext(null, null, null);
         if (comptime prof.enabled) prof.leaveFiber();
         f.in_runfiber.store(0, .release);
         quantumFinish(f, &run_span);

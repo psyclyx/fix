@@ -48,6 +48,8 @@ pub const Context = struct {
     env_map: ?*const std.process.Environ.Map,
     worker_count: u8,
     gc_budget_bytes: ?u64,
+    /// Bootstrap boundary carried by a loaded heap image (see Engine).
+    image_bootstrap_end: ?types.ObjectId = null,
     tracer: *gc.Tracer,
     import_vms: *std.ArrayListUnmanaged(*VM),
     import_vms_mu: *SpinMutex,
@@ -133,7 +135,7 @@ fn logPacer(heap: *ObjectHeap, kind: []const u8, allocated: u64, pause_ns: u64) 
         @as(f64, @floatFromInt(pause_ns)) / 1e6,
         c.old_bytes >> 20,
         c.old_bytes_at_major >> 20,
-        c.alloc_trigger >> 20,
+        c.alloc_trigger.load(.monotonic) >> 20,
         heap.totalReservedBytes() >> 20,
     });
 }
@@ -356,7 +358,20 @@ pub fn installPolicy(ev: Context, step_bytes: u64) void {
     if (step_bytes > 0) return heap_collector.enableCollect(ev.heap, step_bytes);
     const limit = ev.gc_budget_bytes orelse 0;
     if (ev.gc_budget_bytes != null and limit == 0) return; // never collect
-    heap_collector.enablePacing(ev.heap, limit, constrainedMode(ev));
+    // Incremental engines root precisely from the start: a heap image (or a
+    // long-lived engine's history) is then reclaimable by majors instead of
+    // pinned below the arming line.
+    // A resumed heap image arrived collected (its save ran a major): arm only
+    // once this run has allocated the usual margin beyond it.
+    if (ev.image_bootstrap_end != null) ev.heap.collection.pacing.arm_bytes +|= ev.heap.totalReservedBytes();
+    heap_collector.enablePacing(ev.heap, limit, constrainedMode(ev) or ev.heap.incremental != null);
+    if (ev.image_bootstrap_end) |end| {
+        ev.heap.collection.bootstrap_end = end;
+        // Loaded objects were never "filled" in this process; give the
+        // detector build their alloc bits (release builds rebuild the bitmap
+        // at each collection from the id range minus the free lists).
+        ev.heap.gcMarkLoadedAllocated();
+    }
 }
 
 fn envInt(ev: Context, key: []const u8) ?u64 {
@@ -436,6 +451,14 @@ pub fn markRoots(ev: Context, tr: *gc.Tracer) void {
         const entry = e.value_ptr.*;
         if (@intFromEnum(entry.future.stateField(.monotonic)) == @intFromEnum(future_mod.FutureState.resolved))
             tr.markValue(ev.heap, entry.result);
+        // Incremental: what the import's evaluation read stays live with it.
+        if (ev.heap.incremental != null) for (entry.edges) |edge| switch (@import("runtime").incremental.decodeEdge(edge)) {
+            .thunk => |dep| if (dep.id < ev.heap.objects.count() and
+                ev.heap.incremental.?.gens[dep.id] & ((1 << 30) - 1) == dep.gen and
+                ev.heap.objects.get(dep.id).* == .thunk)
+                tr.markValue(ev.heap, Value.thunk(dep.id)),
+            else => {},
+        };
     }
     var replay_it = ev.imports.replay_entries.iterator();
     while (replay_it.next()) |e| {
@@ -470,7 +493,11 @@ pub fn markRoots(ev: Context, tr: *gc.Tracer) void {
 /// remembered set; majors must seed the whole pinned region.
 fn seedPinnedRegion(heap: *ObjectHeap, tr: *gc.Tracer) void {
     var id: types.ObjectId = 0;
-    const pinned_end = heap.collection.track_from;
+    // Exactly the never-swept prefix. With precise rooting from the start
+    // (`root_always`) that is the bootstrap set alone; rooting everything
+    // below the tracking boundary there would keep the whole pre-arming heap
+    // (and any stale objects in its free slots) alive forever.
+    const pinned_end = heap.gcSweepFloor();
     while (id < pinned_end) : (id += 1) tr.markObject(heap, id);
 }
 

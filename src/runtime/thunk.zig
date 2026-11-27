@@ -103,6 +103,12 @@ pub const BytecodeThunk = struct {
         return self.storage.spilled.ptr[0..self.upvalue_count];
     }
 
+    /// Re-point spilled captures at their range's current address (a heap
+    /// image reloaded into a fresh process maps segments elsewhere).
+    pub fn relocateSpill(self: *BytecodeThunk, ptr: [*]const Value) void {
+        if (self.upvalue_count > inline_capacity) self.storage.spilled.ptr = ptr;
+    }
+
     pub fn spillRange(self: *const BytecodeThunk) ?SpillRange {
         if (self.upvalue_count <= inline_capacity) return null;
         return .{
@@ -147,6 +153,11 @@ pub const DeferredThunk = struct {
     pub fn env(self: *const DeferredThunk) []const Value {
         if (self.env_count <= inline_capacity) return self.storage.inline_vals[0..self.env_count];
         return self.storage.spilled.ptr[0..self.env_count];
+    }
+
+    /// See `BytecodeThunk.relocateSpill`.
+    pub fn relocateSpill(self: *DeferredThunk, ptr: [*]const Value) void {
+        if (self.env_count > inline_capacity) self.storage.spilled.ptr = ptr;
     }
 
     pub fn spillRange(self: *const DeferredThunk) ?BytecodeThunk.SpillRange {
@@ -390,6 +401,24 @@ pub const Thunk = struct {
         _ = self.future.state.fetchOr(future.flag_has_effects, .release);
     }
 
+    /// Set the has-footprint flag (claim-owner only, pre-publication; see
+    /// `future.flag_footprint`).
+    pub inline fn markHasFootprint(self: *Thunk) void {
+        _ = self.future.state.fetchOr(future.flag_footprint, .release);
+    }
+
+    pub inline fn markSuspect(self: *Thunk) void {
+        _ = self.future.state.fetchOr(future.flag_suspect, .release);
+    }
+
+    pub inline fn clearSuspect(self: *Thunk) void {
+        _ = self.future.state.fetchAnd(~future.flag_suspect, .release);
+    }
+
+    pub inline fn isSuspect(self: *const Thunk) bool {
+        return self.future.state.load(.acquire) & future.flag_suspect != 0;
+    }
+
     pub inline fn hasEffects(self: *const Thunk) bool {
         return self.future.state.load(.acquire) & future.flag_has_effects != 0;
     }
@@ -513,6 +542,14 @@ pub const Thunk = struct {
     pub inline fn resolveSolo(self: *Thunk, value: Value) void {
         self.payload = .{ .result = value };
         self.future.publishSolo();
+    }
+
+    /// Incremental re-arm (runtime/incremental.zig): put back the retained
+    /// evaluation target of a resolved/errored thunk so the next force
+    /// recomputes it. World stopped.
+    pub fn rearmQuiescent(self: *Thunk, target: ThunkTarget) void {
+        self.payload = .{ .target = target };
+        self.future.rearmQuiescent();
     }
 
     pub fn reset(self: *Thunk) void {

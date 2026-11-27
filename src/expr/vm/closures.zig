@@ -9,6 +9,7 @@ const vm_mod = @import("context.zig");
 const rt_builtins = @import("runtime").builtins;
 const types = @import("runtime").types;
 const Value = @import("runtime").value.Value;
+const ObjectHeap = @import("runtime").heap.ObjectHeap;
 const ChunkId = types.ChunkId;
 const ObjectId = types.ObjectId;
 const chunk = @import("../bytecode.zig").chunk;
@@ -294,7 +295,7 @@ inline fn shortCircuitIdentityUpvalue(self: *VM, descriptors: []const u8, frame:
 /// Forcing it later runs `getAttrValue` with no frame/dispatch.
 inline fn shortCircuitAttrAccess(self: *VM, descriptors: []const u8, frame: *const Frame, aa: chunk.AttrAccessShape, chunk_id: ChunkId) !void {
     const base = try resolveDescriptorValue(self, descriptors, frame, aa.upvalue_index);
-    const id = try self.heap.addThunk(Thunk.initAttrAccess(base, aa.name));
+    const id = try self.heap.addNamedThunk(Thunk.initAttrAccess(base, aa.name), ObjectHeap.attr_access_code_tag | aa.name, &.{base}, 0);
     recordBytecodeThunkCreate(self, id, frame, chunk_id);
     return stack.push(self, Value.thunk(id));
 }
@@ -303,7 +304,7 @@ inline fn shortCircuitAttrAccess(self: *VM, descriptors: []const u8, frame: *con
 /// descriptor resolves the base, the thunk is frameless attr access over it.
 pub fn makeAttrAccessThunk(self: *VM, descriptors: []const u8, name: types.InternId, frame: *const Frame) !void {
     const base = try resolveDescriptorValue(self, descriptors, frame, 0);
-    const id = try self.heap.addThunk(Thunk.initAttrAccess(base, name));
+    const id = try self.heap.addNamedThunk(Thunk.initAttrAccess(base, name), ObjectHeap.attr_access_code_tag | name, &.{base}, 0);
     recordBytecodeThunkCreate(self, id, frame, frame.chunk_id);
     return stack.push(self, Value.thunk(id));
 }

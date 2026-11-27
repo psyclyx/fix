@@ -127,6 +127,10 @@ pub const ChunkRegistry = struct {
     /// Existing candidates are compared outside the shard lock; candidates
     /// added by a racer are rechecked while locked.
     dedup_shards: [dedup_shard_count]DedupShard = [_]DedupShard{.{}} ** dedup_shard_count,
+    /// Loaded chunks not yet in `dedup_shards` (`deferDedupIndex`).
+    unindexed_start: ChunkId = 0,
+    unindexed_end: std.atomic.Value(ChunkId) = .init(0),
+    unindexed_mu: sync.BlockingMutex = .{},
     /// Single-threaded mode: when the owner guarantees exactly one thread
     /// ever registers chunks (a `--workers=1` evaluator; set before anything
     /// runs), `registerDeduped` skips the dedup shard mutexes and `register`
@@ -475,6 +479,7 @@ pub const ChunkRegistry = struct {
     };
 
     pub fn registerDeduped(self: *ChunkRegistry, chunk: Chunk, name: name_tree_mod.NameId) !RegisterResult {
+        if (self.unindexed_end.load(.acquire) != 0) try self.indexLoaded();
         const h = contentHash(&chunk);
         const shard = &self.dedup_shards[@as(usize, @intCast(h >> 58))];
 
@@ -520,6 +525,39 @@ pub const ChunkRegistry = struct {
         gop.value_ptr.* = new_candidate;
         if (!self.solo) shard.mu.unlock();
         return .{ .id = id, .reused = false, .new_id = id };
+    }
+
+    /// Chunks `[unindexed_start, unindexed_end)` were registered without
+    /// dedup candidates (loaded from a heap image); they are indexed on the
+    /// first deduplicated registration, since recompiling their source must
+    /// find them again (nominal reuse names objects after their code).
+    pub fn deferDedupIndex(self: *ChunkRegistry, start: ChunkId, end: ChunkId) void {
+        self.unindexed_start = start;
+        self.unindexed_end.store(end, .release);
+    }
+
+    fn indexLoaded(self: *ChunkRegistry) !void {
+        self.unindexed_mu.lock();
+        defer self.unindexed_mu.unlock();
+        const end = self.unindexed_end.load(.acquire);
+        if (end == 0) return;
+        var id = self.unindexed_start;
+        while (id < end) : (id += 1) try self.indexForDedup(id);
+        self.unindexed_end.store(0, .release);
+    }
+
+    /// Make already-registered chunk `id` a dedup candidate.
+    fn indexForDedup(self: *ChunkRegistry, id: ChunkId) !void {
+        const h = contentHash(self.get(id).?);
+        const shard = &self.dedup_shards[@as(usize, @intCast(h >> 58))];
+        const node = try self.allocator.create(DedupCandidate);
+        errdefer self.allocator.destroy(node);
+        if (!self.solo) shard.mu.lock();
+        defer if (!self.solo) shard.mu.unlock();
+        const gop = try shard.map.getOrPut(self.allocator, h);
+        if (!gop.found_existing) gop.value_ptr.* = null;
+        node.* = .{ .id = id, .next = gop.value_ptr.* };
+        gop.value_ptr.* = node;
     }
 
     pub fn register(self: *ChunkRegistry, chunk: Chunk) !ChunkId {

@@ -48,6 +48,9 @@ const path_ops = @import("runtime").paths;
 const eval_print = @import("eval/print.zig");
 const search_path_mod = @import("eval/search_path.zig");
 const imports_mod = @import("eval/imports.zig");
+const incremental_mod = @import("eval/incremental.zig");
+const image_mod = @import("eval/image.zig");
+const verify_mod = @import("eval/verify.zig");
 const tuning = @import("eval/tuning.zig");
 const debugger_state = @import("eval/debugger_state.zig");
 const debug_session = @import("eval/debug_session.zig");
@@ -636,6 +639,21 @@ pub const Engine = struct {
     /// on first force. See `compiler/deferred_table.zig`.
     compilation: CompilationState,
     collection: CollectionState,
+    /// Incremental evaluation's mutable-input table (null unless
+    /// `enableIncremental`); see `beginRevision` and docs/incremental.md.
+    incremental_inputs: ?*incremental_mod.Inputs = null,
+    /// Source texts of deferred bodies restored from a heap image (owned;
+    /// deferred entries borrow them for the engine's life).
+    image_sources: std.ArrayListUnmanaged([]u8) = .empty,
+    /// The bootstrap boundary a loaded heap image was saved with; the GC
+    /// policy pins only that prefix (see `installPolicy`).
+    image_bootstrap_end: ?types.ObjectId = null,
+    /// The builtins attrset a loaded heap image carries.
+    image_builtins: ?Value = null,
+    /// The running revision verification pass (eval/verify.zig), if any.
+    verify_pass: ?*verify_mod.Pass = null,
+    /// Statistics of the last settled revision's verification.
+    last_verify: verify_mod.Stats = .{},
     /// Evaluation has one terminal transition. Store-side build sessions may
     /// outlive it, but no language operation is valid after `.finished`.
     evaluation_phase: enum { active, releasing, finished } = .active,
@@ -759,6 +777,11 @@ pub const Engine = struct {
     }
 
     pub fn deinit(self: *Engine) void {
+        if (self.verify_pass) |pass| {
+            pass.deinit();
+            self.allocator.destroy(pass);
+            self.verify_pass = null;
+        }
         // Join every compiler/cache producer before closing the writer or
         // freeing registry/intern/heap state that inline serialization reads.
         self.releaseEvaluationResources();
@@ -1669,7 +1692,7 @@ pub const Engine = struct {
     /// Hash every `LanguagePolicy` field into the cache key. Field-generic
     /// so a newly added policy knob automatically invalidates by value; the
     /// one slice field hashes its contents.
-    fn policyFingerprint(policy: *const LanguagePolicy) u64 {
+    pub fn policyFingerprint(policy: *const LanguagePolicy) u64 {
         var h = std.hash.Wyhash.init(0xF17C_CACE);
         inline for (@typeInfo(LanguagePolicy).@"struct".fields) |field| {
             if (comptime std.mem.eql(u8, field.name, "allowed_path_roots")) {
@@ -1779,6 +1802,56 @@ pub const Engine = struct {
 
         if (!self.compilation.chunk_cache.?.enqueueOwned(key, bytes, &self.compilation.cache_writes))
             _ = self.compilation.cache_rejects.fetchAdd(1, .monotonic);
+    }
+
+    /// Where the heap image for `key_text` lives (null: no cache root).
+    pub fn imagePathFor(self: *Engine, allocator: std.mem.Allocator, key_text: []const u8) !?[]u8 {
+        const env = self.sources.env_map orelse return null;
+        return image_mod.imagePath(allocator, env, key_text);
+    }
+
+    pub fn retainDeferredArenaPublic(self: *Engine, arena: ast_mod.AstArena) void {
+        self.retainDeferredArena(arena);
+    }
+
+    /// Persist this engine's evaluated state as a heap image at `path`
+    /// (eval/image.zig). Incremental mode; between evaluations.
+    pub fn saveImage(self: *Engine, path: []const u8, key_text: []const u8) !void {
+        return self.saveImageMode(path, key_text, .sync);
+    }
+
+    /// `saveImage`, choosing whether a forked child writes it (`.detached`:
+    /// for a process about to exit; see `image.SaveMode`).
+    pub fn saveImageMode(self: *Engine, path: []const u8, key_text: []const u8, mode: image_mod.SaveMode) !void {
+        const io = self.sources.files.io orelse return error.FileIoUnavailable;
+        self.settleRevision();
+        return image_mod.save(self, io, path, key_text, mode);
+    }
+
+    /// Park every worker at a safepoint (for a fork: the child has only the
+    /// forking thread, so no other may hold a lock then). True if this call
+    /// stopped them (then `resumeWorldAfterFork`).
+    pub fn stopWorldForFork(self: *Engine) bool {
+        if (self.execution.main_worker == null or !self.execution.scheduler.isStarted()) return false;
+        if (!self.execution.scheduler.gcTryBeginCollection()) return false;
+        self.execution.scheduler.gcWaitAllParked(0);
+        return true;
+    }
+
+    pub fn resumeWorldAfterFork(self: *Engine) void {
+        self.execution.scheduler.gcEndCollection(0);
+    }
+
+    /// Load a heap image into this freshly initialized incremental engine
+    /// (before any evaluation), then start a revision against the current
+    /// host state. `.mismatch` means the engine was partially modified and
+    /// must be discarded.
+    pub fn loadImage(self: *Engine, path: []const u8, key_text: []const u8) !image_mod.LoadResult {
+        if (self.execution.main_worker != null or self.builtins_value != null) return error.ImageAfterEvaluation;
+        const io = self.sources.files.io orelse return error.FileIoUnavailable;
+        const result = try image_mod.load(self, io, path, key_text);
+        if (result == .loaded) self.builtins_value = self.image_builtins;
+        return result;
     }
 
     fn retainDeferredArena(self: *Engine, arena: ast_mod.AstArena) void {
@@ -2181,6 +2254,10 @@ pub const Engine = struct {
         self.resolveChunkCache();
         self.sources.prefetch.budget = eval_tuning.prefetch.import_budget;
         self.execution.scheduler.setReadDirPrefetch(eval_tuning.prefetch.read_dir_min, eval_tuning.prefetch.read_dir_budget);
+        // The main worker arms collection (`installPolicy`), which reads every
+        // worker's allocation cursor for the bootstrap boundary: do it before
+        // any helper can allocate.
+        if (!self.execution.scheduler.isStarted() and std.c.getenv("FIX_X_OLDORDER") == null) _ = try self.ensureMainWorker();
         try self.execution.scheduler.start(helperLoop, self);
         self.clearDiagnostics();
         self.store.realization.clearDebugRecords();
@@ -2417,6 +2494,7 @@ pub const Engine = struct {
             .heap_string_min = self.ensureTuningPolicy().heap_string_min,
             .dup_census = self.ensureTuningPolicy().dup_census,
         });
+        if (self.heap.incremental != null) vm.suspect_hook = .{ .context = self, .verify = verifySuspectHook };
         // A nested VM runs on the surrounding fiber, so it borrows that
         // fiber's execution identity wholesale: claim id (any thunk it
         // claims is attributed to the fiber, not to a default that would
@@ -2709,6 +2787,13 @@ pub const Engine = struct {
         return self.store.realization.setStoreDir(dir);
     }
 
+    /// The search path as `prefix=path` lines (image identity).
+    pub fn nixPathText(self: *const Engine, allocator: std.mem.Allocator) ![]const u8 {
+        var out: std.ArrayListUnmanaged(u8) = .empty;
+        for (self.sources.search_paths.entries) |entry| try out.print(allocator, "{s}={s}\n", .{ entry.prefix, entry.path });
+        return out.items;
+    }
+
     pub fn storeDir(self: *const Engine) []const u8 {
         return self.store.realization.store_dir;
     }
@@ -2989,6 +3074,178 @@ pub const Engine = struct {
     ///
     /// Callable only between evaluations (no fiber may be mid-flight on the
     /// calling thread); helpers park at their safepoints as in any STW.
+    // --- incremental evaluation (docs/incremental.md) ----------------------
+
+    pub const Revision = struct {
+        /// The revision now current.
+        revision: u64 = 0,
+        /// Inputs whose observed state changed since the previous revision.
+        changed_inputs: usize = 0,
+        /// Settled thunks whose footprint intersected the change: each is
+        /// verified when the revision's evaluations reach it (`verifyStats`).
+        suspect_thunks: u64 = 0,
+        /// Import entries likewise.
+        suspect_imports: u32 = 0,
+    };
+
+    /// Track every computation's reads of mutable host inputs so a later
+    /// `beginRevision` can invalidate exactly what they affect. Call before
+    /// evaluating; it costs an extra word per thunk and the retained target
+    /// of every resolved thunk that read a mutable input.
+    pub fn enableIncremental(self: *Engine) !void {
+        if (self.incremental_inputs != null) return;
+        // VMs capture the tables at construction; one built before this point
+        // would never record its reads.
+        if (self.execution.main_worker != null) return error.IncrementalAfterEvaluation;
+        try self.heap.enableIncremental();
+        const inputs = try self.allocator.create(incremental_mod.Inputs);
+        inputs.* = .init(self.allocator, self.store.realization.store_dir);
+        self.incremental_inputs = inputs;
+        self.sources.files.observer = .{ .context = self, .observe = observeHostRead };
+        // Recompiling unchanged code must yield the same chunk ids, so values
+        // built from it compare equal during verification (early cutoff).
+        self.registry.dedup_compiler_chunks = true;
+        // Memos that would serve a value without its reads (see `EvalMemo`).
+        self.store.realization.memo.bypass = true;
+        // Incremental engines root precisely from their first allocation
+        // (`installPolicy`): size the detector's alloc bitmap now, before
+        // import-prefetch helpers can set bits in it.
+        self.heap.gcPresizeAllocBits();
+    }
+
+    pub fn incrementalEnabled(self: *const Engine) bool {
+        return self.incremental_inputs != null;
+    }
+
+    /// Mutable inputs observed so far.
+    pub fn incrementalInputCount(self: *Engine) usize {
+        const inputs = self.incremental_inputs orelse return 0;
+        return inputs.count();
+    }
+
+    fn observeHostRead(context: *anyopaque, path: []const u8, observation: FileCache.Observation) void {
+        const self: *Engine = @ptrCast(@alignCast(context));
+        const inputs = self.incremental_inputs orelse return;
+        const observed = inputs.observe(path, observation);
+        if (observed.bit != 0) {
+            self.heap.incAcc().* |= observed.bit;
+            self.heap.incRecord(runtime.incremental.inputEdge(observed.index));
+        }
+    }
+
+    /// Start a new revision: re-read every observed input from the host and,
+    /// for those that changed, invalidate exactly the work that read them —
+    /// resolved thunks are re-armed in place (they recompute on next demand),
+    /// import entries are reset, and cached host state is dropped. Work that
+    /// read none of them keeps its results. Call between evaluations.
+    pub fn beginRevision(self: *Engine) !Revision {
+        const inputs = self.incremental_inputs orelse return error.IncrementalDisabled;
+        const inc = self.heap.incremental.?;
+        const io = self.sources.files.io orelse return error.FileIoUnavailable;
+        // Helpers may still be finishing speculative work; hold them at their
+        // safepoints while the heap and caches change underneath them. Any
+        // body they claimed before this point will not publish (straddle).
+        var stopped = self.execution.main_worker != null;
+        if (stopped) {
+            if (!self.execution.scheduler.gcTryBeginCollection()) return error.CollectionInProgress;
+            self.execution.scheduler.gcWaitAllParked(0);
+        }
+        defer if (stopped) self.execution.scheduler.gcEndCollection(0);
+
+        // The previous revision's undemanded suspects are re-armed first.
+        self.settleRevision();
+
+        var scratch = @import("base").arena.ArenaAllocator.init(self.allocator);
+        defer scratch.deinit();
+        const changes = try inputs.refresh(io, scratch.allocator());
+        var result: Revision = .{ .changed_inputs = changes.paths.len };
+        var suspects: std.ArrayListUnmanaged(types.ObjectId) = .empty;
+        defer suspects.deinit(self.allocator);
+        if (changes.mask != 0) {
+            for (changes.paths) |path| self.sources.files.invalidate(path);
+            try self.heap.incrementalMarkSuspects(self.allocator, changes.mask, &suspects);
+            result.suspect_thunks = suspects.items.len;
+            result.suspect_imports = self.sources.imports.markSuspects(changes.mask);
+            // Token-keyed caches (thunk memo, attr/call inline caches, source
+            // and lazy-derivation memos) may hold pre-revision values.
+            self.heap.token = runtime.heap.next_heap_token.fetchAdd(1, .monotonic);
+        }
+        result.revision = inc.revision.fetchAdd(1, .acq_rel) + 1;
+        if (stopped) self.execution.scheduler.gcEndCollection(0);
+        stopped = false;
+        if (changes.mask != 0) try self.openVerification(suspects.items);
+        return result;
+    }
+
+    /// Verification is demand-driven (eval/verify.zig): the evaluations of
+    /// this revision verify each suspect they reach, through the force path's
+    /// suspect hook; `settleRevision` ends the pass. Until then demand stays
+    /// on one fiber (no fan-out), which alone verifies; speculative fibers
+    /// run as usual and back off any suspect (it stays flagged until settled).
+    fn openVerification(self: *Engine, suspects: []const types.ObjectId) !void {
+        const pass = try self.allocator.create(verify_mod.Pass);
+        errdefer self.allocator.destroy(pass);
+        pass.* = .{ .engine = self };
+        errdefer pass.deinit();
+        pass.stats.suspects = suspects.len + self.sources.imports.suspectCount();
+        try pass.track(suspects);
+        // Nominal reuse (runtime/incremental.zig `Naming`): this revision's
+        // re-executions get back the previous revision's identical objects.
+        {
+            var free = try self.heap.freeObjectBits(self.allocator);
+            defer free.deinit(self.allocator);
+            try self.heap.incremental.?.buildMemo(self.allocator, self.heap.objects.count(), &free);
+        }
+        self.heap.incremental.?.in_place.store(true, .release);
+        try pass.openPropagation();
+        pass.was_no_fanout = self.execution.scheduler.swapNoFanout(true);
+        self.verify_pass = pass;
+    }
+
+    /// End the open revision's verification, if any (between evaluations):
+    /// undemanded suspects are re-armed. Returns the pass's statistics.
+    pub fn settleRevision(self: *Engine) void {
+        const pass = self.verify_pass orelse return;
+        // Re-arming needs the world quiescent: park any speculative helpers.
+        const stop = self.execution.main_worker != null and self.execution.scheduler.isStarted() and
+            self.execution.scheduler.gcTryBeginCollection();
+        if (stop) self.execution.scheduler.gcWaitAllParked(0);
+        defer if (stop) self.execution.scheduler.gcEndCollection(0);
+        pass.finish();
+        const inc = self.heap.incremental.?;
+        pass.stats.reused = inc.reused.load(.monotonic);
+        inc.dropMemo(self.allocator);
+        self.last_verify = pass.stats;
+        if (!pass.fanout_restored) _ = self.execution.scheduler.swapNoFanout(pass.was_no_fanout);
+        self.verify_pass = null;
+        pass.deinit();
+        self.allocator.destroy(pass);
+    }
+
+    pub const VerifyStats = verify_mod.Stats;
+
+    /// Verification statistics of the open revision (or the last settled).
+    pub fn verifyStats(self: *const Engine) verify_mod.Stats {
+        if (self.verify_pass) |pass| {
+            var stats = pass.stats;
+            stats.reused = self.heap.incremental.?.reused.load(.monotonic);
+            stats.updated = self.heap.incremental.?.updates.load(.monotonic);
+            return stats;
+        }
+        return self.last_verify;
+    }
+
+    fn verifySuspectHook(context: *anyopaque, vm: *VM, thunk_id: types.ObjectId) anyerror!bool {
+        const self: *Engine = @ptrCast(@alignCast(context));
+        // Only the demand fiber verifies (the revision keeps demand on one
+        // fiber). A speculative fiber backs off; demand recomputes what it
+        // wanted.
+        if (vm.speculation.active) return error.SpeculativeBail;
+        const pass = self.verify_pass orelse @panic("incremental: suspect outcome outside a verification pass");
+        try pass.propagate(vm);
+        return pass.verifyThunk(vm, thunk_id);
+    }
+
     pub fn collectNow(self: *Engine) CollectNowResult {
         var result = self.collectNowResult();
         // No hook yet (nothing evaluated) or reclaim disabled by policy
@@ -3083,11 +3340,25 @@ pub const Engine = struct {
         while (true) {
             switch (entry.future.tryClaim(me)) {
                 .already_resolved => {
+                    if (entry.suspect) if (self.verify_pass) |pass| {
+                        // Only the demand chain verifies (see `verifySuspectHook`).
+                        if (debug_parent.speculation.active) return error.SpeculativeBail;
+                        try pass.propagate(debug_parent);
+                        if (try pass.verifyEntry(debug_parent, entry)) continue;
+                    };
+                    self.incObserveEntry(entry);
                     try vm_force.observeEffectGroup(debug_parent, entry.effect_group, real_demand);
                     return entry.result;
                 },
                 .blackhole => return error.ImportCycle,
                 .errored => {
+                    if (entry.suspect) if (self.verify_pass) |pass| {
+                        // Only the demand chain verifies (see `verifySuspectHook`).
+                        if (debug_parent.speculation.active) return error.SpeculativeBail;
+                        try pass.propagate(debug_parent);
+                        if (try pass.verifyEntry(debug_parent, entry)) continue;
+                    };
+                    self.incObserveEntry(entry);
                     try vm_force.observeEffectGroup(debug_parent, entry.effect_group, real_demand);
                     const failure = entry.failure.?;
                     debug_parent.executionContext().install(failure);
@@ -3103,24 +3374,62 @@ pub const Engine = struct {
                     continue;
                 },
                 .claimed => {
+                    // Incremental evaluation: an import's value depends only on
+                    // what evaluating the file reads, so its footprint starts
+                    // empty; the importer inherits it either way.
+                    const inc_acc = if (self.heap.incremental != null) self.heap.incAcc() else null;
+                    const inc_outer: u64 = if (inc_acc) |acc| acc.* else 0;
+                    const inc_revision: u64 = if (self.heap.incremental) |inc| inc.revision.load(.acquire) else 0;
+                    const inc_edges = if (inc_acc != null) self.heap.incEdges() else null;
+                    const inc_edges_start: usize = if (inc_edges) |e| e.items.len else 0;
+                    if (inc_acc) |acc| acc.* = 0;
+                    // Nominal reuse: the file's top level is named by its
+                    // path, so a re-import reproduces its objects' names.
+                    const inc_naming = if (inc_acc != null) self.heap.incNaming() else null;
+                    const inc_outer_naming: runtime.incremental.Naming = if (inc_naming) |n| n.* else .{};
+                    if (inc_naming) |n| n.* = runtime.incremental.Naming.scoped(runtime.incremental.importName(path), !debug_parent.speculation.active);
+                    defer if (inc_naming) |n| {
+                        n.* = inc_outer_naming;
+                    };
+                    defer if (inc_acc) |acc| {
+                        // Edges are read only by the serial verification
+                        // pass, so recording them after publication is safe.
+                        if (entry.future.stateField(.acquire) != .unresolved) {
+                            self.allocator.free(entry.edges);
+                            entry.edges = self.allocator.dupe(u64, inc_edges.?.items[inc_edges_start..]) catch blk: {
+                                entry.footprint = std.math.maxInt(u64);
+                                break :blk &.{};
+                            };
+                            const inc = self.heap.incremental.?;
+                            inc.setEntryLevel(self.allocator, entry.index, inc.levelOf(entry.edges)) catch {};
+                        }
+                        acc.* |= inc_outer;
+                        inc_edges.?.items.len = inc_edges_start;
+                        self.incObserveEntry(entry);
+                    };
                     const effect_checkpoint = debug_parent.effect_journal.items.len;
                     const value = self.compileImportPath(path, parent_depth, debug_parent) catch |err| {
                         if (debug_parent.speculation.active and !isTransientImportError(err)) {
                             entry.effect_group = self.effects.makeGroup(debug_parent.effect_journal.items[effect_checkpoint..]) catch {
-                                self.publishImportFailure(entry, debug_parent, error.OutOfMemory);
+                                self.publishClaimedImportFailure(inc_revision, entry, debug_parent, error.OutOfMemory);
                                 return error.OutOfMemory;
                             };
                         }
-                        self.publishImportFailure(entry, debug_parent, err);
+                        self.publishClaimedImportFailure(inc_revision, entry, debug_parent, err);
                         return err;
                     };
                     if (debug_parent.speculation.active) {
                         entry.effect_group = self.effects.makeGroup(debug_parent.effect_journal.items[effect_checkpoint..]) catch {
-                            self.publishImportFailure(entry, debug_parent, error.OutOfMemory);
+                            self.publishClaimedImportFailure(inc_revision, entry, debug_parent, error.OutOfMemory);
                             return error.OutOfMemory;
                         };
                     }
+                    if (self.incStraddled(inc_revision)) {
+                        entry.future.reset();
+                        return value;
+                    }
                     entry.result = value;
+                    if (inc_acc) |acc| entry.footprint = acc.*;
                     entry.future.publish();
                     return value;
                 },
@@ -3128,8 +3437,34 @@ pub const Engine = struct {
         }
     }
 
+    /// Incremental evaluation: a claim taken before the latest revision may
+    /// have read pre-revision state; its outcome must not be published.
+    fn incStraddled(self: *const Engine, claimed_revision: u64) bool {
+        const inc = self.heap.incremental orelse return false;
+        return inc.revision.load(.acquire) != claimed_revision;
+    }
+
+    fn publishClaimedImportFailure(self: *Engine, claimed_revision: u64, entry: *imports_mod.ImportEntry, vm: *VM, err: anyerror) void {
+        if (self.incStraddled(claimed_revision)) return entry.future.reset();
+        self.publishImportFailure(entry, vm, err);
+    }
+
+    /// Charge the running computation with having read import `entry`.
+    fn incObserveEntry(self: *Engine, entry: *imports_mod.ImportEntry) void {
+        if (self.heap.incremental == null or entry.footprint == 0) return;
+        self.heap.incAcc().* |= entry.footprint;
+        self.heap.incRecord(runtime.incremental.importEdge(entry.index));
+    }
+
+    /// Verification pass: evaluate the import of `path` again (its entry
+    /// was reset), from `vm`.
+    pub fn reimport(self: *Engine, vm: *VM, path: []const u8) !Value {
+        return self.importResolvedPath(path, 0, vm);
+    }
+
     fn publishImportFailure(self: *Engine, entry: *imports_mod.ImportEntry, vm: *VM, err: anyerror) void {
-        _ = self;
+        // Published with the failure, like `result` (see `forceImportEntry`).
+        if (self.heap.incremental != null) entry.footprint = self.heap.incAcc().*;
         switch (err) {
             error.OutOfMemory, error.StackOverflow, error.SpeculativeBail => {
                 const ctx = vm.executionContext();
@@ -3443,8 +3778,11 @@ fn gcContext(ev: *Engine) gc_controller.Context {
         .imports = &ev.sources.imports,
         .builtins_value = &ev.builtins_value,
         .env_map = ev.sources.env_map,
-        .worker_count = ev.execution.worker_count,
+        // Unspawned helpers can't mark or sweep: a collection before the
+        // first evaluation (a resumed image's verification pass) runs serial.
+        .worker_count = if (ev.execution.scheduler.isStarted()) ev.execution.worker_count else 1,
         .gc_budget_bytes = ev.collection.budget_bytes,
+        .image_bootstrap_end = ev.image_bootstrap_end,
         .tracer = &ev.collection.tracer,
         .import_vms = &ev.collection.import_vms,
         .import_vms_mu = &ev.collection.import_vms_mu,

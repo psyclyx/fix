@@ -29,5 +29,6 @@ test {
     _ = @import("tests/lists.zig");
     _ = @import("tests/paths.zig");
     _ = @import("tests/predicates.zig");
+    _ = @import("tests/incremental.zig");
     _ = @import("tests/debugger.zig");
 }

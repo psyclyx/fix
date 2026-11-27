@@ -395,7 +395,9 @@ fn DequeImpl(comptime T: type, comptime growable: bool) type {
         pub fn approxLen(self: *const Self) u64 {
             const b = self.bottom.v.load(.monotonic);
             const t = self.top.v.load(.monotonic);
-            const cap = self.currentMask(.monotonic) + 1;
+            // Acquire: a peer probing during the owner's `grow` must see the
+            // new buffer's header, not just its published pointer.
+            const cap = self.currentMask(.acquire) + 1;
             // NOTE: the bound test intentionally differs between flavors,
             // matching each one's pre-collapse behavior exactly — fixed
             // used `<`, growable used `<=`. `growable` is a comptime bool

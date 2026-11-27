@@ -376,6 +376,9 @@ pub const Scheduler = struct {
         suppress_background: std.atomic.Value(bool) = .init(false),
         /// Temporarily serialize evaluation while the debugger is active.
         debug_serial: std.atomic.Value(bool) = .init(false),
+        /// Keep demand on one fiber (no fan-out tasks) while speculation
+        /// continues: an incremental revision verifies on its demand chain.
+        no_fanout: std.atomic.Value(bool) = .init(false),
         /// Blocking/daemon callbacks that still hold pointers into a parked
         /// fiber stack. Helper quiescence includes this count so no worker can
         /// unmap a suspended stack before its completion callback returns.
@@ -562,6 +565,10 @@ pub const Scheduler = struct {
 
     pub fn swapDebugSerial(self: *Scheduler, enabled: bool) bool {
         return self.controls.debug_serial.swap(enabled, .acq_rel);
+    }
+
+    pub fn swapNoFanout(self: *Scheduler, enabled: bool) bool {
+        return self.controls.no_fanout.swap(enabled, .acq_rel);
     }
 
     pub inline fn backgroundSuppressed(self: *const Scheduler) bool {
@@ -935,7 +942,7 @@ pub const Scheduler = struct {
     /// bypasses queued speculation.
     pub fn submitUrgent(self: *Scheduler, task: Task, submitter_id: u8) bool {
         if (self.worker_count <= 1) return false;
-        if (self.config.disable_fanout or self.controls.debug_serial.load(.acquire)) return false;
+        if (self.config.disable_fanout or self.controls.debug_serial.load(.acquire) or self.controls.no_fanout.load(.acquire)) return false;
         if (self.pushOwn(self.resources.urgent_queues, task, submitter_id)) {
             self.bump(submitter_id, "urgent_ok");
             return true;
@@ -1202,6 +1209,10 @@ pub const Scheduler = struct {
     /// flag. On return the caller is the only running mutator — safe to mark
     /// and sweep.
     pub fn gcWaitAllParked(self: *Scheduler, collector_id: u8) void {
+        // Helpers not yet spawned (`start`) hold no roots and never park: a
+        // collection before the first evaluation (e.g. while a resumed heap
+        // image is verified, serially) waits for no one.
+        if (!self.isStarted()) return;
         var id: u8 = 0;
         while (id < self.worker_count) : (id += 1) self.wakeWorker(id);
         self.gc_barrier.waitAllParked(collector_id);

@@ -96,6 +96,9 @@ pub fn run(process: @import("../process_context.zig").ProcessContext, init: std.
     var session = setup.Session.init(&ev);
     defer session.deinit(.full);
     const term = try session.configure(init, &options, &settings);
+    // :r re-evaluates incrementally. The debugger replays serially against its
+    // own import table, so it keeps whole re-evaluation.
+    if (!options.debugger) try ev.enableIncremental();
     // The explorer is a first-class REPL surface: retain binding and synthetic
     // lambda/node path segments for every session, not only --debugger runs.
     ev.setCaptureChunkNames(true);
@@ -162,6 +165,9 @@ const Repl = struct {
     scope_bindings: repl_scope.Bindings = .{},
     /// Files loaded with :l, in order, for :r. Owned.
     loaded: std.ArrayListUnmanaged([]u8) = .empty,
+    /// `name = expr` bindings typed at the prompt, in definition order, for
+    /// :r (one entry per name, latest source). Owned.
+    defined: std.ArrayListUnmanaged(Definition) = .empty,
     /// Stable VM explorer focus. Ordinary evaluations update it to the
     /// result's backing chunk (closure/thunk) or their compiled entry chunk.
     vm_focus: ?types.ChunkId = null,
@@ -207,6 +213,8 @@ const Repl = struct {
         self.scope_bindings.deinit(self.allocator);
         for (self.loaded.items) |p| self.allocator.free(p);
         self.loaded.deinit(self.allocator);
+        for (self.defined.items) |d| d.deinit(self.allocator);
+        self.defined.deinit(self.allocator);
         self.vm_queries.deinit();
         for (self.vm_sources.items) |source| self.allocator.free(source.text);
         self.vm_sources.deinit(self.allocator);
@@ -400,6 +408,7 @@ const Repl = struct {
         if (parseBinding(trimmed)) |b| {
             if (try self.evalExpr(b.expr)) |value| {
                 try self.bind(b.name, value);
+                try self.remember(b.name, b.expr);
                 try self.collectBetweenInputs();
             }
             return;
@@ -446,8 +455,34 @@ const Repl = struct {
                 }
             },
             .reload => {
+                // Incremental engines invalidate exactly the work that read a
+                // changed file; the loads and bindings below then re-evaluate
+                // against current files, reusing everything else.
+                if (self.ev.incrementalEnabled()) {
+                    const revision = self.ev.beginRevision() catch |err| {
+                        try self.printError("reload: {s}", .{@errorName(err)});
+                        return;
+                    };
+                    var out = self.output();
+                    defer out.flush() catch {};
+                    try out.writer().print("{d} changed file(s); {d} suspect\n", .{
+                        revision.changed_inputs,
+                        revision.suspect_thunks + revision.suspect_imports,
+                    });
+                }
                 for (self.loaded.items) |path| {
                     if (!try self.loadFile(path)) break;
+                }
+                // Bindings hold evaluated values; re-run their definitions so
+                // none keeps a value computed from a file that since changed.
+                for (self.defined.items) |definition| {
+                    if (try self.evalExpr(definition.expr)) |value| try self.bind(definition.name, value);
+                }
+                if (self.ev.incrementalEnabled()) {
+                    const v = self.ev.verifyStats();
+                    var out = self.output();
+                    defer out.flush() catch {};
+                    try out.writer().print("verified: {d} kept, {d} recomputed ({d} to an equal value)\n", .{ v.green, v.recomputed, v.cut_off });
                 }
                 try self.collectBetweenInputs();
             },
@@ -676,6 +711,23 @@ const Repl = struct {
     // -- bindings & GC ----------------------------------------------------------
 
     /// Bind `name` to `value` and rebuild the scope attrset + GC roots.
+    /// Record a prompt binding's source for :r, replacing an earlier
+    /// definition of the same name.
+    fn remember(self: *Repl, name: []const u8, expr: []const u8) !void {
+        const owned_name = try self.allocator.dupe(u8, name);
+        errdefer self.allocator.free(owned_name);
+        const owned: Definition = .{ .name = owned_name, .expr = try self.allocator.dupe(u8, expr) };
+        for (self.defined.items, 0..) |*d, i| if (std.mem.eql(u8, d.name, name)) {
+            d.deinit(self.allocator);
+            _ = self.defined.orderedRemove(i);
+            break;
+        };
+        self.defined.append(self.allocator, owned) catch |err| {
+            self.allocator.free(owned.expr);
+            return err;
+        };
+    }
+
     fn bind(self: *Repl, name: []const u8, value: Value) !void {
         try self.scope_bindings.bind(self.allocator, self.ev, name, value);
     }
@@ -993,6 +1045,16 @@ fn parseChunkId(input: []const u8) ?types.ChunkId {
 /// Recognize a top-level `name = expr` binding (nix-repl style). The name
 /// must be a plain identifier (not a keyword), the `=` must not begin `==`,
 /// and the right side must be non-empty.
+const Definition = struct {
+    name: []u8,
+    expr: []u8,
+
+    fn deinit(self: Definition, allocator: std.mem.Allocator) void {
+        allocator.free(self.name);
+        allocator.free(self.expr);
+    }
+};
+
 fn parseBinding(input: []const u8) ?Binding {
     var i: usize = 0;
     if (i >= input.len) return null;

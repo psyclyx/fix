@@ -177,12 +177,14 @@ fn slotOp(comptime operation: SlotOp, comptime wide: bool) HandlerFn {
                     const thunk = vm.heap.getThunkAssumeValid(cell_val.asObjectId());
                     // Binding cells are born claimed; publishing installs the
                     // pass-through value and wakes any parked helper.
-                    if (vm.solo) thunk.publishCellBindingSolo(val) else thunk.publishCellBinding(val);
+                    if (vm.incremental != null and vm.heap.rebindCell(cell_val.asObjectId(), val)) {
+                        // Incremental: the previous revision's cell, settled again.
+                    } else if (vm.solo) thunk.publishCellBindingSolo(val) else thunk.publishCellBinding(val);
                     vm.heap.gcRecordEdge(cell_val.asObjectId(), val);
                     return dispatch(vm, frame, code, ip + operand_len, stop_depth);
                 },
                 .cell_init => {
-                    vm.stack[frame.frame_base + slot] = try force.makeBindingCell(vm);
+                    vm.stack[frame.frame_base + slot] = try force.makeNamedBindingCell(vm, (@as(u64, frame.chunk_id) << 16) | slot);
                     return dispatch(vm, frame, code, ip + operand_len, stop_depth);
                 },
                 .get_ret => {
@@ -232,8 +234,12 @@ fn opGetUpvalue(vm: *VM, frame: *Frame, code: []const u8, ip: usize, stop_depth:
 ///   - `upvalue_owner != null`: the store adds an owner→result edge the
 ///     remembered set must see (a null owner means thunk/stack-backed
 ///     slices whose owner id is unavailable here — skipped).
+///   - not incremental: a closure's captures must stay what it was built
+///     from. A revision may recompute the captured thunk, and nominal reuse
+///     and verification read captures as the computation's identity (a
+///     written-back value would keep the old result and hide the read).
 fn writebackUpvalue(vm: *VM, frame: *Frame, upvalues: []const Value, slot: u16, raw: Value, val: Value) void {
-    if (!vm.solo or raw.bits == val.bits) return;
+    if (!vm.solo or raw.bits == val.bits or vm.incremental != null) return;
     const owner = frame.upvalue_owner orelse return;
     @constCast(upvalues)[slot] = val;
     vm.heap.gcRecordEdge(owner, val);

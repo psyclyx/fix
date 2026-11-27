@@ -56,6 +56,9 @@ pub fn run(process: @import("../process_context.zig").ProcessContext, init: std.
     defer session.deinit(if (!process.exits_after_command or options.mem_report != null or options.gc_report or
         ev.letFloatCensusEnabled()) .full else .fast_exit);
     const term = try session.configure(init, &options, &settings);
+    // Incremental tracking must see every read, so it starts before the first
+    // evaluation.
+    if (options.watch or options.incremental) try ev.enableIncremental();
     if (options.read_write_mode) {
         // Store writes are observable. Keep them on the demand path so helper
         // speculation cannot instantiate derivations the user never demanded.
@@ -72,6 +75,15 @@ pub fn run(process: @import("../process_context.zig").ProcessContext, init: std.
         console = .{ .allocator = allocator, .io = init.io, .use_color = term.use_color };
         console.install(&ev);
     }
+
+    var watch_arena = std.heap.ArenaAllocator.init(allocator);
+    defer watch_arena.deinit();
+    if (options.watch or options.incremental) try importFileSources(allocator, watch_arena.allocator(), init.io, &options);
+    // `--incremental`: resume from the image a previous run of this same
+    // evaluation saved. Loading happens before anything is evaluated; the
+    // revision then re-arms whatever read a file that changed since.
+    var image: ?Image = null;
+    if (options.incremental) image = try Image.resume_(watch_arena.allocator(), init, &ev, &options);
 
     const input_plan = eval_support.InputPlan.init(&options, init.io);
     input_plan.validate(&ev) catch |err| {
@@ -104,14 +116,135 @@ pub fn run(process: @import("../process_context.zig").ProcessContext, init: std.
     defer thunks_setup.deinit(allocator);
     if (thunks_setup.trace) |t| ev.setThunkTrace(t);
 
-    ok = true;
+    ok = try evaluateInputs(init, &ev, term, &options, input_plan, input_count);
+    if (image) |img| img.save(init, &ev, options.verbose > 0);
+    if (options.watch) return watch(init, &ev, term, &options, input_plan, input_count);
+    vm_trace.finish();
+    thunks_setup.finish();
+    if (options.stats) stats.report(&ev);
+    return if (ok) 0 else 1;
+}
+
+/// `--watch` evaluates a file source as `import <file>`, so the file's own
+/// value is a memoized import entry: a revision then keeps every part of it
+/// that read nothing changed, instead of re-running the whole root.
+fn importFileSources(allocator: std.mem.Allocator, arena: std.mem.Allocator, io: std.Io, options: *args.Options) !void {
+    // `options` owns its source list (freed with `allocator`); rewritten text
+    // lives in `arena`.
+    if (options.sources.items.len == 0) try options.sources.append(allocator, options.defaultSource());
+    const cwd = try std.process.currentPathAlloc(io, arena);
+    for (options.sources.items) |*source| switch (source.*) {
+        .file => |path| if (fileish.classify(path) == .path) {
+            const abs = try std.fs.path.resolve(arena, &.{ cwd, path });
+            var text: std.ArrayListUnmanaged(u8) = .empty;
+            try text.appendSlice(arena, "import (/. + \"");
+            for (abs) |c| {
+                if (c == '"' or c == '\\' or c == '$') try text.append(arena, '\\');
+                try text.append(arena, c);
+            }
+            try text.appendSlice(arena, "\")");
+            source.* = .{ .expr = text.items };
+        },
+        else => {},
+    };
+}
+
+/// A `--incremental` run's heap image: where it lives and the identity of the
+/// evaluation it captures.
+const Image = struct {
+    path: []const u8,
+    key: []const u8,
+    /// Resumed with no input changed: the evaluation recomputed nothing the
+    /// image does not already hold, so it need not be rewritten.
+    unchanged: bool,
+
+    fn resume_(arena: std.mem.Allocator, init: std.process.Init, ev: *Engine, options: *const args.Options) !?Image {
+        const key = try imageKey(arena, init, ev, options);
+        const path = (try ev.imagePathFor(arena, key)) orelse {
+            status(init.io, "incremental: no cache directory (set XDG_CACHE_HOME or HOME); evaluating from scratch", .{});
+            return null;
+        };
+        const t0 = clock.monotonicNs();
+        var unchanged = false;
+        switch (try ev.loadImage(path, key)) {
+            .absent => {},
+            .mismatch => {
+                // A load is validated (checksum, binary, key) before it touches
+                // the engine; reaching here means the image disagreed with this
+                // engine part-way. Drop it so the next run starts clean.
+                std.Io.Dir.deleteFileAbsolute(init.io, path) catch {};
+                return error.IncrementalImageMismatch;
+            },
+            .loaded => {
+                const revision = try ev.beginRevision();
+                unchanged = revision.changed_inputs == 0;
+                if (options.verbose > 0) status(init.io, "incremental: resumed in {d:.1} ms; {d} changed input(s); {d} suspect", .{
+                    @as(f64, @floatFromInt(clock.monotonicNs() - t0)) / 1e6,
+                    revision.changed_inputs,
+                    revision.suspect_thunks + revision.suspect_imports,
+                });
+            },
+        }
+        return .{ .path = path, .key = key, .unchanged = unchanged };
+    }
+
+    fn save(self: Image, init: std.process.Init, ev: *Engine, verbose: bool) void {
+        if (self.unchanged) return;
+        // Settling ends verification (its statistics are final after it).
+        ev.settleRevision();
+        if (verbose) status(init.io, "incremental: verified {f}", .{VerifySummary{ .stats = ev.verifyStats() }});
+        const t0 = clock.monotonicNs();
+        // This process exits next: a forked child writes the image, so the
+        // result is not held up by it (the next run waits for the write).
+        ev.saveImageMode(self.path, self.key, .detached) catch |err|
+            return status(init.io, "incremental: could not save state: {s}", .{@errorName(err)});
+        if (verbose) status(init.io, "incremental: saved in {d:.1} ms (written in the background)", .{@as(f64, @floatFromInt(clock.monotonicNs() - t0)) / 1e6});
+    }
+};
+
+/// Everything that shapes what this evaluation computes, other than file
+/// contents (those are inputs, re-checked on load): the sources, selectors
+/// and arguments, working directory, search path, store, and language policy.
+fn imageKey(arena: std.mem.Allocator, init: std.process.Init, ev: *Engine, options: *const args.Options) ![]const u8 {
+    var key: std.ArrayListUnmanaged(u8) = .empty;
+    const w = struct {
+        fn field(list: *std.ArrayListUnmanaged(u8), a: std.mem.Allocator, tag: []const u8, text: []const u8) !void {
+            try list.print(a, "{s}={d}:{s}\n", .{ tag, text.len, text });
+        }
+    }.field;
+    try w(&key, arena, "cwd", try std.process.currentPathAlloc(init.io, arena));
+    for (options.sources.items) |source| switch (source) {
+        .expr => |t| try w(&key, arena, "expr", t),
+        .file => |t| try w(&key, arena, "file", t),
+        .flake => |t| try w(&key, arena, "flake", t),
+    };
+    for (options.attrs.items) |attr| try w(&key, arena, "attr", attr);
+    for (options.arg_defs.items) |a| {
+        try w(&key, arena, if (a.is_string) "argstr" else "arg", a.name);
+        try w(&key, arena, "value", a.value);
+    }
+    try w(&key, arena, "nix_path", try ev.nixPathText(arena));
+    try w(&key, arena, "store", ev.storeDir());
+    try key.print(arena, "policy={x}\n", .{Engine.policyFingerprint(&ev.policy)});
+    return key.items;
+}
+
+fn evaluateInputs(
+    init: std.process.Init,
+    ev: *Engine,
+    term: setup.Terminal,
+    options: *const args.Options,
+    input_plan: eval_support.InputPlan,
+    input_count: usize,
+) !bool {
+    var ok = true;
     for (0..input_count) |index| {
-        var input = input_plan.load(&ev, index) catch |err| {
+        var input = input_plan.load(ev, index) catch |err| {
             eval_support.reportInputReadError(init.io, term.use_color, input_count, index, err);
             ok = false;
             continue;
         };
-        defer input.deinit(&ev);
+        defer input.deinit(ev);
         // Let the debugger show snippets for synthesized expressions.
         if (options.debugger) ev.setDebugSource(input.source.slice());
         const input_ok = try eval_support.evaluateAndWrite(
@@ -119,14 +252,63 @@ pub fn run(process: @import("../process_context.zig").ProcessContext, init: std.
             options.evaluationMode(),
             term.use_color,
             options.show_trace,
-            &ev,
+            ev,
             input.source,
             input.label(),
         );
         ok = input_ok and ok;
     }
-    vm_trace.finish();
-    thunks_setup.finish();
-    if (options.stats) stats.report(&ev);
-    return if (ok) 0 else 1;
+    return ok;
 }
+
+/// `--watch`: poll the inputs the evaluation read; on any change, start a new
+/// revision (invalidating only what read the changed inputs) and re-evaluate.
+/// Runs until interrupted.
+fn watch(
+    init: std.process.Init,
+    ev: *Engine,
+    term: setup.Terminal,
+    options: *const args.Options,
+    input_plan: eval_support.InputPlan,
+    input_count: usize,
+) !u8 {
+    const poll = std.Io.Duration.fromMilliseconds(200);
+    status(init.io, "watching {d} input(s); edit one to re-evaluate", .{ev.incrementalInputCount()});
+    while (true) {
+        init.io.sleep(poll, .awake) catch {};
+        const t0 = clock.monotonicNs();
+        const revision = ev.beginRevision() catch |err| {
+            status(init.io, "revision failed: {s}", .{@errorName(err)});
+            continue;
+        };
+        if (revision.changed_inputs == 0) continue;
+        status(init.io, "revision {d}: {d} input(s) changed; {d} suspect", .{
+            revision.revision,
+            revision.changed_inputs,
+            revision.suspect_thunks + revision.suspect_imports,
+        });
+        const ok = try evaluateInputs(init, ev, term, options, input_plan, input_count);
+        const ms = @as(f64, @floatFromInt(clock.monotonicNs() - t0)) / 1e6;
+        status(init.io, "re-evaluated in {d:.1} ms{s}; verified {f}", .{ ms, if (ok) "" else " (with errors)", VerifySummary{ .stats = ev.verifyStats() } });
+    }
+}
+
+/// "G kept, R recomputed (C to an equal value), U not needed".
+pub const VerifySummary = struct {
+    stats: Engine.VerifyStats,
+
+    pub fn format(self: VerifySummary, w: *std.Io.Writer) std.Io.Writer.Error!void {
+        const v = self.stats;
+        try w.print("{d} kept, {d} recomputed ({d} to an equal value), {d} not needed; {d} reused, {d} updated in place", .{ v.green, v.recomputed, v.cut_off, v.unvisited, v.reused, v.updated });
+    }
+};
+
+fn status(io: std.Io, comptime format: []const u8, format_args: anytype) void {
+    var buffer: [512]u8 = undefined;
+    var stderr = std.Io.File.stderr().writerStreaming(io, &buffer);
+    stderr.interface.print("fix: " ++ format ++ "\n", format_args) catch {};
+    stderr.interface.flush() catch {};
+}
+
+const clock = @import("base").clock;
+const fileish = @import("../fileish.zig");

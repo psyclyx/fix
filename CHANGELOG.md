@@ -4,6 +4,61 @@ All notable changes to `fix` are documented in this file.
 
 ## [Unreleased]
 
+### Added
+
+- Incremental evaluation (`docs/incremental.md`). `fix eval --incremental`
+  persists the evaluated heap as an image (keyed by the binary and the
+  evaluation's inputs) and resumes it on the next run; `fix eval --watch` and
+  the REPL's `:reload` do the same inside one process. Every computation
+  records the mutable inputs it read and a thunk-level dependency graph
+  (which keeps what it names alive: the graph is the memo table). A revision
+  pushes changes Adapton-style over the reverse graph, in topological order:
+  only what read a changed value is recomputed, a recompute to an equal
+  value stops there (early cutoff), and everything else is kept without
+  being looked at; Salsa-style verification by recorded edges is the
+  fallback for what a recompute reads before propagation reaches it.
+  Re-executed code gets back the previous revision's objects by nominal
+  name and identity signature, and a thunk whose content changed is updated
+  in place (recursive `let` cells included), keeping its identity, so a
+  fixpoint such as the NixOS module system's `config` carries over and every
+  module that captures it is reused; the object graph stays exactly a fresh
+  evaluation's. The image is written by a forked child after the result is
+  out. Store paths are never inputs. Results are checked against fresh
+  engines by randomized differentials (including a module-system-shaped
+  fixpoint), in process and across image round-trips, and every NixOS edit
+  below against a plain evaluation. Measured (32 cores): a NixOS hostname
+  edit takes 0.23–0.28 s under `--watch` and 0.96–0.97 s as a resumed
+  `--incremental` run, against 0.60–0.69 s for a plain evaluation (the
+  resumed run is dominated by loading its 1.5 GB image); an edit beside 4.2 s
+  of unrelated work takes 0.52 s (watch) and 1.1 s (resumed). Off by default,
+  at no measurable cost to a plain evaluation.
+
+### Fixed
+
+- With precise rooting (`FIX_GC_ROOTS=1`, and every incremental engine), the
+  bootstrap boundary was the end of the first object chunk rather than of the
+  bootstrap objects, so up to 8K objects the evaluation allocated next were
+  pinned and rooted for the engine's life (here a 30M-element list and its
+  element thunks, 1.6 GB). Release-build sweeps in that mode also counted the
+  unfilled chunk tails retired at arming as allocated, freeing never-filled
+  slots onto a free list that image saves extended with the same tails again
+  (one slot handed to two objects after a resume).
+- The repl's `:reload` re-read only `:l`-loaded files: edits to the files
+  they imported were served from the import memo. It now starts an
+  incremental revision (invalidating everything that read a changed file) and
+  re-runs prompt `name = expr` definitions after the loads.
+- Several engines in one process (an embedder, the test suites) shared the
+  VM thread-cache registry by worker id, so one engine's workers overwrote
+  another's entries and a collection could miss cache roots; registration is
+  now per thread, under a lock. Also: the detector build's alloc bitmap and
+  the bootstrap boundary were set up while import-prefetch helpers were
+  already allocating (collection now arms before helpers start).
+- Two data races reported by ThreadSanitizer once parallel majors and fresh
+  multi-worker engines ran under it: a peer's work probe read a growing
+  mark deque's new buffer header without acquire ordering, and import
+  prefetch helpers read the GC arming threshold while the main thread
+  installed it (now atomic).
+
 ### Changed
 
 - GC collection is paced by the live set instead of by machine size. The

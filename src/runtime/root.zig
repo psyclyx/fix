@@ -24,6 +24,7 @@ pub const paths = @import("paths.zig");
 pub const gc = @import("gc.zig");
 pub const builtins = @import("builtins.zig");
 pub const mem_tag = @import("mem_tag.zig");
+pub const incremental = @import("incremental.zig");
 
 // Common flat re-exports for the most-used types.
 pub const Value = value.Value;
@@ -50,5 +51,6 @@ test {
     _ = builtins;
     _ = grisu2;
     _ = mem_tag;
+    _ = incremental;
     _ = @import("concurrency_tests.zig");
 }

@@ -209,6 +209,65 @@ pub const InternTable = struct {
         return table;
     }
 
+    /// Rebuild this table so ids `0..strings.len` name exactly `strings`
+    /// (a heap image reloaded into a fresh process). `null` marks an id that
+    /// was reserved by a worker's chunk but never filled; it stays a hole.
+    /// Later `intern` calls continue past the restored ids.
+    pub fn restoreExact(self: *InternTable, strings: []const ?[]const u8) !void {
+        if (strings.len == 0 or strings[0] == null or strings[0].?.len != 0) return error.InvalidInternImage;
+        const allocator = self.allocator;
+        self.deinit();
+        self.* = .{
+            .allocator = allocator,
+            .entries = .empty,
+            .data = .empty,
+            .shards = [_]Shard{.{}} ** shard_count,
+            .token = next_table_token.fetchAdd(1, .monotonic),
+        };
+        const n: u32 = @intCast(strings.len);
+        // Size every shard for its share up front: growth rehashes keys.
+        const per_shard: u32 = n / shard_count + n / (shard_count * 4) + 64;
+        const presize_ctx = IdContext{ .table = self };
+        for (&self.shards) |*shard| try shard.lookup.ensureTotalCapacityContext(allocator, per_shard, presize_ctx);
+        var start: u32 = 0;
+        var segment: u32 = 0;
+        while (start < n) : (segment += 1) {
+            const cap = EntryStore.globalIdOf(segment + 1, 0) - EntryStore.globalIdOf(segment, 0);
+            const range = try self.entries.reserve(allocator, @min(cap, n - start));
+            if (range.segment != segment or range.offset != 0) return error.InvalidInternImage;
+            @memset(self.entries.sliceMut(range), .{ .segment = 0, .offset = 0, .len = 0 });
+            start += range.len;
+        }
+        const ctx = IdContext{ .table = self };
+        for (strings, 0..) |maybe, i| {
+            const text = maybe orelse continue;
+            const id: InternId = @intCast(i);
+            if (text.len > 0) {
+                const data_range = try self.data.reserve(allocator, @intCast(text.len));
+                @memcpy(self.data.sliceMut(data_range), text);
+                self.entries.getMut(id).* = .{ .segment = data_range.segment, .offset = data_range.offset, .len = data_range.len };
+            }
+            const shard = &self.shards[hashString(text) & shard_mask];
+            const adapter = StringAdapter{ .table = self, .precomputed_hash = hashString(text) };
+            const gop = try shard.lookup.getOrPutContextAdapted(allocator, text, adapter, ctx);
+            if (gop.found_existing) return error.InvalidInternImage;
+            gop.key_ptr.* = id;
+        }
+    }
+
+    /// Which ids name an interned string, as a bitset over `0..count` (a
+    /// worker's reserved-but-unfilled chunk tail leaves holes, with garbage
+    /// entries). The lookup maps hold exactly the filled ids. Caller owns
+    /// the result; table must be quiescent.
+    pub fn filledIds(self: *InternTable, allocator: std.mem.Allocator) !std.DynamicBitSetUnmanaged {
+        var bits = try std.DynamicBitSetUnmanaged.initEmpty(allocator, self.entries.count());
+        for (&self.shards) |*shard| {
+            var it = shard.lookup.keyIterator();
+            while (it.next()) |id| bits.set(id.*);
+        }
+        return bits;
+    }
+
     pub fn deinit(self: *InternTable) void {
         for (&self.shards) |*s| s.lookup.deinit(self.allocator);
         self.data.deinit(self.allocator);
@@ -287,6 +346,11 @@ pub const InternTable = struct {
         const id = shard.lookup.getKeyAdapted(s, adapter) orelse return null;
         threadCacheStore(self.token, h, s, id);
         return id;
+    }
+
+    /// Ids handed out so far (ids are dense: `0..count`).
+    pub fn count(self: *const InternTable) u32 {
+        return self.entries.count();
     }
 
     pub fn get(self: *const InternTable, id: InternId) []const u8 {
