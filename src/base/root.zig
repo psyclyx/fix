@@ -28,6 +28,7 @@ pub const tui = @import("tui.zig");
 pub const observ = @import("observ.zig");
 pub const sha256 = @import("sha256.zig");
 pub const timebase = @import("timebase.zig");
+pub const pagemap = @import("pagemap.zig");
 
 // Common flat re-exports for the most-used types.
 pub const Deque = deque.Deque;
@@ -58,4 +59,5 @@ test {
     _ = observ;
     _ = sha256;
     _ = timebase;
+    _ = pagemap;
 }

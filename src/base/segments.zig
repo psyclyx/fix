@@ -310,6 +310,48 @@ pub fn StableSegments(comptime T: type, comptime params_in: anytype, comptime Vm
             self.cursor.store(packCursor(segment, used), .release);
         }
 
+        pub fn cursorParts(self: *const Self) struct { segment: u32, used: u32 } {
+            const cur = self.cursor.load(.acquire);
+            return .{ .segment = segmentOf(cur), .used = usedOf(cur) };
+        }
+
+        pub fn ensureSegmentForDelta(self: *Self, allocator: std.mem.Allocator, segment: u32) !void {
+            if (segment >= segment_count) return error.InvalidMapping;
+            try self.ensureSegment(allocator, segment);
+        }
+
+        pub fn ensureCountForDelta(self: *Self, allocator: std.mem.Allocator, count_in: u32) !void {
+            if (count_in == 0) {
+                self.setLoadedCount(0);
+                return;
+            }
+            const last = locationOf(count_in - 1);
+            var seg: u32 = 0;
+            while (seg <= last.segment) : (seg += 1) {
+                if (!self.segmentBacked(seg)) try self.ensureSegment(allocator, seg);
+            }
+            self.setLoadedCount(count_in);
+        }
+
+        /// Page-aligned mutable byte prefix of a `canMapSegment(segment)` Plane 1
+        /// (for `PAGEMAP_SCAN` dirty-page detection and delta overlay patching).
+        pub fn mappedPlane1BytesMut(self: *Self, segment: u32, byte_len: usize) []align(page_size_min) u8 {
+            std.debug.assert(canMapSegment(segment));
+            std.debug.assert(byte_len <= @as(usize, segmentCapacity(segment)) * @sizeOf(T));
+            const ptr: [*]align(page_size_min) u8 = @ptrCast(@alignCast(self.segments[segment].load(.acquire).?));
+            return ptr[0..byte_len];
+        }
+
+        /// Page-aligned mutable byte prefix of a `canMapSegment(segment)` Plane 2.
+        pub fn mappedPlane2BytesMut(self: *Self, segment: u32, byte_len: usize) []align(page_size_min) u8 {
+            comptime std.debug.assert(paired_enabled);
+            std.debug.assert(canMapSegment(segment));
+            std.debug.assert(byte_len <= @as(usize, segmentCapacity(segment)) * @sizeOf(Paired));
+            const base_ptr: [*]u8 = @ptrCast(self.segments[segment].load(.acquire).?);
+            const p2_ptr: [*]align(page_size_min) u8 = @alignCast(base_ptr + @as(usize, segmentCapacity(segment)) * @sizeOf(T));
+            return p2_ptr[0..byte_len];
+        }
+
         pub fn setLoadedCount(self: *Self, n: u32) void {
             if (n == 0) {
                 self.cursor.store(0, .release);
@@ -962,6 +1004,18 @@ pub fn FlatStore(comptime T: type, comptime params_in: anytype, comptime Vma: ty
             ) catch return error.OutOfMemory;
             self.huge_grow_off = true;
             self.cursor.store(count_in, .release);
+        }
+
+        pub fn setLoadedCount(self: *Self, count_in: u32) !void {
+            if (count_in > params.max_slots) return error.InvalidMapping;
+            self.huge_grow_off = true;
+            self.cursor.store(count_in, .release);
+        }
+
+        pub fn rawBytesMut(self: *Self, byte_len: usize) []align(page_size_min) u8 {
+            std.debug.assert(byte_len <= byte_count);
+            const ptr: [*]align(page_size_min) u8 = @ptrCast(@alignCast(self.base));
+            return ptr[0..byte_len];
         }
 
         /// Reserve `len` consecutive slots. `allocator` ignored (see
