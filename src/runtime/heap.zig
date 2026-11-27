@@ -2597,6 +2597,44 @@ pub const ObjectHeap = struct {
         if (self.collection.root_always) self.collection.track_from = self.collection.bootstrap_end;
     }
 
+    pub inline fn objectCount(self: *const ObjectHeap) u32 {
+        return self.objects.count();
+    }
+
+    /// Unchecked slot access for verification, GC, and image persistence code
+    /// that guards liveness explicitly via slot generation or `freeObjectBits`.
+    pub inline fn rawObject(self: *const ObjectHeap, id: ObjectId) *const Object {
+        return self.objects.get(id);
+    }
+
+    pub inline fn rawObjectMut(self: *ObjectHeap, id: ObjectId) *Object {
+        return self.objects.getMut(id);
+    }
+
+    pub inline fn objectsPrefix(self: *const ObjectHeap, n: u32) []const Object {
+        return if (n > 0) @as([*]const Object, @ptrCast(self.objects.get(0)))[0..n] else &.{};
+    }
+
+    pub fn mapObjectsFromFile(self: *ObjectHeap, fd: std.posix.fd_t, file_offset: u64, file_len: usize, n: u32) !void {
+        try self.objects.mapFromFile(fd, file_offset, file_len, n);
+    }
+
+    pub inline fn valueSlice(self: *const ObjectHeap, range: ValueRange) []const Value {
+        return self.values.slice(range);
+    }
+
+    pub inline fn contextNames(self: *const ObjectHeap, range: AttrRange) []const InternId {
+        return self.attrs.sliceSecond(range);
+    }
+
+    pub inline fn bytecodeUpvalues(self: *const ObjectHeap, b: *const BytecodeThunk) []const Value {
+        return b.upvalues(&self.values);
+    }
+
+    pub inline fn deferredEnv(self: *const ObjectHeap, d: *const DeferredThunk) []const Value {
+        return d.env(&self.values);
+    }
+
     pub fn getMut(self: *ObjectHeap, id: ObjectId) *Object {
         self.gcAssertLive(id);
         return self.objects.getMut(id);

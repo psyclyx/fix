@@ -911,7 +911,7 @@ fn forceClaimedThunkAs(comptime tracked: bool, self: *VM, thunk: *Thunk, thunk_i
         // opt-in per run so plain prof profiles stay clean.
         if (self.dup_census and self.workerId() == 0 and thunk.targetKind() == .bytecode) {
             const b = &thunk.payload.target.bytecode;
-            const ups = b.upvalues(&self.heap.values);
+            const ups = self.heap.bytecodeUpvalues(b);
             var h = std.hash.Wyhash.init(0x1e35_a7bd);
             for (ups) |v| h.update(std.mem.asBytes(&v.bits));
             dup_hash = h.final();
@@ -1241,11 +1241,11 @@ pub fn evalThunkTarget(self: *VM, target: *const ThunkTarget, kind: thunk_mod.Ta
             // directly. This halves the per-element frame/dispatch work on
             // list-bound workloads (map/genList are the hottest list ops).
             if (bytecode.chunk_id == self.registry.well_known.genlist_apply) {
-                const ups = bytecode.upvalues(&self.heap.values);
+                const ups = self.heap.bytecodeUpvalues(bytecode);
                 break :blk closures.callValue(self, ups[0], ups[1]);
             }
             const ch = self.registry.get(bytecode.chunk_id) orelse return error.InvalidChunk;
-            break :blk runBytecodeChunk(self, ch, bytecode.chunk_id, bytecode.upvalues(&self.heap.values));
+            break :blk runBytecodeChunk(self, ch, bytecode.chunk_id, self.heap.bytecodeUpvalues(bytecode));
         },
         .pass_through => forceValueImpl(self, target.pass_through, true),
         // Frameless `someUpvalue.attr`: skip the isolated frame +
@@ -1275,7 +1275,7 @@ pub fn evalThunkTarget(self: *VM, target: *const ThunkTarget, kind: thunk_mod.Ta
             }
             const chunk_id = slot - 1;
             const ch = self.registry.get(chunk_id) orelse return error.InvalidChunk;
-            break :blk runBytecodeChunk(self, ch, chunk_id, d.env(&self.heap.values));
+            break :blk runBytecodeChunk(self, ch, chunk_id, self.heap.deferredEnv(d));
         },
     };
 }

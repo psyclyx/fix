@@ -8,7 +8,7 @@
 //!     `Engine.image_mapping` and unmapped LAST in `lifecycle.zig`), verifies
 //!     the header, footer cookie, exact file size, and metadata checksum
 //!     without touching the bulk pages.
-//!   - `heap.objects`, `values`, `attrs` (both planes), `attr_positions`,
+//!   - Object slots, `values`, `attrs` (both planes), `attr_positions`,
 //!     `bytes`, `inc.{footprints, names, sigs, levels, saved, edge_refs, edges}`,
 //!     `intern.{entries, data}`, and `name_tree.nodes` overlay `MAP_PRIVATE`
 //!     mappings directly from the file descriptor.
@@ -497,7 +497,7 @@ fn writeBody(engine: *Engine, sw: *SectionWriter, meta: *MetaOut, key_text: []co
 
     var free_objects_bits = try heap.freeObjectBits(heap.allocator);
     defer free_objects_bits.deinit(heap.allocator);
-    const live_n = liveEnd(&free_objects_bits, heap.objects.count(), heap.collection.bootstrap_end);
+    const live_n = liveEnd(&free_objects_bits, heap.objectCount(), heap.collection.bootstrap_end);
 
     try writeHeap(sw, meta, heap, &free_objects_bits, live_n);
     step(prof, "heap_total", sw.pos, &p_prev, &t_prev);
@@ -569,12 +569,12 @@ fn normalizeForSave(engine: *Engine) !void {
 
         var free = try heap.freeObjectBits(engine.allocator);
         defer free.deinit(engine.allocator);
-        const count = heap.objects.count();
+        const count = heap.objectCount();
         var retry_after_gc = false;
         var id: types.ObjectId = 0;
         while (id < count) : (id += 1) {
             if (free.isSet(id)) continue;
-            const object = heap.objects.getMut(id);
+            const object = heap.rawObjectMut(id);
             switch (object.*) {
                 .thunk => |*t| {
                     const raw = t.future.state.load(.monotonic);
@@ -644,7 +644,7 @@ fn normalizeForSave(engine: *Engine) !void {
             ms(t_gc - t_def),
             collected,
             ms(t_end - t_gc),
-            heap.objects.count(),
+            heap.objectCount(),
         });
     }
 }
@@ -1084,7 +1084,7 @@ fn writeHeap(
 ) !void {
     try meta.u32_(n);
     const objects_off: u64 = if (n > 0)
-        try sw.writeSparseFreeAware(Object, @as([*]const Object, @ptrCast(heap.objects.get(0)))[0..n], free_objects_bits, 0)
+        try sw.writeSparseFreeAware(Object, heap.objectsPrefix(n), free_objects_bits, 0)
     else
         0;
     try meta.u64_(objects_off);
@@ -1259,7 +1259,7 @@ fn writeIncremental(
     const imports = &engine.sources.imports;
     const inputs = engine.incremental_inputs.?;
     const a = heap.allocator;
-    const objects = if (n > 0) @as([*]const Object, @ptrCast(heap.objects.get(0)))[0..n] else &[_]Object{};
+    const objects = heap.objectsPrefix(n);
 
     const prof = profEnabled();
     const t_i0 = if (prof) nowNs() else 0;
@@ -1459,8 +1459,8 @@ fn readEdges(in: *MetaIn, allocator: std.mem.Allocator, out: *std.ArrayListUnman
 
 fn reencodeEdge(heap: *ObjectHeap, inc: *inc_rt.Tables, free: *const std.DynamicBitSetUnmanaged, edge: u64) u64 {
     return switch (inc_rt.decodeEdge(edge)) {
-        .thunk => |dep| if (dep.id < heap.objects.count() and !free.isSet(dep.id) and
-            (inc.gens[dep.id] & ((1 << 30) - 1)) == dep.gen and heap.objects.get(dep.id).* == .thunk)
+        .thunk => |dep| if (dep.id < heap.objectCount() and !free.isSet(dep.id) and
+            (inc.gens[dep.id] & ((1 << 30) - 1)) == dep.gen and heap.rawObject(dep.id).* == .thunk)
             inc_rt.thunkEdge(dep.id, 0)
         else
             dead_edge,
@@ -1727,8 +1727,8 @@ fn readChunks(in: *MetaIn, registry: *ChunkRegistry, mapped: []u8) !void {
 fn readHeap(in: *MetaIn, heap: *ObjectHeap, fd: std.posix.fd_t, mapped: []u8) !void {
     const n = try in.u32_();
     const objects_off = try in.u64_();
-    if (heap.objects.count() != 0) return error.ImageMismatch;
-    try heap.objects.mapFromFile(fd, objects_off, mapped.len, n);
+    if (heap.objectCount() != 0) return error.ImageMismatch;
+    try heap.mapObjectsFromFile(fd, objects_off, mapped.len, n);
 
     inline for (heap_mod.range_stores) |row| {
         const store = &@field(heap, row.store);
@@ -1762,7 +1762,7 @@ fn readHeap(in: *MetaIn, heap: *ObjectHeap, fd: std.posix.fd_t, mapped: []u8) !v
 
 fn readIncremental(in: *MetaIn, heap: *ObjectHeap, fd: std.posix.fd_t, mapped: []u8) !void {
     const inc = heap.incremental orelse return error.ImageMismatch;
-    const count = heap.objects.count();
+    const count = heap.objectCount();
     const n = try in.u32_();
     if (n > count) return error.ImageCorrupt;
 

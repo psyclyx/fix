@@ -465,9 +465,9 @@ pub fn markRoots(ev: Context, tr: *gc.Tracer) void {
             tr.markValue(ev.heap, entry.result);
         // Incremental: what the import's evaluation read stays live with it.
         if (ev.heap.incremental != null) for (entry.edges) |edge| switch (@import("runtime").incremental.decodeEdge(edge)) {
-            .thunk => |dep| if (dep.id < ev.heap.objects.count() and
+            .thunk => |dep| if (dep.id < ev.heap.objectCount() and
                 ev.heap.incremental.?.gens[dep.id] & ((1 << 30) - 1) == dep.gen and
-                ev.heap.objects.get(dep.id).* == .thunk)
+                ev.heap.rawObject(dep.id).* == .thunk)
                 tr.markValue(ev.heap, Value.thunk(dep.id)),
             else => {},
         };

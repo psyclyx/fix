@@ -229,7 +229,7 @@ pub const Pass = struct {
         const inc = engine.heap.incremental.?;
         const imports = &engine.sources.imports;
         const inputs = engine.incremental_inputs.?;
-        const thunks_count = engine.heap.objects.count();
+        const thunks_count = engine.heap.objectCount();
         const entries_count = imports.by_index.items.len;
         const inputs_count: u32 = @intCast(inputs.count());
         const entry_edges = try allocator.alloc([]const inc_rt.Edge, entries_count);
@@ -558,8 +558,8 @@ pub const Pass = struct {
         const imports = &self.engine.sources.imports;
         if (!inc_rt.isEntryKey(item.key)) {
             const id = item.key;
-            if (id >= heap.objects.count() or self.genOf(id) != item.gen) return true; // collected
-            const object = heap.objects.get(id);
+            if (id >= heap.objectCount() or self.genOf(id) != item.gen) return true; // collected
+            const object = heap.rawObject(id);
             if (object.* != .thunk) return true;
             const state = object.thunk.future.stateField(.acquire);
             if (state != .resolved and state != .errored) return true;
@@ -639,7 +639,7 @@ pub const Pass = struct {
     /// The queue is empty: no remaining suspect read anything that changed
     /// (each change pushed its readers, and they were recomputed). Dropping
     /// `suspect_mask` settles all remaining footprint suspects in O(1) without
-    /// touching `heap.objects`.
+    /// touching object slots.
     fn keepUnreached(self: *Pass) void {
         const inc = self.engine.heap.incremental.?;
         inc.suspect_mask.store(0, .release);
@@ -683,8 +683,8 @@ pub const Pass = struct {
             const gop = seen.getOrPut(allocator, key) catch continue;
             if (gop.found_existing) continue;
             if (!inc_rt.isEntryKey(key)) {
-                if (key < heap.objects.count()) {
-                    const object = heap.objects.getMut(key);
+                if (key < heap.objectCount()) {
+                    const object = heap.rawObjectMut(key);
                     if (object.* == .thunk) {
                         const t = &object.thunk;
                         const st = t.future.stateField(.acquire);
@@ -775,13 +775,13 @@ pub const Pass = struct {
     /// (e.g. evaluation aborted before forcing any suspect, or the fuse fired),
     /// re-arm every remaining unsettled suspect and reset suspect imports.
     /// When propagation completed normally (`suspect_mask == 0`), this does
-    /// O(1) work and touches zero pages of `heap.objects`.
+    /// O(1) work and touches zero pages of object slots.
     pub fn finish(self: *Pass) void {
         const heap = &self.engine.heap;
         const inc = heap.incremental.?;
         const mask = inc.suspect_mask.swap(0, .acq_rel);
         if (mask != 0) {
-            const count = heap.objects.count();
+            const count = heap.objectCount();
             var id: types.ObjectId = 0;
             while (id < count) : (id += 1) {
                 const updated = inc.isUpdated(id);
@@ -789,7 +789,7 @@ pub const Pass = struct {
                 Tables.clearBit(inc.updated, id);
                 const saved = &inc.saved[id];
                 if (!saved.valid) continue;
-                const object = heap.objects.getMut(id);
+                const object = heap.rawObjectMut(id);
                 if (object.* != .thunk) continue;
                 const state = object.thunk.future.stateField(.acquire);
                 if (state != .resolved and state != .errored) continue;
@@ -802,12 +802,12 @@ pub const Pass = struct {
         }
         for (inc.updated_log.items) |logged| {
             const id = logged.id;
-            if (id >= heap.objects.count() or self.genOf(id) != logged.gen) continue;
+            if (id >= heap.objectCount() or self.genOf(id) != logged.gen) continue;
             if (!inc.isUpdated(id)) continue;
             Tables.clearBit(inc.updated, id);
             const saved = &inc.saved[id];
             if (!saved.valid) continue;
-            const object = heap.objects.getMut(id);
+            const object = heap.rawObjectMut(id);
             if (object.* != .thunk) continue;
             const state = object.thunk.future.stateField(.acquire);
             if (state != .resolved and state != .errored) continue;
@@ -835,7 +835,7 @@ pub const Pass = struct {
     }
 
     fn isThunkSuspect(self: *const Pass, id: types.ObjectId) bool {
-        const object = self.engine.heap.objects.get(id);
+        const object = self.engine.heap.rawObject(id);
         if (object.* != .thunk) return false;
         const state = object.thunk.future.stateField(.acquire);
         if (state != .resolved and state != .errored) return false;
@@ -1023,8 +1023,8 @@ pub const Pass = struct {
                 },
                 .thunk => |dep| {
                     // A collected dependency (slot recycled) can't be checked.
-                    if (dep.id >= heap.objects.count() or self.genOf(dep.id) != dep.gen) return true;
-                    const dep_object = heap.objects.get(dep.id);
+                    if (dep.id >= heap.objectCount() or self.genOf(dep.id) != dep.gen) return true;
+                    const dep_object = heap.rawObject(dep.id);
                     if (dep_object.* != .thunk) return true;
                     // Re-armed since (an undemanded suspect of an earlier
                     // revision, or recomputing): its old value is gone.
@@ -1035,8 +1035,8 @@ pub const Pass = struct {
                         try self.drainUpdated();
                         if (!self.isQueued(dep.id) and !inc.isUpdated(dep.id)) {
                             try self.drainBeforeClean(vm, inc.levels[dep.id]);
-                            if (dep.id >= heap.objects.count() or self.genOf(dep.id) != dep.gen) return true;
-                            const dep_obj2 = heap.objects.get(dep.id);
+                            if (dep.id >= heap.objectCount() or self.genOf(dep.id) != dep.gen) return true;
+                            const dep_obj2 = heap.rawObject(dep.id);
                             if (dep_obj2.* != .thunk) return true;
                             const dep_st2 = dep_obj2.thunk.future.stateField(.acquire);
                             if (dep_st2 != .resolved and dep_st2 != .errored) return true;
@@ -1061,7 +1061,7 @@ pub const Pass = struct {
             self.stats.green += 1;
             switch (node) {
                 .thunk => |t| if (self.genOf(t.id) == t.gen) {
-                    const object = self.engine.heap.objects.get(t.id);
+                    const object = self.engine.heap.rawObject(t.id);
                     if (object.* == .thunk) {
                         const inc = self.engine.heap.incremental.?;
                         const add_fp = self.footprintOf(inc.edgesOf(t.id));
@@ -1098,7 +1098,7 @@ pub const Pass = struct {
         const inc = heap.incremental.?;
         var fp: inc_rt.Footprint = 0;
         for (edges) |edge| switch (inc_rt.decodeEdge(edge)) {
-            .thunk => |dep| if (dep.id < heap.objects.count() and self.genOf(dep.id) == dep.gen) {
+            .thunk => |dep| if (dep.id < heap.objectCount() and self.genOf(dep.id) == dep.gen) {
                 fp |= inc.footprints[dep.id];
             },
             .import => |index| if (self.engine.sources.imports.entryAt(index)) |entry| {
@@ -1122,8 +1122,8 @@ pub const Pass = struct {
         });
         defer _ = self.active.pop();
         // Collected while its dependencies were verified: nothing holds it.
-        if (self.genOf(id) != gen or heap.objects.get(id).* != .thunk) return;
-        const thunk = &heap.objects.getMut(id).thunk;
+        if (self.genOf(id) != gen or heap.rawObject(id).* != .thunk) return;
+        const thunk = &heap.rawObjectMut(id).thunk;
         const saved = &inc.saved[id];
         Tables.clearBit(inc.updated, id);
         if (!saved.valid) {
@@ -1182,7 +1182,7 @@ pub const Pass = struct {
             // Leave the failure to ordinary evaluation: re-arm, so whoever
             // needs this thunk recomputes it in its own context (a resource
             // error such as stack depth is no property of the thunk).
-            const t = &heap.objects.getMut(id).thunk;
+            const t = &heap.rawObjectMut(id).thunk;
             if (t.future.stateField(.acquire) == .errored and saved.valid) {
                 t.rearmQuiescent(saved.target);
                 saved.valid = false;
@@ -1191,7 +1191,7 @@ pub const Pass = struct {
         };
         if (was_resolved and self.same(old, new)) {
             // Keep the old value graph: holders may have read into it.
-            heap.objects.getMut(id).thunk.payload.result = old;
+            heap.rawObjectMut(id).thunk.payload.result = old;
             self.stats.cut_off += 1;
             // Equal, but it may read other inputs now: so do its readers;
             // and they stay above its (possibly higher) level.
@@ -1340,7 +1340,7 @@ pub const Pass = struct {
         var cur = v;
         var hops: u32 = 0;
         while (cur.isThunk() and hops < 64) : (hops += 1) {
-            const t = &heap.objects.get(cur.asObjectId()).thunk;
+            const t = &heap.rawObject(cur.asObjectId()).thunk;
             if (t.future.stateField(.acquire) != .resolved) return cur;
             if (t.future.state.load(.acquire) & future_mod.flag_footprint != 0) return cur;
             cur = t.payload.result;
@@ -1368,31 +1368,31 @@ pub const Pass = struct {
         if (a.bits == b.bits) return true;
         if (a.kind() != b.kind()) return false;
         if (!isObject(a) or !isObject(b)) return false;
-        const oa = heap.objects.get(a.asObjectId());
-        const ob = heap.objects.get(b.asObjectId());
+        const oa = heap.rawObject(a.asObjectId());
+        const ob = heap.rawObject(b.asObjectId());
         return switch (oa.*) {
             .list => |ra| switch (ob.*) {
-                .list => |rb| self.pushSlices(heap.values.slice(ra), heap.values.slice(rb)),
+                .list => |rb| self.pushSlices(heap.valueSlice(ra), heap.valueSlice(rb)),
                 else => false,
             },
             .attrs, .merge_attrs => self.sameAttrs(a.asObjectId(), b.asObjectId()),
             .closure => |ca| switch (ob.*) {
                 .closure => |cb| ca.chunk_id == cb.chunk_id and
-                    try self.pushSlices(heap.values.slice(ca.upvalues), heap.values.slice(cb.upvalues)),
+                    try self.pushSlices(heap.valueSlice(ca.upvalues), heap.valueSlice(cb.upvalues)),
                 else => false,
             },
             .builtin_closure => |ca| switch (ob.*) {
                 .builtin_closure => |cb| ca.builtin_id == cb.builtin_id and
-                    try self.pushSlices(heap.values.slice(ca.args), heap.values.slice(cb.args)),
+                    try self.pushSlices(heap.valueSlice(ca.args), heap.valueSlice(cb.args)),
                 else => false,
             },
             .partial_app => |*pa| switch (ob.*) {
                 .partial_app => |*pb| try self.pushPair(&pa.func, &pb.func) and
-                    try self.pushSlices(heap.values.slice(pa.args), heap.values.slice(pb.args)),
+                    try self.pushSlices(heap.valueSlice(pa.args), heap.valueSlice(pb.args)),
                 else => false,
             },
             .context_string => |sa| switch (ob.*) {
-                .context_string => |sb| sa.text == sb.text and sameNames(heap.attrs.sliceSecond(sa.context), heap.attrs.sliceSecond(sb.context)),
+                .context_string => |sb| sa.text == sb.text and sameNames(heap.contextNames(sa.context), heap.contextNames(sb.context)),
                 else => false,
             },
             .boxed_int => |ia| switch (ob.*) {
@@ -1420,7 +1420,7 @@ pub const Pass = struct {
         const tb = self.targetOf(idb, b) orelse return false;
         return switch (a.targetKind()) {
             .bytecode => ta.bytecode.chunk_id == tb.bytecode.chunk_id and
-                try self.pushSlices(ta.bytecode.upvalues(&self.engine.heap.values), tb.bytecode.upvalues(&self.engine.heap.values)),
+                try self.pushSlices(self.engine.heap.bytecodeUpvalues(&ta.bytecode), self.engine.heap.bytecodeUpvalues(&tb.bytecode)),
             .closure => self.pushPair(&ta.closure, &tb.closure),
             .pass_through => self.pushPair(&ta.pass_through, &tb.pass_through),
             .attr_access => ta.attr_access.name == tb.attr_access.name and
@@ -1429,7 +1429,7 @@ pub const Pass = struct {
                 const da = &ta.deferred;
                 const db = &tb.deferred;
                 if (!self.sameDeferred(da.deferred_id, db.deferred_id)) break :blk false;
-                break :blk try self.pushSlices(da.env(&self.engine.heap.values), db.env(&self.engine.heap.values));
+                break :blk try self.pushSlices(self.engine.heap.deferredEnv(da), self.engine.heap.deferredEnv(db));
             },
         };
     }
@@ -1509,17 +1509,12 @@ fn samePositions(heap: *ObjectHeap, a: types.ObjectId, b: types.ObjectId) bool {
 }
 
 fn positionsOf(heap: *ObjectHeap, id: types.ObjectId) []const heap_mod.AttrPosEntry {
-    const object = heap.objects.get(id);
+    const object = heap.rawObject(id);
     const attrs = switch (object.*) {
         .attrs => |a| a,
         // A layered merge's positions live in its leaves; compare none and
         // let names/values decide (merges of equal layers have equal leaves).
         else => return &.{},
     };
-    const positions = attrs.positions;
-    return switch (positions.kind) {
-        .none => &.{},
-        .heap => heap.attr_positions.slice(positions.heapRange()),
-        .borrowed => positions.storage.borrowed[0..positions.len],
-    };
+    return heap.attrPositionsEntries(attrs.positions);
 }

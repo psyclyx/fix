@@ -3279,10 +3279,10 @@ pub const Engine = struct {
         // re-executions get back the previous revision's identical objects.
         const inc = self.heap.incremental.?;
         const gc_epoch = self.heap.collection.report.collections.load(.monotonic);
-        if (!inc.prepareMemoFast(self.heap.objects.count(), gc_epoch)) {
+        if (!inc.prepareMemoFast(self.heap.objectCount(), gc_epoch)) {
             var free = try self.heap.freeObjectBits(self.allocator);
             defer free.deinit(self.allocator);
-            try inc.buildMemo(self.allocator, self.heap.objects.count(), gc_epoch, &free);
+            try inc.buildMemo(self.allocator, self.heap.objectCount(), gc_epoch, &free);
         }
         const t2 = if (inc_prof) clock_mod.monotonicNs() else 0;
         inc.in_place.store(true, .release);
