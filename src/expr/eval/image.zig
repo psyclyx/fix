@@ -125,7 +125,7 @@ const BlockHasher = struct {
         return combineBlockHashes(self.hashes.items);
     }
 };
-const format_version: u32 = 10;
+const format_version: u32 = 11;
 
 pub const Error = error{ ImageMismatch, ImageCorrupt, Unpersistable, UnpersistableSettledThunk, UnpersistableDeferredBody, UnpersistableName, UnpersistableChunk } || std.mem.Allocator.Error;
 
@@ -416,7 +416,6 @@ const c = struct {
 
 fn writeBody(engine: *Engine, o: Out, key_text: []const u8) !void {
     const heap = &engine.heap;
-    const inc = heap.incremental.?;
     const inputs = engine.incremental_inputs.?;
     const prof = profEnabled();
     var p_prev = o.hash.total;
@@ -446,7 +445,7 @@ fn writeBody(engine: *Engine, o: Out, key_text: []const u8) !void {
     try writeHeap(o, heap);
     step(prof, "heap_total", o.hash, &p_prev, &t_prev);
     try o.u64_(if (engine.builtins_value) |b| b.bits else 0);
-    try writeIncremental(o, heap, inc);
+    try writeIncremental(o, engine);
     step(prof, "inc_total", o.hash, &p_prev, &t_prev);
     try writeImports(o, heap, &engine.sources.imports);
     step(prof, "imports", o.hash, &p_prev, &t_prev);
@@ -868,9 +867,14 @@ fn writeHeap(o: Out, heap: *ObjectHeap) !void {
 
 /// The incremental tables, as dense arrays over the live id range (a load
 /// copies them in place): footprints, names and signatures per slot; the
-/// retained targets of the thunks that have one; and every thunk's edges,
-/// flattened, with per-slot lengths.
-fn writeIncremental(o: Out, heap: *ObjectHeap, inc: *runtime.incremental.Tables) !void {
+/// retained targets of the thunks that have one; every thunk's edges,
+/// flattened, with per-slot lengths; and the pre-built memo/string indices and
+/// reverse dependency graph so resumed revisions skip rebuilding them.
+fn writeIncremental(o: Out, engine: *Engine) !void {
+    const heap = &engine.heap;
+    const inc = heap.incremental.?;
+    const imports = &engine.sources.imports;
+    const inputs = engine.incremental_inputs.?;
     const a = heap.allocator;
     var free = try heap.freeObjectBits(a);
     defer free.deinit(a);
@@ -887,12 +891,15 @@ fn writeIncremental(o: Out, heap: *ObjectHeap, inc: *runtime.incremental.Tables)
     defer a.free(sigs);
     const lens = try a.alloc(u32, n);
     defer a.free(lens);
+    var live_thunks = try std.DynamicBitSetUnmanaged.initEmpty(a, n);
+    defer live_thunks.deinit(a);
     var retained: std.ArrayListUnmanaged(u32) = .empty;
     defer retained.deinit(a);
     var total_edges: u64 = 0;
     for (objects, 0..) |*object, i| {
         const live = !free.isSet(i);
         const thunk = live and object.* == .thunk;
+        if (thunk) live_thunks.set(i);
         fps[i] = if (thunk) inc.footprints[i] else 0;
         names[i] = if (live) inc.names[i] else 0;
         sigs[i] = if (live) inc.sigs[i] else 0;
@@ -927,6 +934,40 @@ fn writeIncremental(o: Out, heap: *ObjectHeap, inc: *runtime.incremental.Tables)
         for (inc.edgesOf(@intCast(i))) |edge| try buf.append(a, reencodeEdge(heap, inc, &free, edge));
         try o.raw(u64, buf.items);
     }
+
+    // Pre-built memo and string indices over live `[0, n)` objects (free slots
+    // are already zeroed in `names`/`sigs`). Built locally so `.sync` saves do
+    // not disturb a live engine's tables.
+    var indexes = try runtime.incremental.buildIndexes(names, sigs, null);
+    defer {
+        indexes.memo.deinit();
+        indexes.strings.deinit();
+    }
+    try o.u64_(indexes.memo.slots.len);
+    try o.u64_(indexes.memo.count);
+    try o.raw(std.atomic.Value(u64), indexes.memo.slots);
+    try o.u64_(indexes.strings.slots.len);
+    try o.u64_(indexes.strings.count);
+    try o.raw(std.atomic.Value(u64), indexes.strings.slots);
+
+    // Pre-built reverse dependency graph for the reloaded heap (all gen=0,
+    // matching `reencodeEdge` and `writeImports`' resolved filter).
+    const entry_edges = try a.alloc([]const runtime.incremental.Edge, imports.by_index.items.len);
+    defer a.free(entry_edges);
+    for (imports.by_index.items, entry_edges) |entry, *edges_out| {
+        const uncommitted_effects = entry.effect_group != 0 and !entry.demanded;
+        const resolved = entry.future.stateField(.monotonic) == .resolved and !uncommitted_effects;
+        edges_out.* = if (resolved) entry.edges else &.{};
+    }
+    var save_rev = try runtime.incremental.Reverse.build(a, inc, n, entry_edges, @intCast(inputs.count()), false, &live_thunks);
+    defer save_rev.deinit(a);
+    try o.u32_(save_rev.thunks);
+    try o.u32_(save_rev.entries);
+    try o.u32_(save_rev.inputs);
+    try o.u64_(save_rev.offsets.len);
+    try o.raw(u32, save_rev.offsets);
+    try o.u64_(save_rev.sources.len);
+    try o.raw(u32, save_rev.sources);
 }
 
 fn writeEdges(o: Out, heap: *ObjectHeap, inc: *runtime.incremental.Tables, free: *const std.DynamicBitSetUnmanaged, edges: []const u64) !void {
@@ -1188,6 +1229,9 @@ fn readAll(engine: *Engine, in: *In) !void {
     mark(prof, "imports", in.at, &at_prev, &t_prev);
     try readInputs(in, engine.incremental_inputs.?);
     mark(prof, "inputs", in.at, &at_prev, &t_prev);
+    const rev = &engine.heap.incremental.?.base_reverse;
+    if (engine.sources.imports.by_index.items.len != rev.entries or engine.incremental_inputs.?.count() != rev.inputs)
+        return error.ImageCorrupt;
     try readDerivations(in, &engine.store.realization.registry);
     mark(prof, "derivations", in.at, &at_prev, &t_prev);
     engine.image_bootstrap_end = engine.heap.collection.bootstrap_end;
@@ -1447,12 +1491,50 @@ fn readIncremental(in: *In, heap: *ObjectHeap, out: *LoadedIncremental) !void {
             total,
         });
     }
-    if (total == 0) return;
-    // One reservation for all of them; each thunk's run is a slice of it.
-    const range = try inc.edges.reserve(heap.allocator, @intCast(total));
-    if (range.len != total) return error.ImageCorrupt;
-    try in.rawIntoLater(u64, inc.edges.sliceMut(range));
-    out.edges_base = runtime.incremental.EdgeStore.globalIdOf(range.segment, range.offset);
+    if (total != 0) {
+        // One reservation for all of them; each thunk's run is a slice of it.
+        const range = try inc.edges.reserve(heap.allocator, @intCast(total));
+        if (range.len != total) return error.ImageCorrupt;
+        try in.rawIntoLater(u64, inc.edges.sliceMut(range));
+        out.edges_base = runtime.incremental.EdgeStore.globalIdOf(range.segment, range.offset);
+    }
+
+    const memo_len: usize = @intCast(try in.u64_());
+    const memo_count: usize = @intCast(try in.u64_());
+    if (memo_len != 0) {
+        if (memo_len < 64 or (memo_len & (memo_len - 1)) != 0) return error.ImageCorrupt;
+        inc.memo = try runtime.incremental.Index.initExact(memo_len, memo_count);
+        try in.rawIntoLater(std.atomic.Value(u64), inc.memo.slots);
+    }
+    const strings_len: usize = @intCast(try in.u64_());
+    const strings_count: usize = @intCast(try in.u64_());
+    if (strings_len != 0) {
+        if (strings_len < 64 or (strings_len & (strings_len - 1)) != 0) return error.ImageCorrupt;
+        inc.strings = try runtime.incremental.Index.initExact(strings_len, strings_count);
+        try in.rawIntoLater(std.atomic.Value(u64), inc.strings.slots);
+    }
+
+    const rev_thunks = try in.u32_();
+    const rev_entries = try in.u32_();
+    const rev_inputs = try in.u32_();
+    const rev_offsets_len: usize = @intCast(try in.u64_());
+    const expected_offsets = @as(usize, rev_thunks) + rev_entries + rev_inputs + 1;
+    if (rev_thunks != n or rev_offsets_len != expected_offsets) return error.ImageCorrupt;
+    const offsets = try heap.allocator.alloc(u32, rev_offsets_len);
+    errdefer heap.allocator.free(offsets);
+    try in.rawIntoLater(u32, offsets);
+    const rev_sources_len: usize = @intCast(try in.u64_());
+    const sources = try heap.allocator.alloc(u32, rev_sources_len);
+    errdefer heap.allocator.free(sources);
+    try in.rawIntoLater(u32, sources);
+    inc.base_reverse = .{
+        .thunks = rev_thunks,
+        .entries = rev_entries,
+        .inputs = rev_inputs,
+        .offsets = offsets,
+        .sources = sources,
+        .source_gens = &.{},
+    };
 }
 
 fn finishIncremental(heap: *ObjectHeap, loaded: *LoadedIncremental) !void {
@@ -1482,14 +1564,24 @@ fn finishIncremental(heap: *ObjectHeap, loaded: *LoadedIncremental) !void {
     var place: Place = .{ .heap = heap, .loaded = loaded };
     runtime.incremental.parallelRanges(retained, &place, Place.run);
     if (place.corrupt.load(.monotonic)) return error.ImageCorrupt;
-    if (loaded.total == 0) return;
-    var at: u32 = 0;
-    for (loaded.lens, 0..) |len, i| {
-        if (len == 0) continue;
-        if (at + len > loaded.total) return error.ImageCorrupt;
-        inc.edge_refs[i] = .{ .start = loaded.edges_base + at, .len = len };
-        at += len;
+    if (loaded.total != 0) {
+        var at: u32 = 0;
+        for (loaded.lens, 0..) |len, i| {
+            if (len == 0) continue;
+            if (at + len > loaded.total) return error.ImageCorrupt;
+            inc.edge_refs[i] = .{ .start = loaded.edges_base + at, .len = len };
+            at += len;
+        }
     }
+    const rev = &inc.base_reverse;
+    if (rev.offsets.len == 0 or rev.offsets[rev.offsets.len - 1] != rev.sources.len) return error.ImageCorrupt;
+    const gc_epoch = heap.collection.report.collections.load(.monotonic);
+    inc.memo_built = true;
+    inc.memo_gc_epoch = gc_epoch;
+    inc.memo_count = loaded.n;
+    inc.base_reverse_valid = true;
+    inc.base_reverse_gc_epoch = gc_epoch;
+    inc.base_reverse_thunks = rev.thunks;
 }
 
 fn readImports(in: *In, engine: *Engine) !void {

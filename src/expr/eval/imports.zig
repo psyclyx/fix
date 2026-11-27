@@ -144,6 +144,9 @@ pub const ImportEntry = struct {
     path: []const u8 = "",
     /// Dependency edges of the evaluation that produced `result` (owned).
     edges: []u64 = &.{},
+    /// True when `edges` changed since the incremental reverse graph was last
+    /// refreshed (used to maintain `Tables.delta_readers` incrementally).
+    edges_dirty: bool = false,
     /// Verification-pass state (eval/verify.zig): pending verification, and
     /// whether this revision's re-evaluation changed the result.
     suspect: bool = false,

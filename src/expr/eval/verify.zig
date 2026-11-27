@@ -102,15 +102,18 @@ pub const Pass = struct {
     /// (`verifyThunk`). Cleared when the skipped frame pops.
     early: std.DynamicBitSetUnmanaged = .{},
 
-    /// Change propagation (`propagate`): who reads what, and the nodes known
-    /// to need recomputing (keyed as in `Reverse`), lowest level first.
-    reverse: inc_rt.Reverse = .{},
+    /// Change propagation (`propagate`): the nodes known to need recomputing
+    /// (keyed by fixed `thunkReaderKey` / `entryReaderKey`), lowest level first.
+    /// Reads `Tables.base_reverse` + `Tables.delta_readers`.
+    pass_thunks: u32 = 0,
+    pass_entries: u32 = 0,
     queue: Queue = .empty,
     /// Lazy min-heap of queued nodes ordered by their minimum reader level,
     /// so an updated-in-place leaf (`level=1`, readers at `>=500` or none)
     /// does not collapse `readerFrontier()` for unrelated higher-level suspects.
     floor_queue: FloorQueue = .empty,
-    queued: std.DynamicBitSetUnmanaged = .{},
+    queued_thunks: std.DynamicBitSetUnmanaged = .{},
+    queued_entries: std.DynamicBitSetUnmanaged = .{},
     propagated: bool = false,
     propagating: bool = false,
     /// Set if `raiseReaders` encountered a cycle in `reverse` and could not
@@ -159,10 +162,10 @@ pub const Pass = struct {
         self.pull_active.deinit(allocator);
         self.pull_active_entries.deinit(allocator);
         self.early.deinit(allocator);
-        self.reverse.deinit(allocator);
         self.queue.deinit(allocator);
         self.floor_queue.deinit(allocator);
-        self.queued.deinit(allocator);
+        self.queued_thunks.deinit(allocator);
+        self.queued_entries.deinit(allocator);
         self.active.deinit(allocator);
         self.recompute_counts.deinit(allocator);
     }
@@ -181,34 +184,82 @@ pub const Pass = struct {
     // a recompute that reads a suspect not yet reached verifies it through
     // the ordinary (pull) path first.
 
-    /// Build the reverse graph, queue the readers of the changed inputs, and
-    /// return the number of direct suspect thunks (readers of changed inputs
-    /// or suspect imports) for reporting.
+    fn isQueued(self: *const Pass, key: u32) bool {
+        return if (inc_rt.isEntryKey(key))
+            isIn(&self.queued_entries, inc_rt.entryIndex(key))
+        else
+            isIn(&self.queued_thunks, key);
+    }
+
+    fn markQueued(self: *Pass, key: u32) !void {
+        if (inc_rt.isEntryKey(key)) {
+            try markIn(self.engine.allocator, &self.queued_entries, inc_rt.entryIndex(key));
+        } else {
+            try markIn(self.engine.allocator, &self.queued_thunks, key);
+        }
+    }
+
+    fn unsetQueued(self: *Pass, key: u32) void {
+        if (inc_rt.isEntryKey(key)) {
+            const idx = inc_rt.entryIndex(key);
+            if (idx < self.queued_entries.bit_length) self.queued_entries.unset(idx);
+        } else if (key < self.queued_thunks.bit_length) {
+            self.queued_thunks.unset(key);
+        }
+    }
+
+    fn clearAllQueued(self: *Pass) void {
+        self.queued_thunks.setRangeValue(.{ .start = 0, .end = self.queued_thunks.bit_length }, false);
+        self.queued_entries.setRangeValue(.{ .start = 0, .end = self.queued_entries.bit_length }, false);
+    }
+
+    /// Refresh the reverse graph (incrementally when valid), queue the readers
+    /// of the changed inputs, and return the number of direct suspect thunks
+    /// (readers of changed inputs or suspect imports) for reporting.
     pub fn openPropagation(self: *Pass) !u64 {
         const engine = self.engine;
         const allocator = engine.allocator;
         const inc = engine.heap.incremental.?;
         const imports = &engine.sources.imports;
         const inputs = engine.incremental_inputs.?;
-        const entry_edges = try allocator.alloc([]const inc_rt.Edge, imports.by_index.items.len);
+        const thunks_count = engine.heap.objects.count();
+        const entries_count = imports.by_index.items.len;
+        const inputs_count: u32 = @intCast(inputs.count());
+        const entry_edges = try allocator.alloc([]const inc_rt.Edge, entries_count);
         defer allocator.free(entry_edges);
-        for (imports.by_index.items, entry_edges) |entry, *edges| edges.* = entry.edges;
-        self.reverse = try inc_rt.Reverse.build(allocator, inc, engine.heap.objects.count(), entry_edges, @intCast(inputs.count()));
+        const entry_dirty = try allocator.alloc(bool, entries_count);
+        defer allocator.free(entry_dirty);
+        for (imports.by_index.items, entry_edges, entry_dirty) |entry, *edges, *dirty| {
+            edges.* = entry.edges;
+            dirty.* = entry.edges_dirty;
+        }
+        const gc_epoch = engine.heap.collection.report.collections.load(.monotonic);
+        try inc.prepareReverse(allocator, thunks_count, entry_edges, entry_dirty, inputs_count, gc_epoch);
+        for (imports.by_index.items, entry_dirty) |entry, dirty| entry.edges_dirty = dirty;
+        self.pass_thunks = thunks_count;
+        self.pass_entries = @intCast(entries_count);
+
         var direct_thunks: std.AutoHashMapUnmanaged(u32, void) = .empty;
         defer direct_thunks.deinit(allocator);
         var i: u32 = 0;
-        while (i < self.reverse.inputs) : (i += 1) {
+        while (i < inputs_count) : (i += 1) {
             if (!inputs.changedNow(i)) continue;
-            const key = self.reverse.inputKey(i);
-            for (self.reverse.readers(key)) |reader| {
-                if (reader < self.reverse.thunks) try direct_thunks.put(allocator, reader, {});
+            for (inc.base_reverse.readersOfInput(i)) |reader| {
+                if (!inc_rt.isEntryKey(reader)) try direct_thunks.put(allocator, reader, {});
             }
-            try self.enqueueReadersOf(key);
+            for (inc.deltaReadersOfInput(i)) |reader| {
+                if (!inc_rt.isEntryKey(reader.id)) try direct_thunks.put(allocator, reader.id, {});
+            }
+            try self.enqueueReadersOfInput(i);
         }
         for (imports.by_index.items) |entry| {
             if (!entry.suspect) continue;
-            for (self.reverse.readers(self.reverse.entryKey(entry.index))) |reader| {
-                if (reader < self.reverse.thunks) try direct_thunks.put(allocator, reader, {});
+            const entry_key = inc_rt.entryReaderKey(entry.index);
+            for (inc.base_reverse.readersOfEntry(entry.index)) |reader| {
+                if (!inc_rt.isEntryKey(reader)) try direct_thunks.put(allocator, reader, {});
+            }
+            for (inc.deltaReadersOfKey(entry_key)) |reader| {
+                if (!inc_rt.isEntryKey(reader.id)) try direct_thunks.put(allocator, reader.id, {});
             }
         }
         return direct_thunks.count();
@@ -216,27 +267,31 @@ pub const Pass = struct {
 
     fn levelOfKey(self: *const Pass, key: u32) u32 {
         const inc = self.engine.heap.incremental.?;
-        if (key >= self.reverse.thunks) return inc.entryLevel(key - self.reverse.thunks);
+        if (inc_rt.isEntryKey(key)) return inc.entryLevel(inc_rt.entryIndex(key));
         return inc.levels[key];
     }
 
     fn setLevelOfKey(self: *Pass, key: u32, level: u32) void {
         const inc = self.engine.heap.incremental.?;
-        if (key >= self.reverse.thunks) {
-            inc.setEntryLevel(self.engine.allocator, key - self.reverse.thunks, level) catch {};
+        if (inc_rt.isEntryKey(key)) {
+            inc.setEntryLevel(self.engine.allocator, inc_rt.entryIndex(key), level) catch {};
         } else inc.levels[key] = level;
     }
 
     /// Lower bound on the level of any suspect that could transitively read
-    /// `key`. If `key` has no recorded readers in `reverse`, no other suspect
-    /// can depend on it (`maxInt(u32)`).
+    /// `key`. If `key` has no recorded readers in the reverse graph, no other
+    /// suspect can depend on it (`maxInt(u32)`).
     fn minReaderLevel(self: *const Pass, key: u32) u32 {
-        if (self.reverse.offsets.len == 0 or key >= self.reverse.offsets.len - 1) return std.math.maxInt(u32);
-        const readers = self.reverse.readers(key);
-        if (readers.len == 0) return std.math.maxInt(u32);
-        if (readers.len > 64) return self.levelOfKey(key) +| 1;
+        const inc = self.engine.heap.incremental.?;
+        if (!inc.base_reverse_valid) return std.math.maxInt(u32);
+        const base = inc.base_reverse.readersOfKey(key);
+        const delta = inc.deltaReadersOfKey(key);
+        const total = base.len + delta.len;
+        if (total == 0) return std.math.maxInt(u32);
+        if (total > 64) return self.levelOfKey(key) +| 1;
         var low: u32 = std.math.maxInt(u32);
-        for (readers) |reader| low = @min(low, self.levelOfKey(reader));
+        for (base) |reader| low = @min(low, self.levelOfKey(reader));
+        for (delta) |reader| low = @min(low, self.levelOfKey(reader.id));
         return low;
     }
 
@@ -245,7 +300,7 @@ pub const Pass = struct {
     /// strictly below this level depends on none of them.
     fn readerFrontier(self: *Pass) u32 {
         while (self.floor_queue.peek()) |top| {
-            if (isIn(&self.queued, top.key)) break;
+            if (self.isQueued(top.key)) break;
             _ = self.floor_queue.pop();
         }
         var low: u32 = if (self.floor_queue.peek()) |top| top.floor else std.math.maxInt(u32);
@@ -259,7 +314,7 @@ pub const Pass = struct {
     fn cleanByLevel(self: *Pass, id: types.ObjectId) bool {
         if (!self.propagating or self.level_order_broken) return false;
         self.drainUpdated() catch return false;
-        if (id >= self.reverse.thunks or isIn(&self.queued, id)) return false;
+        if (id >= self.pass_thunks or self.isQueued(id)) return false;
         const inc = self.engine.heap.incremental.?;
         if (inc.isUpdated(id)) return false;
         const lvl = inc.levels[id];
@@ -269,8 +324,8 @@ pub const Pass = struct {
     fn cleanEntryByLevel(self: *Pass, entry: *imports_mod.ImportEntry) bool {
         if (!self.propagating or self.level_order_broken) return false;
         self.drainUpdated() catch return false;
-        const key = self.reverse.entryKey(entry.index);
-        if (entry.index >= self.reverse.entries or isIn(&self.queued, key)) return false;
+        const key = inc_rt.entryReaderKey(entry.index);
+        if (entry.index >= self.pass_entries or self.isQueued(key)) return false;
         const lvl = self.levelOfKey(key);
         return lvl < std.math.maxInt(u32) and lvl < self.readerFrontier();
     }
@@ -278,7 +333,8 @@ pub const Pass = struct {
     /// Recomputing `key` gave it level `level`: its readers must stay above
     /// it (the order propagation relies on), transitively.
     fn raiseReaders(self: *Pass, key: u32, level: u32) !void {
-        if (self.reverse.offsets.len == 0 or level == std.math.maxInt(u32)) return;
+        const inc = self.engine.heap.incremental.?;
+        if (!inc.base_reverse_valid or level == std.math.maxInt(u32)) return;
         const allocator = self.engine.allocator;
         const Entry = struct { key: u32, level: u32, exiting: bool = false };
         var stack: std.ArrayListUnmanaged(Entry) = .empty;
@@ -296,32 +352,49 @@ pub const Pass = struct {
             }
             if (top.level == std.math.maxInt(u32)) continue;
             const next_lvl = top.level +| 1;
-            for (self.reverse.readers(top.key)) |reader| {
-                if (self.levelOfKey(reader) > top.level) continue;
-                if (on_stack.contains(reader)) {
-                    self.level_order_broken = true;
-                    continue;
-                }
-                steps += 1;
-                if (steps > 65536) {
-                    self.level_order_broken = true;
-                    return;
-                }
-                self.setLevelOfKey(reader, next_lvl);
-                if (next_lvl < std.math.maxInt(u32)) {
-                    try on_stack.put(allocator, reader, {});
-                    try stack.append(allocator, .{ .key = reader, .level = next_lvl, .exiting = true });
-                    try stack.append(allocator, .{ .key = reader, .level = next_lvl });
-                }
+            for (inc.base_reverse.readersOfKey(top.key)) |reader| {
+                if (!try self.raiseOneReader(allocator, &stack, &on_stack, &steps, top.level, next_lvl, reader)) return;
+            }
+            for (inc.deltaReadersOfKey(top.key)) |reader| {
+                if (!try self.raiseOneReader(allocator, &stack, &on_stack, &steps, top.level, next_lvl, reader.id)) return;
             }
         }
     }
 
+    fn raiseOneReader(
+        self: *Pass,
+        allocator: std.mem.Allocator,
+        stack: anytype,
+        on_stack: *std.AutoHashMapUnmanaged(u32, void),
+        steps: *u32,
+        top_level: u32,
+        next_lvl: u32,
+        reader: u32,
+    ) !bool {
+        if (self.levelOfKey(reader) > top_level) return true;
+        if (on_stack.contains(reader)) {
+            self.level_order_broken = true;
+            return true;
+        }
+        steps.* += 1;
+        if (steps.* > 65536) {
+            self.level_order_broken = true;
+            return false;
+        }
+        self.setLevelOfKey(reader, next_lvl);
+        if (next_lvl < std.math.maxInt(u32)) {
+            try on_stack.put(allocator, reader, {});
+            try stack.append(allocator, .{ .key = reader, .level = next_lvl, .exiting = true });
+            try stack.append(allocator, .{ .key = reader, .level = next_lvl });
+        }
+        return true;
+    }
+
     /// Queue node `key` (a thunk with slot generation `gen`, or an entry).
     fn enqueue(self: *Pass, key: u32, gen: u32) !void {
-        if (key < self.reverse.thunks and self.genOf(key) != gen) return; // recycled
-        if (isIn(&self.queued, key)) return;
-        try markIn(self.engine.allocator, &self.queued, key);
+        if (!inc_rt.isEntryKey(key) and self.genOf(key) != gen) return; // recycled
+        if (self.isQueued(key)) return;
+        try self.markQueued(key);
         try self.queue.push(self.engine.allocator, .{ .level = self.levelOfKey(key), .key = key, .gen = gen });
         const floor = self.minReaderLevel(key);
         if (floor < std.math.maxInt(u32)) {
@@ -329,22 +402,40 @@ pub const Pass = struct {
         }
     }
 
-    fn enqueueReadersOf(self: *Pass, key: u32) !void {
-        for (self.reverse.readers(key), self.reverse.readerGens(key)) |reader, gen| try self.enqueue(reader, gen);
+    fn enqueueReadersOfInput(self: *Pass, index: u32) !void {
+        const inc = self.engine.heap.incremental.?;
+        const base = inc.base_reverse.readersOfInput(index);
+        if (inc.base_reverse.readerGensOfInput(index)) |gens| {
+            for (base, gens) |reader, gen| try self.enqueue(reader, gen);
+        } else {
+            for (base) |reader| try self.enqueue(reader, 0);
+        }
+        for (inc.deltaReadersOfInput(index)) |reader| try self.enqueue(reader.id, reader.gen);
+    }
+
+    fn enqueueReadersOfKey(self: *Pass, key: u32) !void {
+        const inc = self.engine.heap.incremental.?;
+        const base = inc.base_reverse.readersOfKey(key);
+        if (inc.base_reverse.readerGensOfKey(key)) |gens| {
+            for (base, gens) |reader, gen| try self.enqueue(reader, gen);
+        } else {
+            for (base) |reader| try self.enqueue(reader, 0);
+        }
+        for (inc.deltaReadersOfKey(key)) |reader| try self.enqueue(reader.id, reader.gen);
     }
 
     /// A node's value changed: its readers must recompute.
     fn pushReaders(self: *Pass, key: u32) !void {
-        if (self.reverse.offsets.len == 0) return;
+        if (!self.engine.heap.incremental.?.base_reverse_valid) return;
         try self.raiseReaders(key, self.levelOfKey(key));
-        try self.enqueueReadersOf(key);
+        try self.enqueueReadersOfKey(key);
     }
 
     fn drainUpdated(self: *Pass) !void {
         const log = &self.engine.heap.incremental.?.updated_log;
         while (self.updated_cursor < log.items.len) : (self.updated_cursor += 1) {
             const logged = log.items[self.updated_cursor];
-            if (logged.id < self.reverse.thunks) try self.enqueue(logged.id, logged.gen);
+            if (logged.id < self.pass_thunks) try self.enqueue(logged.id, logged.gen);
         }
     }
 
@@ -365,15 +456,15 @@ pub const Pass = struct {
         while (true) {
             try self.drainUpdated();
             const item = self.queue.pop() orelse break;
-            if (!isIn(&self.queued, item.key)) continue;
-            self.queued.unset(item.key);
+            if (!self.isQueued(item.key)) continue;
+            self.unsetQueued(item.key);
             pops += 1;
             if (inc_prof and (pops == 1000 or pops == 5000 or (pops > 5000 and pops % 10000 == 0))) {
                 std.debug.print("inc-prof   propagate pops={d} key={d} lvl={d} qlen={d} upd_log={d} rec={d} cut={d} exh={d} pulled={d}\n", .{
                     pops, item.key, item.level, self.queue.count(), heap.incremental.?.updated_log.items.len, self.stats.recomputed, self.stats.cut_off, self.stats.exhausted, self.stats.pulled,
                 });
             }
-            if (item.key < self.reverse.thunks) {
+            if (!inc_rt.isEntryKey(item.key)) {
                 const id = item.key;
                 if (id >= heap.objects.count() or self.genOf(id) != item.gen) continue; // collected
                 const object = heap.objects.get(id);
@@ -391,7 +482,7 @@ pub const Pass = struct {
                 if (inc.isSuspect(id)) self.settledOne();
                 try self.recomputeThunk(vm, id, self.genOf(id));
             } else {
-                const entry = imports.entryAt(item.key - self.reverse.thunks) orelse continue;
+                const entry = imports.entryAt(inc_rt.entryIndex(item.key)) orelse continue;
                 const st = entry.future.stateField(.acquire);
                 if (st != .resolved and st != .errored) continue;
                 if (isIn(&self.pull_active_entries, entry.index)) continue;
@@ -463,12 +554,12 @@ pub const Pass = struct {
 
         stack.append(allocator, trigger_key) catch {};
         while (self.queue.pop()) |q| stack.append(allocator, q.key) catch {};
-        self.queued.setRangeValue(.{ .start = 0, .end = self.queued.bit_length }, false);
+        self.clearAllQueued();
 
         while (stack.pop()) |key| {
             const gop = seen.getOrPut(allocator, key) catch continue;
             if (gop.found_existing) continue;
-            if (key < self.reverse.thunks) {
+            if (!inc_rt.isEntryKey(key)) {
                 if (key < heap.objects.count()) {
                     const object = heap.objects.getMut(key);
                     if (object.* == .thunk) {
@@ -483,11 +574,12 @@ pub const Pass = struct {
                         Tables.clearBit(inc.updated, key);
                     }
                 }
-            } else if (imports.entryAt(key - self.reverse.thunks)) |entry| {
+            } else if (imports.entryAt(inc_rt.entryIndex(key))) |entry| {
                 entry.suspect = false;
                 imports.resetEntry(allocator, entry);
             }
-            for (self.reverse.readers(key)) |reader| stack.append(allocator, reader) catch {};
+            for (inc.base_reverse.readersOfKey(key)) |reader| stack.append(allocator, reader) catch {};
+            for (inc.deltaReadersOfKey(key)) |reader| stack.append(allocator, reader.id) catch {};
         }
         self.finish();
         self.restoreFanout();
@@ -496,24 +588,38 @@ pub const Pass = struct {
     /// Node `start_key` now also reads `bits`: charge them to everything that
     /// (transitively) read it, so a later change to those inputs flags them.
     fn widenFootprints(self: *Pass, start_key: u32, bits: inc_rt.Footprint) !void {
-        if (bits == 0 or self.reverse.offsets.len == 0) return;
-        const allocator = self.engine.allocator;
         const inc = self.engine.heap.incremental.?;
+        if (bits == 0 or !inc.base_reverse_valid) return;
+        const allocator = self.engine.allocator;
         const imports = &self.engine.sources.imports;
         var stack: std.ArrayListUnmanaged(u32) = .empty;
         defer stack.deinit(allocator);
         try stack.append(allocator, start_key);
-        while (stack.pop()) |key| for (self.reverse.readers(key)) |reader| {
-            if (reader < self.reverse.thunks) {
-                if (inc.footprints[reader] & bits == bits) continue;
-                inc.footprints[reader] |= bits;
-            } else {
-                const entry = imports.entryAt(reader - self.reverse.thunks) orelse continue;
-                if (entry.footprint & bits == bits) continue;
-                entry.footprint |= bits;
+        while (stack.pop()) |key| {
+            for (inc.base_reverse.readersOfKey(key)) |reader| {
+                if (!inc_rt.isEntryKey(reader)) {
+                    if (inc.footprints[reader] & bits == bits) continue;
+                    inc.footprints[reader] |= bits;
+                } else {
+                    const entry = imports.entryAt(inc_rt.entryIndex(reader)) orelse continue;
+                    if (entry.footprint & bits == bits) continue;
+                    entry.footprint |= bits;
+                }
+                try stack.append(allocator, reader);
             }
-            try stack.append(allocator, reader);
-        };
+            for (inc.deltaReadersOfKey(key)) |reader_log| {
+                const reader = reader_log.id;
+                if (!inc_rt.isEntryKey(reader)) {
+                    if (inc.footprints[reader] & bits == bits) continue;
+                    inc.footprints[reader] |= bits;
+                } else {
+                    const entry = imports.entryAt(inc_rt.entryIndex(reader)) orelse continue;
+                    if (entry.footprint & bits == bits) continue;
+                    entry.footprint |= bits;
+                }
+                try stack.append(allocator, reader);
+            }
+        }
     }
 
     fn keepClean(self: *Pass, id: types.ObjectId) void {
@@ -926,11 +1032,12 @@ pub const Pass = struct {
     /// Re-import red entry `entry`, keeping the old value when equal.
     fn recomputeEntry(self: *Pass, vm: *VM, entry: *imports_mod.ImportEntry) !void {
         const imports = &self.engine.sources.imports;
-        try self.active.append(self.engine.allocator, self.minReaderLevel(self.reverse.entryKey(entry.index)));
+        const entry_key = inc_rt.entryReaderKey(entry.index);
+        try self.active.append(self.engine.allocator, self.minReaderLevel(entry_key));
         defer _ = self.active.pop();
         const path = imports.pathOf(entry.index) orelse {
             entry.changed = true;
-            try self.pushReaders(self.reverse.entryKey(entry.index));
+            try self.pushReaders(entry_key);
             return;
         };
         const was_resolved = entry.future.stateField(.acquire) == .resolved;
@@ -957,7 +1064,7 @@ pub const Pass = struct {
         const new = self.engine.reimport(vm, path) catch {
             vm.executionContext().clearFailure();
             entry.changed = true;
-            try self.pushReaders(self.reverse.entryKey(entry.index));
+            try self.pushReaders(entry_key);
             // As for thunks: ordinary evaluation re-imports and reports.
             imports.resetEntry(self.engine.allocator, entry);
             return;
@@ -965,13 +1072,12 @@ pub const Pass = struct {
         if (was_resolved and self.same(old, new)) {
             entry.result = old;
             self.stats.cut_off += 1;
-            const entry_key = self.reverse.entryKey(entry.index);
             try self.widenFootprints(entry_key, entry.footprint & ~old_fp);
             try self.raiseReaders(entry_key, self.levelOfKey(entry_key));
             return;
         }
         entry.changed = true;
-        try self.pushReaders(self.reverse.entryKey(entry.index));
+        try self.pushReaders(entry_key);
     }
 
     // --- intensional equality --------------------------------------------

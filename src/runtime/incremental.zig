@@ -23,6 +23,46 @@ const types = @import("types.zig");
 pub const Footprint = u64;
 pub const ObjectId = types.ObjectId;
 
+/// Non-shifting reader key bit for import entries in `Reverse.sources`,
+/// `Tables.delta_readers`, and `eval/verify.zig`'s queues. Thunk readers are
+/// plain `ObjectId`s (`< entry_key_bit`); import entries are `entry_key_bit | index`.
+pub const entry_key_bit: u32 = 0x8000_0000;
+
+pub inline fn thunkReaderKey(id: ObjectId) u32 {
+    std.debug.assert(id < entry_key_bit);
+    return id;
+}
+
+pub inline fn entryReaderKey(index: u32) u32 {
+    std.debug.assert(index < entry_key_bit);
+    return entry_key_bit | index;
+}
+
+pub inline fn isEntryKey(key: u32) bool {
+    return (key & entry_key_bit) != 0;
+}
+
+pub inline fn entryIndex(key: u32) u32 {
+    return key & ~entry_key_bit;
+}
+
+/// Target keys for `Tables.delta_readers` (disjoint across thunks, entries, inputs).
+pub inline fn deltaThunkTarget(id: ObjectId) u64 {
+    return id;
+}
+
+pub inline fn deltaEntryTarget(index: u32) u64 {
+    return (@as(u64, 1) << 32) | index;
+}
+
+pub inline fn deltaInputTarget(index: u32) u64 {
+    return (@as(u64, 2) << 32) | index;
+}
+
+pub inline fn deltaTargetOfKey(key: u32) u64 {
+    return if (isEntryKey(key)) deltaEntryTarget(entryIndex(key)) else deltaThunkTarget(key);
+}
+
 /// One dependency edge of a computation: something whose value it read.
 /// Thunks are named by slot and slot generation (a recycled slot is a
 /// different node); inputs and import entries by their engine index.
@@ -171,11 +211,33 @@ pub const Tables = struct {
     names: []u64,
     sigs: []u64,
     /// Name -> object of the previous revision, built when a revision opens
-    /// (`buildMemo`) and dropped when it settles; read-only meanwhile.
+    /// (`buildMemo`) or loaded from a heap image, and kept alive across
+    /// revisions (`prepareMemoFast` / `deactivateMemo`); read-only while
+    /// `memo_active` is true.
     memo: Index = .{},
     /// Content-addressed heap strings of the previous revision (a string has
     /// no identity Nix can observe): signature -> object.
     strings: Index = .{},
+    memo_built: bool = false,
+    memo_gc_epoch: u64 = 0,
+    memo_count: ObjectId = 0,
+    /// Newly named/string object slots created since `memo`/`strings` were last
+    /// refreshed (only recorded once `memo_built == true`). Applied in place
+    /// when the next revision opens if no GC ran and load stays <= 70%.
+    pending_memo_ids: std.ArrayListUnmanaged(ObjectId) = .empty,
+    pending_memo_mu: @import("base").sync.SpinMutex = .{},
+    pending_memo_overflow: bool = false,
+    /// Persistent reverse dependency graph of the base snapshot, plus a delta
+    /// map for edges added/changed in subsequent revisions without a GC.
+    base_reverse: Reverse = .{},
+    base_reverse_valid: bool = false,
+    base_reverse_gc_epoch: u64 = 0,
+    base_reverse_thunks: u32 = 0,
+    dirty_edge_thunks: std.ArrayListUnmanaged(ObjectId) = .empty,
+    dirty_edges_mu: @import("base").sync.SpinMutex = .{},
+    dirty_edge_overflow: bool = false,
+    delta_readers: std.AutoHashMapUnmanaged(u64, std.ArrayListUnmanaged(Logged)) = .empty,
+    delta_edge_count: usize = 0,
     /// Per-revision overlay for objects created while `in_place` is active
     /// (single-threaded on the verifying fiber): if a fixpoint node runs more
     /// than once in one revision, its 2nd trip reuses the 1st trip's newly
@@ -308,6 +370,26 @@ pub const Tables = struct {
         return !self.isSettled(id);
     }
 
+    const max_pending_memo_ids: usize = 250_000;
+    const max_delta_dirty_thunks: usize = 250_000;
+    const max_delta_edges: usize = 250_000;
+
+    fn recordPendingMemo(self: *Tables, allocator: std.mem.Allocator, id: ObjectId) void {
+        if (self.pending_memo_overflow) return;
+        self.pending_memo_mu.lock();
+        defer self.pending_memo_mu.unlock();
+        if (self.pending_memo_overflow) return;
+        if (self.pending_memo_ids.items.len >= max_pending_memo_ids) {
+            self.pending_memo_overflow = true;
+            self.pending_memo_ids.clearRetainingCapacity();
+            return;
+        }
+        self.pending_memo_ids.append(allocator, id) catch {
+            self.pending_memo_overflow = true;
+            self.pending_memo_ids.clearRetainingCapacity();
+        };
+    }
+
     /// The previous revision's (or this revision's) object named `name` (any content).
     pub inline fn lookupName(self: *const Tables, name: u64) ?ObjectId {
         if (!self.memo_active or name == 0) return null;
@@ -316,21 +398,26 @@ pub const Tables = struct {
                 if (self.names[id] == name) return id;
             }
         }
-        const id = self.memo.get(name) orelse return null;
-        if (self.names[id] != name) return null;
-        return id;
+        return self.memo.get(name, self.names);
     }
 
     /// Record a freshly created object in the per-revision overlay (only while
-    /// single-threaded `in_place` verification is active).
+    /// single-threaded `in_place` verification is active) and in the pending
+    /// memo update log once `memo_built` is active.
     pub inline fn noteRevObject(self: *Tables, allocator: std.mem.Allocator, name: u64, id: ObjectId) void {
-        if (name == 0 or !self.in_place.load(.acquire)) return;
-        self.rev_memo.put(allocator, name, id) catch {};
+        if (name == 0) return;
+        if (self.in_place.load(.acquire)) {
+            self.rev_memo.put(allocator, name, id) catch {};
+        }
+        if (self.memo_built) self.recordPendingMemo(allocator, id);
     }
 
     pub inline fn noteRevString(self: *Tables, allocator: std.mem.Allocator, sig: u64, id: ObjectId) void {
-        if (sig == 0 or !self.in_place.load(.acquire)) return;
-        self.rev_strings.put(allocator, sig, id) catch {};
+        if (sig == 0) return;
+        if (self.in_place.load(.acquire)) {
+            self.rev_strings.put(allocator, sig, id) catch {};
+        }
+        if (self.memo_built) self.recordPendingMemo(allocator, id);
     }
 
     /// A recycled slot must not answer to its previous occupant.
@@ -346,7 +433,7 @@ pub const Tables = struct {
         if (self.in_place.load(.acquire)) {
             if (self.rev_memo.get(name) == id) return true;
         }
-        return self.memo.get(name) == id;
+        return self.memo.get(name, self.names) == id;
     }
 
     /// The previous revision's (or this revision's) object named `name`, if its signature is `sig`.
@@ -357,8 +444,8 @@ pub const Tables = struct {
                 if (self.names[id] == name and self.sigs[id] == sig) return id;
             }
         }
-        const id = self.memo.get(name) orelse return null;
-        if (self.names[id] != name or self.sigs[id] != sig) return null;
+        const id = self.memo.get(name, self.names) orelse return null;
+        if (self.sigs[id] != sig) return null;
         return id;
     }
 
@@ -370,53 +457,62 @@ pub const Tables = struct {
                 if (self.names[id] == 0 and self.sigs[id] == sig) return id;
             }
         }
-        const id = self.strings.get(sig) orelse return null;
-        if (self.names[id] != 0 or self.sigs[id] != sig) return null;
+        const id = self.strings.get(sig, self.sigs) orelse return null;
+        if (self.names[id] != 0) return null;
         return id;
+    }
+
+    /// Fast path for opening a revision's memo index without computing
+    /// `freeObjectBits` or scanning the heap: valid whenever `memo` is already
+    /// built (from a previous revision or a loaded image), no GC ran since, and
+    /// all objects created since fit under the 70% load cap. Returns false if
+    /// the caller should compute `freeObjectBits` and call `buildMemo`.
+    pub fn prepareMemoFast(self: *Tables, count: ObjectId, gc_collections: u64) bool {
+        if (!self.memo_built or gc_collections != self.memo_gc_epoch or self.pending_memo_overflow) return false;
+        var added_named: usize = 0;
+        var added_strings: usize = 0;
+        for (self.pending_memo_ids.items) |id| {
+            if (id >= count or self.sigs[id] == 0) continue;
+            if (self.names[id] != 0) added_named += 1 else added_strings += 1;
+        }
+        const memo_fits = added_named == 0 or (self.memo.slots.len != 0 and (self.memo.count + added_named) * 10 <= self.memo.slots.len * 7);
+        const strings_fits = added_strings == 0 or (self.strings.slots.len != 0 and (self.strings.count + added_strings) * 10 <= self.strings.slots.len * 7);
+        if (!memo_fits or !strings_fits) return false;
+
+        for (self.pending_memo_ids.items) |id| {
+            if (id >= count or self.sigs[id] == 0) continue;
+            if (self.names[id] != 0) {
+                if (self.memo.upsert(self.names[id], id, self.names)) self.memo.count += 1;
+            } else {
+                if (self.strings.upsert(self.sigs[id], id, self.sigs)) self.strings.count += 1;
+            }
+        }
+        self.pending_memo_ids.clearRetainingCapacity();
+        self.memo_count = count;
+        self.memo_active = true;
+        self.reused.store(0, .monotonic);
+        self.updates.store(0, .monotonic);
+        self.updated_log.clearRetainingCapacity();
+        self.rev_memo.clearRetainingCapacity();
+        self.rev_strings.clearRetainingCapacity();
+        self.reclaimed_unresolved.clearRetainingCapacity();
+        return true;
     }
 
     /// Index the live objects in `[0, count)` for this revision's reuse
     /// (in parallel: the heap has millions of named objects).
-    pub fn buildMemo(self: *Tables, allocator: std.mem.Allocator, count: ObjectId, free: *const std.DynamicBitSetUnmanaged) !void {
+    pub fn buildMemo(self: *Tables, allocator: std.mem.Allocator, count: ObjectId, gc_collections: u64, free: *const std.DynamicBitSetUnmanaged) !void {
         _ = allocator;
         self.memo.deinit();
         self.strings.deinit();
-        var named: usize = 0;
-        var strings: usize = 0;
-        for (self.names[0..count], self.sigs[0..count]) |name, sig| {
-            named += @intFromBool(name != 0);
-            strings += @intFromBool(name == 0 and sig != 0);
-        }
-        self.memo = try Index.init(named);
-        errdefer self.memo.deinit();
-        self.strings = try Index.init(strings);
-        const Ctx = struct {
-            tables: *Tables,
-            free: *const std.DynamicBitSetUnmanaged,
-            fn run(ctx: *const @This(), lo: ObjectId, hi: ObjectId) void {
-                const t = ctx.tables;
-                var id = lo;
-                while (id < hi) : (id += 1) {
-                    if (t.sigs[id] == 0 or ctx.free.isSet(id)) continue;
-                    if (t.names[id] != 0) t.memo.insert(t.names[id], id) else t.strings.insert(t.sigs[id], id);
-                }
-            }
-        };
-        const ctx: Ctx = .{ .tables = self, .free = free };
-        const threads_max = 32;
-        const n_threads: usize = @min(threads_max, @max(1, std.Thread.getCpuCount() catch 1), @as(usize, count / 65536) + 1);
-        var threads: [threads_max]?std.Thread = @splat(null);
-        const per: ObjectId = @intCast((@as(usize, count) + n_threads - 1) / n_threads);
-        for (1..n_threads) |i| {
-            const lo: ObjectId = @intCast(@min(@as(usize, count), i * per));
-            const hi: ObjectId = @intCast(@min(@as(usize, count), (i + 1) * per));
-            threads[i] = std.Thread.spawn(.{}, Ctx.run, .{ &ctx, lo, hi }) catch blk: {
-                ctx.run(lo, hi);
-                break :blk null;
-            };
-        }
-        ctx.run(0, @min(count, per));
-        for (threads[1..n_threads]) |t| if (t) |th| th.join();
+        const built = try buildIndexes(self.names[0..count], self.sigs[0..count], free);
+        self.memo = built.memo;
+        self.strings = built.strings;
+        self.memo_built = true;
+        self.memo_gc_epoch = gc_collections;
+        self.memo_count = count;
+        self.pending_memo_ids.clearRetainingCapacity();
+        self.pending_memo_overflow = false;
         self.memo_active = true;
         self.reused.store(0, .monotonic);
         self.updates.store(0, .monotonic);
@@ -428,9 +524,10 @@ pub const Tables = struct {
         self.reclaimed_unresolved.clearRetainingCapacity();
     }
 
-    pub fn dropMemo(self: *Tables, allocator: std.mem.Allocator) void {
-        self.memo.deinit();
-        self.strings.deinit();
+    /// End a revision's memo lookup while keeping `memo`, `strings`, and
+    /// `base_reverse` alive for the next revision.
+    pub fn deactivateMemo(self: *Tables, allocator: std.mem.Allocator) void {
+        for (self.updated_log.items) |logged| clearBit(self.updated, logged.id);
         self.rev_memo.clearAndFree(allocator);
         self.rev_strings.clearAndFree(allocator);
         self.reclaimed_unresolved.clearAndFree(allocator);
@@ -440,6 +537,105 @@ pub const Tables = struct {
         self.memo_active = false;
         self.in_place.store(false, .release);
         self.updated_log.clearAndFree(allocator);
+    }
+
+    pub fn dropMemo(self: *Tables, allocator: std.mem.Allocator) void {
+        self.deactivateMemo(allocator);
+        self.memo.deinit();
+        self.strings.deinit();
+        self.memo_built = false;
+        self.memo_count = 0;
+        self.pending_memo_ids.clearAndFree(allocator);
+        self.pending_memo_overflow = false;
+    }
+
+    fn clearDeltaReaders(self: *Tables, allocator: std.mem.Allocator) void {
+        var it = self.delta_readers.valueIterator();
+        while (it.next()) |list| list.deinit(allocator);
+        self.delta_readers.clearRetainingCapacity();
+        self.delta_edge_count = 0;
+    }
+
+    fn addDeltaEdges(self: *Tables, allocator: std.mem.Allocator, reader_key: u32, reader_gen: u32, edges: []const Edge, thunks_count: u32, entries_count: u32, inputs_count: u32) !void {
+        for (edges) |edge| {
+            const target: u64 = switch (decodeEdge(edge)) {
+                .thunk => |dep| blk: {
+                    if (dep.id >= thunks_count or (self.gens[dep.id] & edge_gen_mask) != dep.gen) continue;
+                    break :blk deltaThunkTarget(dep.id);
+                },
+                .import => |index| blk: {
+                    if (index >= entries_count) continue;
+                    break :blk deltaEntryTarget(index);
+                },
+                .input => |index| blk: {
+                    if (index >= inputs_count) continue;
+                    break :blk deltaInputTarget(index);
+                },
+            };
+            const gop = try self.delta_readers.getOrPut(allocator, target);
+            if (!gop.found_existing) gop.value_ptr.* = .empty;
+            try gop.value_ptr.append(allocator, .{ .id = reader_key, .gen = reader_gen });
+            self.delta_edge_count += 1;
+        }
+    }
+
+    /// Ensure `base_reverse` + `delta_readers` cover all edges of `[0, thunks)`,
+    /// `entry_edges`, and `[0, inputs)`. Updates incrementally when `base_reverse`
+    /// is valid, no GC ran since, and the delta has not grown past the compaction
+    /// threshold; otherwise runs a full parallel `Reverse.build`.
+    pub fn prepareReverse(
+        self: *Tables,
+        allocator: std.mem.Allocator,
+        thunks: u32,
+        entry_edges: []const []const Edge,
+        entry_dirty: []bool,
+        inputs: u32,
+        gc_collections: u64,
+    ) !void {
+        const entries_count: u32 = @intCast(entry_edges.len);
+        if (self.base_reverse_valid and gc_collections == self.base_reverse_gc_epoch and !self.dirty_edge_overflow and self.delta_edge_count <= max_delta_edges) {
+            const old_thunks = self.base_reverse_thunks;
+            for (self.dirty_edge_thunks.items) |id| {
+                if (id >= thunks) continue;
+                const edges = self.edgesOf(id);
+                if (edges.len == 0) continue;
+                try self.addDeltaEdges(allocator, thunkReaderKey(id), @intCast(self.gens[id] & edge_gen_mask), edges, thunks, entries_count, inputs);
+            }
+            self.dirty_edge_thunks.clearRetainingCapacity();
+            var id = old_thunks;
+            while (id < thunks) : (id += 1) {
+                const edges = self.edgesOf(id);
+                if (edges.len == 0) continue;
+                try self.addDeltaEdges(allocator, thunkReaderKey(id), @intCast(self.gens[id] & edge_gen_mask), edges, thunks, entries_count, inputs);
+            }
+            for (entry_edges, entry_dirty, 0..) |edges, *dirty, e| {
+                if (!dirty.*) continue;
+                dirty.* = false;
+                if (edges.len == 0) continue;
+                try self.addDeltaEdges(allocator, entryReaderKey(@intCast(e)), 0, edges, thunks, entries_count, inputs);
+            }
+            self.base_reverse_thunks = thunks;
+            if (self.delta_edge_count <= max_delta_edges) return;
+        }
+        self.base_reverse.deinit(allocator);
+        self.clearDeltaReaders(allocator);
+        self.dirty_edge_thunks.clearRetainingCapacity();
+        self.dirty_edge_overflow = false;
+        self.base_reverse = try Reverse.build(allocator, self, thunks, entry_edges, inputs, gc_collections != 0, null);
+        self.base_reverse_valid = true;
+        self.base_reverse_gc_epoch = gc_collections;
+        self.base_reverse_thunks = thunks;
+        @memset(entry_dirty, false);
+    }
+
+    pub inline fn deltaReadersOfKey(self: *const Tables, key: u32) []const Logged {
+        if (self.delta_edge_count == 0) return &.{};
+        return if (self.delta_readers.get(deltaTargetOfKey(key))) |list| list.items else &.{};
+    }
+
+    pub inline fn deltaReadersOfInput(self: *const Tables, index: u32) []const Logged {
+        if (self.delta_edge_count == 0) return &.{};
+        return if (self.delta_readers.get(deltaInputTarget(index))) |list| list.items else &.{};
     }
 
     pub fn deinit(self: *Tables, allocator: std.mem.Allocator) void {
@@ -456,6 +652,11 @@ pub const Tables = struct {
         self.updated_log.deinit(allocator);
         self.memo.deinit();
         self.strings.deinit();
+        self.pending_memo_ids.deinit(allocator);
+        self.base_reverse.deinit(allocator);
+        self.dirty_edge_thunks.deinit(allocator);
+        self.clearDeltaReaders(allocator);
+        self.delta_readers.deinit(allocator);
         self.rev_memo.deinit(allocator);
         self.rev_strings.deinit(allocator);
         self.reclaimed_unresolved.deinit(allocator);
@@ -480,6 +681,21 @@ pub const Tables = struct {
         };
         @memcpy(self.edges.sliceMut(range), edges);
         self.edge_refs[id] = .{ .start = EdgeStore.globalIdOf(range.segment, range.offset), .len = range.len };
+        if (self.base_reverse_valid and id < self.base_reverse_thunks and !self.dirty_edge_overflow) {
+            self.dirty_edges_mu.lock();
+            defer self.dirty_edges_mu.unlock();
+            if (!self.dirty_edge_overflow) {
+                if (self.dirty_edge_thunks.items.len >= max_delta_dirty_thunks) {
+                    self.dirty_edge_overflow = true;
+                    self.dirty_edge_thunks.clearRetainingCapacity();
+                } else {
+                    self.dirty_edge_thunks.append(allocator, id) catch {
+                        self.dirty_edge_overflow = true;
+                        self.dirty_edge_thunks.clearRetainingCapacity();
+                    };
+                }
+            }
+        }
     }
 
     /// Thunk `id`'s recorded dependency edges.
@@ -536,52 +752,99 @@ pub const Tables = struct {
     }
 };
 
-/// The reverse dependency graph of one revision (built when it opens): for
-/// every node, the nodes whose recorded edges read it. Nodes are keyed in
-/// one space: thunk slots `[0, thunks)`, then import entries, then inputs.
-/// Sources (readers) are thunks and entries. A key whose slot the GC
-/// recycles since names some other node, which at worst is recomputed for
-/// nothing.
+/// The reverse dependency graph of a snapshot: for every target node (thunk,
+/// import entry, or host input), the nodes whose recorded edges read it.
+/// Target CSR slots are densely packed `[0, thunks)`, then entries, then inputs;
+/// stored reader keys in `sources` are non-shifting (`thunkReaderKey(id)` or
+/// `entryReaderKey(e)`), so the CSR stays valid as the heap grows. When
+/// `source_gens` is empty (loaded image or built before any GC), every base
+/// thunk reader has generation 0.
 pub const Reverse = struct {
     thunks: u32 = 0,
     entries: u32 = 0,
     inputs: u32 = 0,
     offsets: []u32 = &.{},
     sources: []u32 = &.{},
-    /// Each thunk source's slot generation at build time: the GC may free
-    /// and recycle the slot meanwhile.
+    /// Each thunk source's slot generation at build time (empty when all are 0).
     source_gens: []u32 = &.{},
+    /// True when `offsets` and `sources` borrow a retained image mapping.
+    borrowed: bool = false,
 
-    pub fn entryKey(self: *const Reverse, index: u32) u32 {
-        return self.thunks + index;
-    }
-    pub fn inputKey(self: *const Reverse, index: u32) u32 {
-        return self.thunks + self.entries + index;
-    }
-
-    /// The readers of node `key` (and, in `readerGens`, their generations).
-    pub fn readers(self: *const Reverse, key: u32) []const u32 {
-        if (key + 1 >= self.offsets.len) return &.{};
-        return self.sources[self.offsets[key]..self.offsets[key + 1]];
+    fn slotReaders(self: *const Reverse, slot: usize) []const u32 {
+        if (slot + 1 >= self.offsets.len) return &.{};
+        return self.sources[self.offsets[slot]..self.offsets[slot + 1]];
     }
 
-    pub fn readerGens(self: *const Reverse, key: u32) []const u32 {
-        if (key + 1 >= self.offsets.len) return &.{};
-        return self.source_gens[self.offsets[key]..self.offsets[key + 1]];
+    fn slotGens(self: *const Reverse, slot: usize) ?[]const u32 {
+        if (self.source_gens.len == 0 or slot + 1 >= self.offsets.len) return null;
+        return self.source_gens[self.offsets[slot]..self.offsets[slot + 1]];
     }
 
-    fn targetKey(self: *const Reverse, tables: *const Tables, edge: Edge) ?u32 {
+    pub fn readersOfThunk(self: *const Reverse, id: ObjectId) []const u32 {
+        if (id >= self.thunks) return &.{};
+        return self.slotReaders(id);
+    }
+
+    pub fn readerGensOfThunk(self: *const Reverse, id: ObjectId) ?[]const u32 {
+        if (id >= self.thunks) return null;
+        return self.slotGens(id);
+    }
+
+    pub fn readersOfEntry(self: *const Reverse, index: u32) []const u32 {
+        if (index >= self.entries) return &.{};
+        return self.slotReaders(@as(usize, self.thunks) + index);
+    }
+
+    pub fn readerGensOfEntry(self: *const Reverse, index: u32) ?[]const u32 {
+        if (index >= self.entries) return null;
+        return self.slotGens(@as(usize, self.thunks) + index);
+    }
+
+    pub fn readersOfInput(self: *const Reverse, index: u32) []const u32 {
+        if (index >= self.inputs) return &.{};
+        return self.slotReaders(@as(usize, self.thunks) + self.entries + index);
+    }
+
+    pub fn readerGensOfInput(self: *const Reverse, index: u32) ?[]const u32 {
+        if (index >= self.inputs) return null;
+        return self.slotGens(@as(usize, self.thunks) + self.entries + index);
+    }
+
+    pub fn readersOfKey(self: *const Reverse, key: u32) []const u32 {
+        return if (isEntryKey(key)) self.readersOfEntry(entryIndex(key)) else self.readersOfThunk(key);
+    }
+
+    pub fn readerGensOfKey(self: *const Reverse, key: u32) ?[]const u32 {
+        return if (isEntryKey(key)) self.readerGensOfEntry(entryIndex(key)) else self.readerGensOfThunk(key);
+    }
+
+    fn targetSlot(self: *const Reverse, tables: *const Tables, edge: Edge, live_thunks: ?*const std.DynamicBitSetUnmanaged) ?usize {
         return switch (decodeEdge(edge)) {
-            .thunk => |dep| if (dep.id < self.thunks and tables.gens[dep.id] & edge_gen_mask == dep.gen) dep.id else null,
-            .import => |index| if (index < self.entries) self.thunks + index else null,
-            .input => |index| if (index < self.inputs) self.thunks + self.entries + index else null,
+            .thunk => |dep| blk: {
+                if (dep.id >= self.thunks) break :blk null;
+                if (live_thunks) |lt| if (!lt.isSet(dep.id)) break :blk null;
+                if ((tables.gens[dep.id] & edge_gen_mask) != dep.gen) break :blk null;
+                break :blk dep.id;
+            },
+            .import => |index| if (index < self.entries) @as(usize, self.thunks) + index else null,
+            .input => |index| if (index < self.inputs) @as(usize, self.thunks) + self.entries + index else null,
         };
     }
 
     /// Index the edges of thunks `[0, thunks)` and of `entry_edges` (entry
-    /// `e`'s edges at `entry_edges[e]`). Parallel over thunk ranges (the
-    /// graph has tens of millions of edges); a run's order is arbitrary.
-    pub fn build(allocator: std.mem.Allocator, tables: *const Tables, thunks: u32, entry_edges: []const []const Edge, inputs: u32) !Reverse {
+    /// `e`'s edges at `entry_edges[e]`). Parallel over thunk ranges; a run's
+    /// order is arbitrary. When `record_gens` is false, `source_gens` is left
+    /// empty (all generations are 0). When `live_thunks` is non-null, only
+    /// source and target thunk slots marked in it are indexed (image save).
+    pub fn build(
+        allocator: std.mem.Allocator,
+        tables: *const Tables,
+        thunks: u32,
+        entry_edges: []const []const Edge,
+        inputs: u32,
+        record_gens: bool,
+        live_thunks: ?*const std.DynamicBitSetUnmanaged,
+    ) !Reverse {
         var self: Reverse = .{ .thunks = thunks, .entries = @intCast(entry_edges.len), .inputs = inputs };
         const keys = @as(usize, thunks) + entry_edges.len + inputs;
         const offsets = try allocator.alloc(u32, keys + 1);
@@ -594,26 +857,33 @@ pub const Reverse = struct {
             rev: *const Reverse,
             tables: *const Tables,
             counts: []std.atomic.Value(u32),
+            live_thunks: ?*const std.DynamicBitSetUnmanaged,
             sources: []u32 = &.{},
             gens: []u32 = &.{},
             fn count(ctx: *const @This(), lo: u32, hi: u32) void {
                 var id = lo;
-                while (id < hi) : (id += 1) for (ctx.tables.edgesOf(id)) |edge| if (ctx.rev.targetKey(ctx.tables, edge)) |k| {
-                    _ = ctx.counts[k + 1].fetchAdd(1, .monotonic);
-                };
+                while (id < hi) : (id += 1) {
+                    if (ctx.live_thunks) |lt| if (!lt.isSet(id)) continue;
+                    for (ctx.tables.edgesOf(id)) |edge| if (ctx.rev.targetSlot(ctx.tables, edge, ctx.live_thunks)) |k| {
+                        _ = ctx.counts[k + 1].fetchAdd(1, .monotonic);
+                    };
+                }
             }
             fn fill(ctx: *const @This(), lo: u32, hi: u32) void {
                 var id = lo;
-                while (id < hi) : (id += 1) for (ctx.tables.edgesOf(id)) |edge| if (ctx.rev.targetKey(ctx.tables, edge)) |k| {
-                    const at = ctx.counts[k + 1].fetchSub(1, .monotonic) - 1;
-                    ctx.sources[at] = id;
-                    ctx.gens[at] = @intCast(ctx.tables.gens[id] & edge_gen_mask);
-                };
+                while (id < hi) : (id += 1) {
+                    if (ctx.live_thunks) |lt| if (!lt.isSet(id)) continue;
+                    for (ctx.tables.edgesOf(id)) |edge| if (ctx.rev.targetSlot(ctx.tables, edge, ctx.live_thunks)) |k| {
+                        const at = ctx.counts[k + 1].fetchSub(1, .monotonic) - 1;
+                        ctx.sources[at] = thunkReaderKey(id);
+                        if (ctx.gens.len != 0) ctx.gens[at] = @intCast(ctx.tables.gens[id] & edge_gen_mask);
+                    };
+                }
             }
         };
-        var ctx: Pass = .{ .rev = &self, .tables = tables, .counts = counts };
+        var ctx: Pass = .{ .rev = &self, .tables = tables, .counts = counts, .live_thunks = live_thunks };
         parallelRanges(thunks, &ctx, Pass.count);
-        for (entry_edges) |edges| for (edges) |edge| if (self.targetKey(tables, edge)) |k| {
+        for (entry_edges) |edges| for (edges) |edge| if (self.targetSlot(tables, edge, live_thunks)) |k| {
             offsets[k + 1] += 1;
         };
         var total: u32 = 0;
@@ -622,17 +892,20 @@ pub const Reverse = struct {
             o.* = total;
         }
         const sources = try allocator.alloc(u32, total);
+        errdefer allocator.free(sources);
         self.sources = sources;
         ctx.sources = sources;
-        const gens = try allocator.alloc(u32, total);
-        self.source_gens = gens;
-        ctx.gens = gens;
+        if (record_gens) {
+            const gens = try allocator.alloc(u32, total);
+            self.source_gens = gens;
+            ctx.gens = gens;
+        }
         // Fill each run from its end, so `offsets[k + 1]` ends at run k's
         // start; then shift into CSR form.
-        for (entry_edges, 0..) |edges, e| for (edges) |edge| if (self.targetKey(tables, edge)) |k| {
+        for (entry_edges, 0..) |edges, e| for (edges) |edge| if (self.targetSlot(tables, edge, live_thunks)) |k| {
             offsets[k + 1] -= 1;
-            sources[offsets[k + 1]] = thunks + @as(u32, @intCast(e));
-            gens[offsets[k + 1]] = 0;
+            sources[offsets[k + 1]] = entryReaderKey(@intCast(e));
+            if (self.source_gens.len != 0) self.source_gens[offsets[k + 1]] = 0;
         };
         parallelRanges(thunks, &ctx, Pass.fill);
         var i: usize = 0;
@@ -642,9 +915,11 @@ pub const Reverse = struct {
     }
 
     pub fn deinit(self: *Reverse, allocator: std.mem.Allocator) void {
-        allocator.free(self.offsets);
-        allocator.free(self.sources);
-        allocator.free(self.source_gens);
+        if (!self.borrowed) {
+            if (self.offsets.len != 0) allocator.free(self.offsets);
+            if (self.sources.len != 0) allocator.free(self.sources);
+        }
+        if (self.source_gens.len != 0) allocator.free(self.source_gens);
         self.* = .{};
     }
 };
@@ -667,56 +942,156 @@ pub fn parallelRanges(n: u32, ctx: anytype, comptime func: anytype) void {
     for (threads[1..want]) |t| if (t) |th| th.join();
 }
 
-/// Open-addressing u64 -> object index, filled concurrently by
-/// `Tables.buildMemo` and read-only after. Keys are hashes already (names,
-/// signatures; never 0), so their low bits pick the slot. A key inserted
-/// twice (two live objects of one name) keeps the lowest id, whatever the
-/// insertion order. Backed by lazily-zeroed mappings: an empty slot is 0.
+/// Build the `(memo, strings)` index pair in parallel from dense `names` and
+/// `sigs` slices. Shared by `Tables.buildMemo` (passing `free`) and image save
+/// (passing `null` over already-zeroed free slots).
+pub fn buildIndexes(names: []const u64, sigs: []const u64, free: ?*const std.DynamicBitSetUnmanaged) !struct { memo: Index, strings: Index } {
+    const count: ObjectId = @intCast(names.len);
+    var named: usize = 0;
+    var strings_n: usize = 0;
+    for (names, sigs, 0..) |name, sig, i| {
+        if (sig == 0) continue;
+        if (free) |f| if (f.isSet(i)) continue;
+        named += @intFromBool(name != 0);
+        strings_n += @intFromBool(name == 0);
+    }
+    var memo = try Index.init(named);
+    errdefer memo.deinit();
+    var strings = try Index.init(strings_n);
+    errdefer strings.deinit();
+    memo.count = named;
+    strings.count = strings_n;
+    const Ctx = struct {
+        names: []const u64,
+        sigs: []const u64,
+        free: ?*const std.DynamicBitSetUnmanaged,
+        memo: *Index,
+        strings: *Index,
+        fn run(ctx: *const @This(), lo: ObjectId, hi: ObjectId) void {
+            var id = lo;
+            while (id < hi) : (id += 1) {
+                const sig = ctx.sigs[id];
+                if (sig == 0) continue;
+                if (ctx.free) |f| if (f.isSet(id)) continue;
+                const name = ctx.names[id];
+                if (name != 0) {
+                    _ = ctx.memo.insert(name, id, ctx.names);
+                } else {
+                    _ = ctx.strings.insert(sig, id, ctx.sigs);
+                }
+            }
+        }
+    };
+    const ctx: Ctx = .{ .names = names, .sigs = sigs, .free = free, .memo = &memo, .strings = &strings };
+    parallelRanges(count, &ctx, Ctx.run);
+    return .{ .memo = memo, .strings = strings };
+}
+
+/// Compact open-addressing u64 -> object index. Each 64-bit slot packs a
+/// non-zero 32-bit key tag in the high half and `~id` in the low half, so one
+/// cache line carries 8 entries and a probe checks a single word before
+/// confirming the full key in `full_keys[id]` (`Tables.names` or `Tables.sigs`).
+/// Backed by lazily-zeroed/populated mappings (or borrowed directly from an
+/// mmap'd heap image); an empty slot is 0.
 pub const Index = struct {
-    keys: []std.atomic.Value(u64) = &.{},
-    /// `~id` of the slot's object (0: being inserted).
-    vals: []std.atomic.Value(u32) = &.{},
+    slots: []std.atomic.Value(u64) = &.{},
     mask: usize = 0,
+    count: usize = 0,
+    borrowed: bool = false,
+
+    pub inline fn tagOf(key: u64) u32 {
+        const t: u32 = @truncate(key >> 32);
+        return if (t == 0) 1 else t;
+    }
 
     pub fn init(capacity: usize) !Index {
-        const size = std.math.ceilPowerOfTwo(usize, @max(capacity * 2, 64)) catch return error.OutOfMemory;
+        if (capacity == 0) return .{};
+        const min_slots = @max(capacity * 10 / 7 + 1, 64);
+        const size = std.math.ceilPowerOfTwo(usize, min_slots) catch return error.OutOfMemory;
         // Populated up front: the parallel fill touches every page at once,
         // and concurrent first-touch faults serialize in the kernel.
-        const keys = try mapPopulated(std.atomic.Value(u64), size);
-        errdefer unmap(std.atomic.Value(u64), keys);
-        const vals = try mapPopulated(std.atomic.Value(u32), size);
-        return .{ .keys = keys, .vals = vals, .mask = size - 1 };
+        const slots = try mapPopulated(std.atomic.Value(u64), size);
+        return .{ .slots = slots, .mask = size - 1, .count = 0 };
+    }
+
+    /// Allocate an exact power-of-two table backed by lazily-zeroed pages
+    /// (for loading a persisted table via `rawIntoLater`).
+    pub fn initExact(slot_count: usize, count: usize) !Index {
+        if (slot_count == 0) return .{};
+        if (slot_count < 64 or (slot_count & (slot_count - 1)) != 0) return error.OutOfMemory;
+        const slots = try mapZeroed(std.atomic.Value(u64), slot_count);
+        return .{ .slots = slots, .mask = slot_count - 1, .count = count };
     }
 
     pub fn deinit(self: *Index) void {
-        if (self.keys.len != 0) {
-            unmap(std.atomic.Value(u64), self.keys);
-            unmap(std.atomic.Value(u32), self.vals);
+        if (self.slots.len != 0 and !self.borrowed) {
+            unmap(std.atomic.Value(u64), self.slots);
         }
         self.* = .{};
     }
 
-    pub fn insert(self: *Index, key: u64, id: ObjectId) void {
+    /// Concurrent insert used during parallel `buildIndexes`: keeps the lowest
+    /// `id` for any duplicate `key`, regardless of insertion order. Returns true
+    /// if a previously empty slot was claimed.
+    pub fn insert(self: *Index, key: u64, id: ObjectId, full_keys: []const u64) bool {
+        const tag = tagOf(key);
+        const want: u64 = (@as(u64, tag) << 32) | (~id);
         var i: usize = @truncate(key & self.mask);
         while (true) : (i = (i + 1) & self.mask) {
-            const k = self.keys[i].load(.monotonic);
-            if (k == 0) {
-                if (self.keys[i].cmpxchgStrong(0, key, .monotonic, .monotonic)) |seen| {
-                    if (seen != key) continue;
+            var cur = self.slots[i].load(.monotonic);
+            while (true) {
+                if (cur == 0) {
+                    if (self.slots[i].cmpxchgWeak(0, want, .monotonic, .monotonic)) |seen| {
+                        cur = seen;
+                        continue;
+                    }
+                    return true;
                 }
-            } else if (k != key) continue;
-            _ = self.vals[i].fetchMax(~id, .monotonic);
-            return;
+                if (@as(u32, @truncate(cur >> 32)) != tag) break;
+                const cur_id: ObjectId = ~@as(u32, @truncate(cur));
+                if (full_keys[cur_id] != key) break;
+                if (cur_id <= id) return false;
+                if (self.slots[i].cmpxchgWeak(cur, want, .monotonic, .monotonic)) |seen| {
+                    cur = seen;
+                    continue;
+                }
+                return false;
+            }
         }
     }
 
-    pub fn get(self: *const Index, key: u64) ?ObjectId {
-        if (self.keys.len == 0) return null;
+    /// Single-threaded incremental update (`prepareMemoFast`): replaces an
+    /// earlier revision's entry for `key` with the newer `id`, or claims an
+    /// empty slot. Returns true if a new slot was claimed.
+    pub fn upsert(self: *Index, key: u64, id: ObjectId, full_keys: []const u64) bool {
+        const tag = tagOf(key);
+        const want: u64 = (@as(u64, tag) << 32) | (~id);
         var i: usize = @truncate(key & self.mask);
         while (true) : (i = (i + 1) & self.mask) {
-            const k = self.keys[i].load(.monotonic);
-            if (k == key) return ~self.vals[i].load(.monotonic);
-            if (k == 0) return null;
+            const cur = self.slots[i].load(.monotonic);
+            if (cur == 0) {
+                self.slots[i].store(want, .monotonic);
+                return true;
+            }
+            if (@as(u32, @truncate(cur >> 32)) != tag) continue;
+            const cur_id: ObjectId = ~@as(u32, @truncate(cur));
+            if (cur_id < full_keys.len and full_keys[cur_id] == key) {
+                self.slots[i].store(want, .monotonic);
+                return false;
+            }
+        }
+    }
+
+    pub fn get(self: *const Index, key: u64, full_keys: []const u64) ?ObjectId {
+        if (self.slots.len == 0) return null;
+        const tag = tagOf(key);
+        var i: usize = @truncate(key & self.mask);
+        while (true) : (i = (i + 1) & self.mask) {
+            const cur = self.slots[i].load(.monotonic);
+            if (cur == 0) return null;
+            if (@as(u32, @truncate(cur >> 32)) != tag) continue;
+            const id: ObjectId = ~@as(u32, @truncate(cur));
+            if (id < full_keys.len and full_keys[id] == key) return id;
         }
     }
 };
@@ -770,4 +1145,63 @@ test "tables start zeroed" {
     t.setFootprint(7, 0b101);
     try std.testing.expectEqual(@as(Footprint, 0b101), t.footprint(7));
     try std.testing.expect(!t.saved[7].valid);
+}
+
+test "compact index handles tag collisions, lowest-id insert, and upsert" {
+    var keys = [_]u64{ 0, 0, 0, 0, 0, 0 };
+    // Two distinct keys sharing both low bucket bits and top 32-bit tag (32-bit tag collision).
+    const k1: u64 = (@as(u64, 0xdead_beef) << 32) | 0x0000_0005;
+    const k2: u64 = (@as(u64, 0xdead_beef) << 32) | 0x0001_0005;
+    keys[1] = k1;
+    keys[2] = k2;
+    keys[3] = k1; // duplicate key, higher id
+    keys[4] = k1; // newer revision object for upsert
+
+    var idx = try Index.init(4);
+    defer idx.deinit();
+    try std.testing.expect(idx.insert(k1, 3, &keys));
+    try std.testing.expect(idx.insert(k2, 2, &keys));
+    try std.testing.expect(!idx.insert(k1, 1, &keys)); // keeps lowest id = 1
+    try std.testing.expectEqual(@as(?ObjectId, 1), idx.get(k1, &keys));
+    try std.testing.expectEqual(@as(?ObjectId, 2), idx.get(k2, &keys));
+    try std.testing.expectEqual(@as(?ObjectId, null), idx.get(0x1234_5678_0000_0005, &keys));
+
+    // Upsert replaces previous revision's id with newer id = 4.
+    try std.testing.expect(!idx.upsert(k1, 4, &keys));
+    try std.testing.expectEqual(@as(?ObjectId, 4), idx.get(k1, &keys));
+    try std.testing.expectEqual(@as(?ObjectId, 2), idx.get(k2, &keys));
+}
+
+test "reverse fixed keys and incremental delta maintenance" {
+    const a = std.testing.allocator;
+    var t = try Tables.init(1024);
+    defer t.deinit(a);
+
+    var e0 = [_]Edge{inputEdge(0)};
+    try t.setEdges(a, 1, &e0, null);
+    var e1 = [_]Edge{thunkEdge(1, 0)};
+    try t.setEdges(a, 2, &e1, null);
+    var entry0_edges = [_]Edge{thunkEdge(2, 0)};
+    var entry_edges = [_][]const Edge{&entry0_edges};
+    var entry_dirty = [_]bool{true};
+
+    // Initial full build (gc_collections = 0 -> no source_gens allocated).
+    try t.prepareReverse(a, 3, &entry_edges, &entry_dirty, 1, 0);
+    try std.testing.expect(t.base_reverse_valid);
+    try std.testing.expectEqual(@as(usize, 0), t.base_reverse.source_gens.len);
+    try std.testing.expectEqualSlices(u32, &.{1}, t.base_reverse.readersOfInput(0));
+    try std.testing.expectEqualSlices(u32, &.{2}, t.base_reverse.readersOfThunk(1));
+    try std.testing.expectEqualSlices(u32, &.{entryReaderKey(0)}, t.base_reverse.readersOfThunk(2));
+    try std.testing.expect(!entry_dirty[0]);
+
+    // Update existing thunk 2 and add brand-new thunk 3 reading new input 1 (no GC).
+    var e2_new = [_]Edge{ inputEdge(1), thunkEdge(1, 0) };
+    try t.setEdges(a, 2, &e2_new, null);
+    var e3 = [_]Edge{ importEdge(0), inputEdge(1) };
+    try t.setEdges(a, 3, &e3, null);
+    try t.prepareReverse(a, 4, &entry_edges, &entry_dirty, 2, 0);
+
+    try std.testing.expectEqual(@as(usize, 2), t.deltaReadersOfInput(1).len);
+    try std.testing.expectEqual(@as(usize, 1), t.deltaReadersOfKey(entryReaderKey(0)).len);
+    try std.testing.expectEqual(@as(ObjectId, 3), t.deltaReadersOfKey(entryReaderKey(0))[0].id);
 }

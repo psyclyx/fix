@@ -3241,20 +3241,23 @@ pub const Engine = struct {
         errdefer pass.deinit();
         // Nominal reuse (runtime/incremental.zig `Naming`): this revision's
         // re-executions get back the previous revision's identical objects.
-        {
+        const inc = self.heap.incremental.?;
+        const gc_epoch = self.heap.collection.report.collections.load(.monotonic);
+        if (!inc.prepareMemoFast(self.heap.objects.count(), gc_epoch)) {
             var free = try self.heap.freeObjectBits(self.allocator);
             defer free.deinit(self.allocator);
-            try self.heap.incremental.?.buildMemo(self.allocator, self.heap.objects.count(), &free);
+            try inc.buildMemo(self.allocator, self.heap.objects.count(), gc_epoch, &free);
         }
         const t2 = if (inc_prof) clock_mod.monotonicNs() else 0;
-        self.heap.incremental.?.in_place.store(true, .release);
+        inc.in_place.store(true, .release);
         const direct_thunks = try pass.openPropagation();
         pass.stats.suspects = direct_thunks + self.sources.imports.suspectCount();
         const t3 = if (inc_prof) clock_mod.monotonicNs() else 0;
-        if (inc_prof) std.debug.print("inc-prof   openVerify: buildMemo={d:.1}ms openProp={d:.1}ms (rev_edges={d})\n", .{
+        if (inc_prof) std.debug.print("inc-prof   openVerify: buildMemo={d:.1}ms openProp={d:.1}ms (rev_edges={d} delta={d})\n", .{
             @as(f64, @floatFromInt(t2 - t0)) / 1e6,
             @as(f64, @floatFromInt(t3 - t2)) / 1e6,
-            pass.reverse.sources.len,
+            inc.base_reverse.sources.len,
+            inc.delta_edge_count,
         });
         pass.was_no_fanout = was_no_fanout;
         self.verify_pass = pass;
@@ -3273,7 +3276,7 @@ pub const Engine = struct {
         pass.finish();
         const inc = self.heap.incremental.?;
         pass.stats.reused = inc.reused.load(.monotonic);
-        inc.dropMemo(self.allocator);
+        inc.deactivateMemo(self.allocator);
         self.last_verify = pass.stats;
         if (!pass.fanout_restored) _ = self.execution.scheduler.swapNoFanout(pass.was_no_fanout);
         self.verify_pass = null;
@@ -3461,6 +3464,7 @@ pub const Engine = struct {
                                 entry.footprint = std.math.maxInt(u64);
                                 break :blk &.{};
                             };
+                            entry.edges_dirty = true;
                             const inc = self.heap.incremental.?;
                             inc.setEntryLevel(self.allocator, entry.index, inc.levelOf(entry.edges)) catch {};
                         }
