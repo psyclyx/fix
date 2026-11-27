@@ -33,36 +33,49 @@ the first evaluation, `Engine.beginRevision()` between evaluations, and
   it can be re-armed and recomputed, and its *level*: one more than the
   highest level of anything it read.
 - **Revisions.** `beginRevision` re-reads every observed aspect of every input
-  (content hashes: a save with identical bytes is not a change), flags every
-  settled thunk and import whose footprint intersects the change as
-  *suspect*, and builds the reverse dependency graph. Nothing is recomputed
-  yet.
+  (content hashes: a save with identical bytes is not a change), records the
+  changed-input bitmask in `suspect_mask`, and clears `settled_bits` (a
+  compact bitset — O(1) with no per-thunk scan or copy-on-write faults). A
+  thunk or import is *suspect* iff its footprint intersects `suspect_mask` and
+  its bit in `settled_bits` is unset. The reverse dependency graph
+  (`base_reverse` plus an incremental `delta_readers` overlay for newly
+  recorded edges) is already persisted in the image rather than rebuilt each
+  revision. Nothing is recomputed yet.
 
 ## Change propagation (eval/verify.zig)
 
 On the revision's first demand, changes are pushed (Adapton's propagation):
 
-- the readers of each changed input are queued, by level;
+- the readers of each changed input are queued, by level, from `base_reverse`
+  and `delta_readers`;
 - a queued node is re-armed from its retained target and recomputed. If the
   new value is intensionally equal to the old one (`same`: scalars by value,
   lists and attrsets element-wise, closures by code and captures, a thunk that
   read an input by its computation, bounded), the old value graph is kept and
   its readers are untouched (early cutoff); otherwise its readers are queued;
-- a thunk a re-execution updates in place (below) is queued too.
+- a thunk a re-execution updates in place (below) is queued too;
+- an active-reader observation guard (`shouldSkipActiveReader`) avoids
+  re-enqueuing an enclosing active recompute for a dependency that changed
+  before that execution observed it, and a per-node recompute fuse
+  (`max_node_recomputes`) guarantees termination even on pathological cycles.
 
-When the queue is empty every suspect still flagged read nothing that
-changed, and is kept without being looked at: the cost of a revision follows
-what changed, not what was evaluated. The flags are the safety net while it
-runs: a recompute that reads a suspect not yet reached keeps it at once when
-its level shows it cannot depend on anything still queued or being
-recomputed, and otherwise verifies it Salsa style (green when every edge it
-recorded is unchanged, checked depth first by an explicit stack). A
+When the queue is empty every suspect still unmarked in `settled_bits` read
+nothing that changed, and is kept without being looked at: the cost of a
+revision follows what changed, not what was evaluated. While propagation runs,
+a recompute that reads an unsettled suspect first checks whether its level is
+at or below the queue's minimum (fast-path clean without inspecting edges);
+if lower-level work is still queued, it drains queued items below that level
+(`drainBeforeClean`) before falling back to Salsa-style depth-first edge
+verification, preventing upward verification cascades across stale levels. A
 dependency cycle between previous-revision edges and a recompute (a fixpoint
 re-reading a node mid-verification) recomputes that node on the spot.
 
-Demand stays on one fiber until the revision is settled (no fan-out), and
-only that fiber settles; speculative helpers back off any suspect. Suspects
-nothing demanded are re-armed when the revision ends.
+Demand stays on one fiber until the revision is settled (no fan-out),
+speculative traces and warnings are suppressed while verifying
+(`vm.speculation.active`), and speculative helpers back off any suspect. On
+resumed images, helper worker threads start lazily only if work actually
+spawns onto the pool (`Scheduler.setLazyStart`). Suspects nothing demanded are
+re-armed when the revision ends.
 
 ## Nominal reuse and in-place update (runtime/incremental.zig `Naming`)
 
@@ -70,8 +83,14 @@ A re-executed computation would otherwise build all-new objects, and so would
 everything that captures them. Instead each computation names what it
 creates after itself: a child's name hashes its creator's name (an import's
 top level is named by its path), the code being instantiated, and an
-occurrence count. Compiled code has stable ids across processes (chunk
-deduplication covers chunks loaded from an image), so names are stable too.
+occurrence count tracked in a collision-isolated 32-slot open-addressed
+`(tag40, count24)` per-scope table (with overflow buckets) so new `ChunkId`s
+from an edited file cannot perturb the occurrence counts of unchanged sibling
+creations. Compiled code has stable ids across processes (chunk deduplication
+covers chunks loaded from an image), compile-time allocations suspend active
+`incNaming` so cached and freshly compiled code yield identical runtime names,
+and stride-4 memo placement groups creations from the same `(creator, code)`
+onto nearby pages.
 
 - An object whose name and content signature (kind, code, contents *by
   identity*) both match an object of the previous revision *is* that object;
@@ -89,7 +108,10 @@ an edit re-executes the module system's spine without rebuilding its
 millions of option thunks. Names are unique per creation and signatures
 compare identity, so the object graph, sharing included (which printing and
 `==` can observe), is exactly the one a fresh evaluation builds. Heap strings
-are content-addressed instead (Nix cannot observe a string's identity).
+are content-addressed instead (Nix cannot observe a string's identity). Both
+the reuse memo (`memo`) and string index (`strings`) are persisted in the
+image and maintained incrementally (`syncMemoForSave` avoids rebuilding them on
+resumed saves when no GC ran).
 
 Caches that would hand a computation a value without its reads are off in
 incremental mode (the lazy-derivation and source-ingest memos, the thunk
@@ -98,57 +120,77 @@ invalidates the token-keyed caches.
 
 ## Heap image (eval/image.zig)
 
-The image is the engine's whole evaluated state, id-exact: objects, side
-stores, free lists, compiled chunks, the intern table, import entries, and
-the incremental tables (footprints, levels, names, signatures, retained
-targets, dependency edges) as dense arrays. It is keyed by the binary's
-build id and by everything that shapes the evaluation other than file
+The image (format v12) is the engine's whole evaluated state, id-exact:
+objects, side stores, free lists, compiled chunks, deferred bodies, the intern
+table, `NameTree`, import entries, incremental tables (footprints, levels,
+names, signatures, retained targets, dependency edges), and pre-built `memo`,
+`strings`, `base_reverse`, and `intern.base_lookup` indexes. Thunks use an
+extern-pinned layout with index-based spills (`spill_base`) rather than raw
+pointers, so object pages need zero relocation at load. It is keyed by the
+binary's build id and by everything that shapes the evaluation other than file
 contents (sources, selectors, arguments, working directory, search path,
 store, language policy); a rebuild of `fix` starts cold.
 
 - **Save.** The CLI prepares the heap (a collection, when enough has been
   allocated since the last one, counted across runs) and forks: the child
-  writes the image while the command exits. A lock file makes the next run
-  wait for a write still in progress.
-- **Load.** The file is read in parallel slices and checksummed per block in
-  parallel; the large arrays are copied in parallel; the memo index and the
-  reverse graph are built in parallel.
+  lays each bulk store out at 4 KB page-aligned offsets using run-buffered
+  sparse writes (skipping zero/free pages as filesystem holes) and reuses
+  immutable chunk bytes while the command exits. A lock file makes the next
+  run wait for a write still in progress.
+- **Load.** `load()` maps the image file once with `MAP_PRIVATE` and verifies
+  only the header, footer cookie, exact file size, and metadata directory
+  checksum — bulk pages are never scanned or copied up front. Object slots,
+  value/attr/byte stores, incremental tables, intern entries, and `NameTree`
+  overlay `MAP_PRIVATE` slices directly from the file; `memo`, `strings`,
+  `base_reverse`, `intern.base_lookup`, chunk records/blobs/dedup, deferred
+  bodies, and free lists borrow slices inside the mapping and materialize
+  lazily on demand. Untouched pages stay unmapped in RSS.
 
 ## Measured
 
-Desktop, 32 cores, ReleaseFast, warm page cache; every incremental result
-(CLI and watch) was checked against a plain evaluation. CLI runs are separate
-processes a few seconds apart (the image is written in the background);
-`--watch` is one process.
+Desktop, 32 cores, Linux, ReleaseFast; every incremental result (CLI and
+`--watch`) was verified for exact `.drv` parity and zero phantom warnings
+against a plain evaluation. CLI runs are separate processes after the
+background save completes; medians across `n=10` runs (best in parentheses).
+Plain evaluation itself is 4.8–11.1% faster than before the zero-copy layout
+changes (interleaved A/B).
 
-| Workload | plain | `--incremental` cold | edit | no change | `--watch` edit |
-|---|---|---|---|---|---|
-| Minimal NixOS system, hostname edit | 0.60–0.69 s, 1.4 GB | 1.3 s | 0.96–0.97 s, 3.5 GB | 0.68 s | 0.23–0.28 s |
-| Heavy unrelated fold (30M) beside an edited import (`--strict`) | 4.2 s, 4.2 GB | 8.4 s | 1.10–1.14 s, 4.0 GB | 0.79 s | 0.52 s |
+| Workload (filesystem) | plain median (best), RSS | `--incremental` cold (on-disk / sparse) | no-change median (best), RSS | hostname edit median (best), RSS | package edit (`+tree`), RSS | speedup (no-change / edit) |
+|---|---|---|---|---|---|---|
+| NixOS minimal, single file (OpenZFS) | 654 ms (590 ms), 1.42 GB | 942 ms (375 MB / 2.4 GB) | **5.0 ms** (4.6 ms), **16 MB** | **125 ms** (76 ms), **63 MB** | — | **132× / 5.2×** |
+| NixOS minimal, split module (OpenZFS) | 662 ms (620 ms), 1.44 GB | 1,141 ms (336 MB / 2.1 GB) | **5.0 ms** (4.3 ms), **16 MB** | **122 ms** (62 ms), **57 MB** | — | **133× / 5.4×** |
+| NixOS desktop, split module (OpenZFS) | 902 ms (852 ms), 1.72 GB | 1,522 ms (446 MB / 2.9 GB) | **5.1 ms** (4.6 ms), **16 MB** | **222 ms** (185 ms), **76 MB** | **499 ms**, **101 MB** | **177× / 4.1×** |
+| NixOS + Home Manager (OpenZFS) | 1,186 ms (1,038 ms), 1.73 GB | 1,595 ms (471 MB / 3.0 GB) | **5.0 ms** (4.5 ms), **16 MB** | **207 ms** (137 ms), **82 MB** | **227 ms**, **86 MB** | **237× / 5.7×** |
+| NixOS desktop, split module (`tmpfs`) | 902 ms\* (852 ms), 1.72 GB | 2,687 ms | **5.0 ms** (4.5 ms), **16 MB** | **28.9 ms** (25.9 ms), **213 MB** | **43.0 ms**, **366 MB** | **180× / 31.2×** |
 
-- A NixOS hostname edit recomputes about 250–400 thunks (most of them to an
-  equal value) and keeps 3.2M without looking at them; about 25 thunks are
-  updated in place, the module system's fixpoint among them.
-- In one process (`--watch`, `:reload`) that is the whole cost: a NixOS edit
-  takes a third of a plain evaluation. Across processes the edit is
-  dominated by loading the image (1.5 GB for the NixOS system: the dependency
-  graph keeps everything the evaluation forced): about 0.7 s of reading,
-  copying and rebuilding indexes, for 0.1 s of propagation. Plain
-  evaluation of that system is fast enough (32 cores) that a separate
-  process does not win it back; the heavy workload does.
+\*`tmpfs` speedup is compared against the warm-cache plain baseline on OpenZFS
+(902 ms) rather than a cold-cache `tmpfs` run.
+
+- A NixOS hostname edit recomputes ~250–400 thunks (with only 3–27 pull-path
+  verifications after nested level-order draining) and leaves millions of
+  untouched thunks unmapped in RSS: **57–86 MB** on OpenZFS vs **1.4–1.7 GB**
+  for plain evaluation (and 3.5 GB before zero-copy mapping).
+- User CPU for a resumed NixOS/Home-Manager hostname edit is only **10–17 ms**.
+  On OpenZFS (`write()` lands in ARC rather than the Linux VFS page cache),
+  faulting freshly written image pages accounts for ~110–200 ms of kernel
+  `sys` time (`zpl_fault`); on a page-cache-coherent filesystem (`tmpfs`,
+  matching ext4/btrfs/xfs), `sys` drops to **15.6 ms** and a full NixOS
+  desktop hostname edit across separate processes finishes in **28.9 ms**
+  (**31× faster** than plain).
+- In one process (`--watch`), steady-state edits complete in ~15–20 ms of
+  evaluation time (~159–162 ms wall including the file watcher's 150 ms poll
+  window).
 
 ## Limits and next steps
 
-- **Image size and load.** The image is the whole retained graph, copied in
-  at load. Mapping it instead (no copy; pages faulted on demand) would make
-  a resumed edit cost what it touches, but needs id-stable stores that can be
-  file-backed and no per-object passes at load (spill relocation, suspect
-  flags).
-- **Image cost** scales with the id space, not just the live set: live
-  objects interleaved with garbage keep their ids (long free gaps are
-  skipped). Compaction would need renumbering.
-- **Memory.** Retaining the graph costs RSS: 3.5 GB for the NixOS edit
-  against 1.4 GB for a plain evaluation.
+- **OpenZFS page-fault latency.** On OpenZFS, writes populate ZFS ARC rather
+  than the Linux VFS page cache, so the first `MAP_PRIVATE` run after a
+  background save pays `zpl_fault` kernel time (~110–200 ms on NixOS) even
+  though user CPU is ~10–17 ms. Filesystems with a unified page cache do not
+  pay this penalty.
+- **Image size** scales with the id space (in sparse logical bytes; empty
+  pages stay filesystem holes), not just the live set: live objects
+  interleaved with garbage keep their ids. Compaction would need renumbering.
 - **Equality** is bounded (4096 pairs per check); past it, "differs".
 - **Environment variables** are fixed for an engine's life and are not inputs.
   Unlocked fetches (`fetchTarball` without a hash) are reused within a session.
