@@ -276,8 +276,11 @@ pub inline fn forceValueImpl(self: *VM, value: Value, demand: bool) anyerror!Val
     if (future_mod.stateFieldRaw(raw_state) == @intFromEnum(future_mod.FutureState.resolved)) {
         const real_demand = demand and !self.speculation.active;
         // One mask covers every outcome annotation a reader must honor.
-        if (raw_state & (future_mod.flag_has_effects | future_mod.flag_footprint | future_mod.flag_suspect) != 0) {
-            if (raw_state & future_mod.flag_suspect != 0) return verifyThenForce(self, value, demand);
+        if (raw_state & (future_mod.flag_has_effects | future_mod.flag_footprint) != 0) {
+            if (raw_state & future_mod.flag_footprint != 0) {
+                if (self.incremental) |inc| if (inc.isSuspect(value.asObjectId()))
+                    return verifyThenForce(self, value, demand);
+            }
             try observeOutcomeFlags(self, value.asObjectId(), raw_state, real_demand);
         }
         if (real_demand) {
@@ -313,7 +316,7 @@ noinline fn verifyThenForce(self: *VM, value: Value, demand: bool) anyerror!Valu
 }
 
 /// True when the thunk was settled (look again); false to read it as is.
-fn verifySuspect(self: *VM, thunk_id: types.ObjectId) !bool {
+pub fn verifySuspect(self: *VM, thunk_id: types.ObjectId) !bool {
     const hook = self.suspect_hook orelse @panic("incremental: suspect outcome outside a verification pass");
     return hook.verify(hook.context, self, thunk_id);
 }
@@ -338,7 +341,7 @@ fn derefForwarder(self: *VM, start: Value, demand: bool) anyerror!Value {
         const t = self.heap.getThunkAssumeValid(r.asObjectId());
         if (@intFromEnum(t.future.stateField(.acquire)) != @intFromEnum(future_mod.FutureState.resolved))
             return forceValueImpl(self, r, demand);
-        if (t.isSuspect()) return forceValueImpl(self, r, demand);
+        if (self.incremental) |inc| if (inc.isSuspect(r.asObjectId())) return forceValueImpl(self, r, demand);
         incObserve(self, r.asObjectId());
         if (t.hasEffects()) try observeEffectGroup(self, self.heap.effect_groups.of(r.asObjectId()), demand and !self.speculation.active);
         if (demand) t.markDemanded();
@@ -802,6 +805,7 @@ inline fn incPublish(self: *VM, frame: ?IncFrame, thunk: *Thunk, thunk_id: types
     inc.setFootprint(thunk_id, fp);
     inc.levels[thunk_id] = inc.levelOf(f.edges.items[f.edges_start..]);
     inc.setEdges(self.heap.allocator, thunk_id, f.edges.items[f.edges_start..], self.heap.incEdgeTlab()) catch @panic("incremental: edge store exhausted");
+    if (inc.suspect_mask.load(.monotonic) != 0) inc.markSettled(self.heap.allocator, thunk_id);
     if (fp == 0 and !errored and !thunk.hasEffects()) return .release;
     inc.saved[thunk_id].checkKind(thunk.targetKind());
     inc.saved[thunk_id].valid = true;
@@ -820,8 +824,8 @@ pub fn forceThunkImpl(self: *VM, thunk_val: Value, demand: bool) anyerror!Value 
     while (true) {
         switch (tryForceDispatch(self, thunk)) {
             .already_resolved => |v| {
-                if (self.incremental != null) {
-                    if (thunk.isSuspect()) if (try verifySuspect(self, thunk_id)) continue;
+                if (self.incremental) |inc| {
+                    if (inc.isSuspect(thunk_id)) if (try verifySuspect(self, thunk_id)) continue;
                     incObserve(self, thunk_id);
                 }
                 if (thunk.hasEffects()) try observeEffectGroup(self, self.heap.effect_groups.of(thunk_id), real_demand);
@@ -833,9 +837,9 @@ pub fn forceThunkImpl(self: *VM, thunk_val: Value, demand: bool) anyerror!Value 
                 return error.RecursiveThunk;
             },
             .errored => |failure| {
-                if (thunk.isSuspect()) {
+                if (self.incremental) |inc| if (inc.isSuspect(thunk_id)) {
                     if (try verifySuspect(self, thunk_id)) continue;
-                }
+                };
                 incObserve(self, thunk_id);
                 if (thunk.hasEffects()) try observeEffectGroup(self, self.heap.effect_groups.of(thunk_id), real_demand);
                 if (real_demand) thunk.markDemanded();

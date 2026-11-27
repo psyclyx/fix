@@ -1175,25 +1175,6 @@ pub const ObjectHeap = struct {
         self.incremental = tables;
     }
 
-    /// Incremental revision (world stopped): flag every settled thunk whose
-    /// footprint intersects `changed` as suspect (it may be stale) and collect
-    /// it for verification (expr/eval/verify.zig).
-    pub fn incrementalMarkSuspects(self: *ObjectHeap, allocator: std.mem.Allocator, changed: incremental.Footprint, out: *std.ArrayListUnmanaged(ObjectId)) !void {
-        const inc = self.incremental orelse return;
-        const count = self.objects.count();
-        var id: ObjectId = 0;
-        while (id < count) : (id += 1) {
-            if (inc.footprints[id] & changed == 0) continue;
-            const object = self.objects.getMut(id);
-            if (object.* != .thunk) continue;
-            const thunk = &object.thunk;
-            const state = thunk.future.stateField(.monotonic);
-            if (state != .resolved and state != .errored) continue;
-            thunk.markSuspect();
-            try out.append(allocator, id);
-        }
-    }
-
     /// The footprint accumulator of the computation running on this thread.
     pub inline fn incAcc(self: *ObjectHeap) *incremental.Footprint {
         const local = self.currentLocal();
@@ -1300,7 +1281,7 @@ pub const ObjectHeap = struct {
                 self.gcRecordTargetEdges(id, t.targetKind(), &saved.target);
                 inc.sigs[id] = sig;
                 self.noteUpdate();
-                self.logUpdated(id, t);
+                self.logUpdated(id);
                 return true;
             },
             else => return false,
@@ -1333,10 +1314,10 @@ pub const ObjectHeap = struct {
     /// Settled thunk `id` was updated in place: it is red (recomputed by the
     /// verification pass, which then pushes any change to its readers), and
     /// suspect until then, so nothing reads its old value meanwhile.
-    fn logUpdated(self: *ObjectHeap, id: ObjectId, t: *Thunk) void {
+    fn logUpdated(self: *ObjectHeap, id: ObjectId) void {
         const inc = self.incremental.?;
         _ = incremental.Tables.setBit(inc.updated, id);
-        t.markSuspect();
+        inc.clearSettled(id);
         inc.updated_log.append(self.allocator, .{ .id = id, .gen = inc.gens[id] & ((1 << 30) - 1) }) catch @panic("incremental: update log exhausted");
     }
 
@@ -1430,7 +1411,7 @@ pub const ObjectHeap = struct {
             self.gcRecordEdge(id, value);
             self.noteUpdate();
             // Suspect before the value is visible again.
-            self.logUpdated(id, t);
+            self.logUpdated(id);
         } else _ = inc.reused.fetchAdd(1, .monotonic);
         t.resolve(old);
         return true;

@@ -3192,16 +3192,14 @@ pub const Engine = struct {
         const changes = try inputs.refresh(io, scratch.allocator());
         const t1 = if (inc_prof) clock_mod.monotonicNs() else 0;
         var result: Revision = .{ .changed_inputs = changes.paths.len };
-        var suspects: std.ArrayListUnmanaged(types.ObjectId) = .empty;
-        defer suspects.deinit(self.allocator);
         if (changes.mask != 0) {
             for (changes.paths) |path| self.sources.files.invalidate(path);
-            try self.heap.incrementalMarkSuspects(self.allocator, changes.mask, &suspects);
-            result.suspect_thunks = suspects.items.len;
             result.suspect_imports = self.sources.imports.markSuspects(changes.mask);
             // Token-keyed caches (thunk memo, attr/call inline caches, source
             // and lazy-derivation memos) may hold pre-revision values.
             self.heap.token = runtime.heap.next_heap_token.fetchAdd(1, .monotonic);
+            inc.clearAllSettled();
+            inc.suspect_mask.store(changes.mask, .release);
         }
         const t2 = if (inc_prof) clock_mod.monotonicNs() else 0;
         result.revision = inc.revision.fetchAdd(1, .acq_rel) + 1;
@@ -3210,10 +3208,14 @@ pub const Engine = struct {
         const was_no_fanout = if (changes.mask != 0) self.execution.scheduler.swapNoFanout(true) else false;
         if (stopped) self.execution.scheduler.gcEndCollection(0);
         stopped = false;
-        if (changes.mask != 0) self.openVerification(suspects.items, was_no_fanout) catch |err| {
-            _ = self.execution.scheduler.swapNoFanout(was_no_fanout);
-            return err;
-        };
+        if (changes.mask != 0) {
+            result.suspect_thunks = self.openVerification(was_no_fanout) catch |err| {
+                inc.suspect_mask.store(0, .release);
+                inc.clearAllSettled();
+                _ = self.execution.scheduler.swapNoFanout(was_no_fanout);
+                return err;
+            };
+        }
         const t3 = if (inc_prof) clock_mod.monotonicNs() else 0;
         if (inc_prof) std.debug.print("inc-prof beginRevision: refresh={d:.1}ms markSuspects={d:.1}ms openVerify={d:.1}ms total={d:.1}ms\n", .{
             @as(f64, @floatFromInt(t1 - t0)) / 1e6,
@@ -3228,8 +3230,8 @@ pub const Engine = struct {
     /// this revision verify each suspect they reach, through the force path's
     /// suspect hook; `settleRevision` ends the pass. Until then demand stays
     /// on one fiber (no fan-out), which alone verifies; speculative fibers
-    /// run as usual and back off any suspect (it stays flagged until settled).
-    fn openVerification(self: *Engine, suspects: []const types.ObjectId, was_no_fanout: bool) !void {
+    /// run as usual and back off any suspect.
+    fn openVerification(self: *Engine, was_no_fanout: bool) !u64 {
         const inc_prof = std.c.getenv("FIX_INC_PROFILE") != null;
         const clock_mod = @import("base").clock;
         const t0 = if (inc_prof) clock_mod.monotonicNs() else 0;
@@ -3237,9 +3239,6 @@ pub const Engine = struct {
         errdefer self.allocator.destroy(pass);
         pass.* = .{ .engine = self };
         errdefer pass.deinit();
-        pass.stats.suspects = suspects.len + self.sources.imports.suspectCount();
-        try pass.track(suspects);
-        const t1 = if (inc_prof) clock_mod.monotonicNs() else 0;
         // Nominal reuse (runtime/incremental.zig `Naming`): this revision's
         // re-executions get back the previous revision's identical objects.
         {
@@ -3249,16 +3248,17 @@ pub const Engine = struct {
         }
         const t2 = if (inc_prof) clock_mod.monotonicNs() else 0;
         self.heap.incremental.?.in_place.store(true, .release);
-        try pass.openPropagation();
+        const direct_thunks = try pass.openPropagation();
+        pass.stats.suspects = direct_thunks + self.sources.imports.suspectCount();
         const t3 = if (inc_prof) clock_mod.monotonicNs() else 0;
-        if (inc_prof) std.debug.print("inc-prof   openVerify: track={d:.1}ms buildMemo={d:.1}ms openProp={d:.1}ms (rev_edges={d})\n", .{
-            @as(f64, @floatFromInt(t1 - t0)) / 1e6,
-            @as(f64, @floatFromInt(t2 - t1)) / 1e6,
+        if (inc_prof) std.debug.print("inc-prof   openVerify: buildMemo={d:.1}ms openProp={d:.1}ms (rev_edges={d})\n", .{
+            @as(f64, @floatFromInt(t2 - t0)) / 1e6,
             @as(f64, @floatFromInt(t3 - t2)) / 1e6,
             pass.reverse.sources.len,
         });
         pass.was_no_fanout = was_no_fanout;
         self.verify_pass = pass;
+        return direct_thunks;
     }
 
     /// End the open revision's verification, if any (between evaluations):
@@ -3767,7 +3767,8 @@ fn ReturnPayload(comptime F: type) type {
 /// values via `Engine.forceValue` for nested thunks; the surrounding
 /// fiber's identity threads through via initVm, so we don't need a
 /// fresh VM here ourselves.
-fn writeValueBody(_: *VM, ev: *Engine, writer: *std.Io.Writer, value: Value) !void {
+fn writeValueBody(vm: *VM, ev: *Engine, writer: *std.Io.Writer, value: Value) !void {
+    if (ev.verify_pass) |pass| try pass.propagate(vm);
     return eval_print.writeValue(valuePrintHost(ev), writer, value);
 }
 

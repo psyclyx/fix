@@ -209,6 +209,18 @@ pub const Tables = struct {
     /// updates, and only while the revision verifies (one demand fiber, no
     /// fan-out).
     in_place: std.atomic.Value(bool) = .init(false),
+    /// Non-zero while a revision's verification pass has unsettled footprint
+    /// suspects: a settled thunk `id` is suspect iff `isUpdated(id)` or
+    /// `(footprints[id] & mask != 0 and !isSettled(id))`. Avoids writing a
+    /// per-thunk suspect flag into `heap.objects` (which would COW every
+    /// touched page of an mmap'd image). Cleared to 0 when propagation drains.
+    suspect_mask: std.atomic.Value(Footprint) = .init(0),
+    /// Per-slot bitset of thunks settled during the current verification pass.
+    /// Accessed only on the single verifying fiber while `suspect_mask != 0`;
+    /// `noteFreed` clears a recycled slot's bit so GC reuse cannot alias it.
+    settled_bits: []u64,
+    /// Word indices dirtied in `settled_bits` this pass, for O(touched) reset.
+    settled_words: std.ArrayListUnmanaged(u32) = .empty,
     /// Per slot, this revision: updated in place (must recompute).
     updated: []std.atomic.Value(u64),
     /// Settled thunks updated in place this revision, for the verification
@@ -239,10 +251,12 @@ pub const Tables = struct {
         const sigs = try mapZeroed(u64, max_slots);
         errdefer unmap(u64, sigs);
         const words = max_slots / 64 + 1;
+        const settled_bits = try mapZeroed(u64, words);
+        errdefer unmap(u64, settled_bits);
         const updated = try mapZeroed(std.atomic.Value(u64), words);
         errdefer unmap(std.atomic.Value(u64), updated);
         const levels = try mapZeroed(u32, max_slots);
-        return .{ .footprints = footprints, .saved = saved, .gens = gens, .edge_refs = edge_refs, .names = names, .sigs = sigs, .updated = updated, .levels = levels };
+        return .{ .footprints = footprints, .saved = saved, .gens = gens, .edge_refs = edge_refs, .names = names, .sigs = sigs, .settled_bits = settled_bits, .updated = updated, .levels = levels };
     }
 
     pub inline fn testBit(bits: []std.atomic.Value(u64), id: ObjectId) bool {
@@ -261,6 +275,37 @@ pub const Tables = struct {
 
     pub inline fn isUpdated(self: *const Tables, id: ObjectId) bool {
         return testBit(self.updated, id);
+    }
+
+    pub inline fn isSettled(self: *const Tables, id: ObjectId) bool {
+        return self.settled_bits[id >> 6] & (@as(u64, 1) << @as(u6, @truncate(id))) != 0;
+    }
+
+    pub inline fn markSettled(self: *Tables, allocator: std.mem.Allocator, id: ObjectId) void {
+        const w: u32 = id >> 6;
+        const prev = self.settled_bits[w];
+        if (prev == 0) self.settled_words.append(allocator, w) catch @panic("incremental: settled words exhausted");
+        self.settled_bits[w] = prev | (@as(u64, 1) << @as(u6, @truncate(id)));
+    }
+
+    pub inline fn clearSettled(self: *Tables, id: ObjectId) void {
+        self.settled_bits[id >> 6] &= ~(@as(u64, 1) << @as(u6, @truncate(id)));
+    }
+
+    pub fn clearAllSettled(self: *Tables) void {
+        for (self.settled_words.items) |w| self.settled_bits[w] = 0;
+        self.settled_words.clearRetainingCapacity();
+    }
+
+    /// True when settled thunk `id` may be stale in the active verification
+    /// pass (read a changed input and not yet settled, or updated in place).
+    /// Fast path outside propagation is a single load of `suspect_mask == 0`.
+    pub inline fn isSuspect(self: *const Tables, id: ObjectId) bool {
+        const mask = self.suspect_mask.load(.acquire);
+        if (mask == 0) return false;
+        if (self.isUpdated(id)) return true;
+        if (self.footprints[id] & mask == 0) return false;
+        return !self.isSettled(id);
     }
 
     /// The previous revision's (or this revision's) object named `name` (any content).
@@ -389,6 +434,9 @@ pub const Tables = struct {
         self.rev_memo.clearAndFree(allocator);
         self.rev_strings.clearAndFree(allocator);
         self.reclaimed_unresolved.clearAndFree(allocator);
+        self.clearAllSettled();
+        self.settled_words.clearAndFree(allocator);
+        self.suspect_mask.store(0, .release);
         self.memo_active = false;
         self.in_place.store(false, .release);
         self.updated_log.clearAndFree(allocator);
@@ -401,6 +449,7 @@ pub const Tables = struct {
         unmap(EdgeRef, self.edge_refs);
         unmap(u64, self.names);
         unmap(u64, self.sigs);
+        unmap(u64, self.settled_bits);
         unmap(std.atomic.Value(u64), self.updated);
         unmap(u32, self.levels);
         self.entry_levels.deinit(allocator);
@@ -410,6 +459,7 @@ pub const Tables = struct {
         self.rev_memo.deinit(allocator);
         self.rev_strings.deinit(allocator);
         self.reclaimed_unresolved.deinit(allocator);
+        self.settled_words.deinit(allocator);
         self.edges.deinit(allocator);
         self.* = undefined;
     }
@@ -473,6 +523,7 @@ pub const Tables = struct {
         self.gens[id] +%= 1;
         self.edge_refs[id] = .{};
         self.footprints[id] = 0;
+        self.clearSettled(id);
         clearBit(self.updated, id);
     }
 

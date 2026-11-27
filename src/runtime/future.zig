@@ -40,10 +40,6 @@ pub const flag_has_effects: u32 = 1 << 12;
 /// nonzero), so observers must charge that footprint. Lets the resolved fast
 /// path test this and `flag_has_effects` with one mask.
 pub const flag_footprint: u32 = 1 << 13;
-/// Incremental evaluation: during a revision's verification pass, the
-/// outcome may be stale (it read an input that changed) and must be verified
-/// before anyone reads it. Never set outside that serial pass.
-pub const flag_suspect: u32 = 1 << 14;
 
 pub inline fn stateFieldRaw(raw: u32) u32 {
     return raw & state_field_mask;

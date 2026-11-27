@@ -136,6 +136,10 @@ fn writeThunk(
     // A helper may have resolved this child ahead of demand. Keep that work
     // invisible in a shallow trace message just as lazy XML does.
     if (state != .resolved or !thunk.isDemanded()) return writer.writeAll("«thunk»");
+    if (self.incremental) |inc| if (inc.isSuspect(id)) {
+        _ = try @import("force.zig").verifySuspect(self, id);
+        return writeThunk(self, writer, id, root, seen);
+    };
     try writeValue(self, writer, thunk.payload.result, root, seen);
 }
 

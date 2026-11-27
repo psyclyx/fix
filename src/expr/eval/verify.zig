@@ -89,13 +89,7 @@ pub const Pass = struct {
     frames: std.ArrayListUnmanaged(Frame) = .empty,
     edge_buf: std.ArrayListUnmanaged(inc_rt.Edge) = .empty,
 
-    /// Every thunk flagged suspect by this revision (with its slot
-    /// generation, as the GC may recycle a slot meanwhile): those the
-    /// evaluation never demanded are re-armed by `finish`.
-    suspects: std.ArrayListUnmanaged(Suspect) = .empty,
-    /// The scheduler's fan-out mode before the revision turned it off; and
-    /// how many suspects are still unsettled. At zero nothing is left to
-    /// verify, and demand may fan out again for the rest of the revision.
+    /// The scheduler's fan-out mode before the revision turned it off.
     was_no_fanout: bool = false,
     settled_count: u64 = 0,
     fanout_restored: bool = false,
@@ -152,8 +146,6 @@ pub const Pass = struct {
     };
     const FloorQueue = std.PriorityQueue(FloorItem, void, FloorItem.order);
 
-    pub const Suspect = struct { id: types.ObjectId, gen: u32 };
-
     const Work = struct { a: []const Value, b: []const Value };
 
     pub fn deinit(self: *Pass) void {
@@ -164,7 +156,6 @@ pub const Pass = struct {
         self.proven.deinit(allocator);
         self.frames.deinit(allocator);
         self.edge_buf.deinit(allocator);
-        self.suspects.deinit(allocator);
         self.pull_active.deinit(allocator);
         self.pull_active_entries.deinit(allocator);
         self.early.deinit(allocator);
@@ -186,12 +177,14 @@ pub const Pass = struct {
     // happen. When the queue drains, every other suspect read nothing that
     // changed, and is kept without being looked at.
     //
-    // Footprint suspects stay flagged as a safety net while this runs: a
-    // recompute that reads a suspect not yet reached verifies it through the
-    // ordinary (pull) path first.
+    // `Tables.suspect_mask` stays non-zero as a safety net while this runs:
+    // a recompute that reads a suspect not yet reached verifies it through
+    // the ordinary (pull) path first.
 
-    /// Build the reverse graph and queue the readers of the changed inputs.
-    pub fn openPropagation(self: *Pass) !void {
+    /// Build the reverse graph, queue the readers of the changed inputs, and
+    /// return the number of direct suspect thunks (readers of changed inputs
+    /// or suspect imports) for reporting.
+    pub fn openPropagation(self: *Pass) !u64 {
         const engine = self.engine;
         const allocator = engine.allocator;
         const inc = engine.heap.incremental.?;
@@ -201,11 +194,24 @@ pub const Pass = struct {
         defer allocator.free(entry_edges);
         for (imports.by_index.items, entry_edges) |entry, *edges| edges.* = entry.edges;
         self.reverse = try inc_rt.Reverse.build(allocator, inc, engine.heap.objects.count(), entry_edges, @intCast(inputs.count()));
+        var direct_thunks: std.AutoHashMapUnmanaged(u32, void) = .empty;
+        defer direct_thunks.deinit(allocator);
         var i: u32 = 0;
         while (i < self.reverse.inputs) : (i += 1) {
             if (!inputs.changedNow(i)) continue;
-            try self.enqueueReadersOf(self.reverse.inputKey(i));
+            const key = self.reverse.inputKey(i);
+            for (self.reverse.readers(key)) |reader| {
+                if (reader < self.reverse.thunks) try direct_thunks.put(allocator, reader, {});
+            }
+            try self.enqueueReadersOf(key);
         }
+        for (imports.by_index.items) |entry| {
+            if (!entry.suspect) continue;
+            for (self.reverse.readers(self.reverse.entryKey(entry.index))) |reader| {
+                if (reader < self.reverse.thunks) try direct_thunks.put(allocator, reader, {});
+            }
+        }
+        return direct_thunks.count();
     }
 
     fn levelOfKey(self: *const Pass, key: u32) u32 {
@@ -382,8 +388,7 @@ pub const Pass = struct {
                     self.abortPropagation(item.key);
                     return;
                 }
-                defer Tables.clearBit(inc.updated, id);
-                if (object.thunk.isSuspect()) self.settledOne();
+                if (inc.isSuspect(id)) self.settledOne();
                 try self.recomputeThunk(vm, id, self.genOf(id));
             } else {
                 const entry = imports.entryAt(item.key - self.reverse.thunks) orelse continue;
@@ -417,20 +422,14 @@ pub const Pass = struct {
         });
     }
 
-    /// The queue is empty: no suspect still flagged read anything that
-    /// changed (each change pushed its readers, and they were recomputed).
+    /// The queue is empty: no remaining suspect read anything that changed
+    /// (each change pushed its readers, and they were recomputed). Dropping
+    /// `suspect_mask` settles all remaining footprint suspects in O(1) without
+    /// touching `heap.objects`.
     fn keepUnreached(self: *Pass) void {
-        const heap = &self.engine.heap;
-        const inc = heap.incremental.?;
-        for (self.suspects.items) |sus| {
-            if (self.genOf(sus.id) != sus.gen) continue;
-            const object = heap.objects.getMut(sus.id);
-            if (object.* != .thunk or !object.thunk.isSuspect()) continue;
-            if (inc.isUpdated(sus.id)) continue;
-            object.thunk.clearSuspect();
-            self.stats.green += 1;
-            self.settledOne();
-        }
+        const inc = self.engine.heap.incremental.?;
+        inc.suspect_mask.store(0, .release);
+        inc.clearAllSettled();
         for (self.engine.sources.imports.by_index.items) |entry| if (entry.suspect) {
             entry.suspect = false;
             self.stats.green += 1;
@@ -474,7 +473,6 @@ pub const Pass = struct {
                     const object = heap.objects.getMut(key);
                     if (object.* == .thunk) {
                         const t = &object.thunk;
-                        t.clearSuspect();
                         const st = t.future.stateField(.acquire);
                         if ((st == .resolved or st == .errored) and inc.saved[key].valid) {
                             inc.saved[key].checkKind(t.targetKind());
@@ -519,7 +517,7 @@ pub const Pass = struct {
     }
 
     fn keepClean(self: *Pass, id: types.ObjectId) void {
-        self.engine.heap.objects.getMut(id).thunk.clearSuspect();
+        self.engine.heap.incremental.?.markSettled(self.engine.allocator, id);
         self.stats.green += 1;
         self.settledOne();
     }
@@ -544,40 +542,44 @@ pub const Pass = struct {
         return index < set.bit_length and set.isSet(index);
     }
 
-    /// Record `ids` (just flagged suspect) for `settle`.
-    pub fn track(self: *Pass, ids: []const types.ObjectId) !void {
-        try self.suspects.ensureUnusedCapacity(self.engine.allocator, ids.len);
-        for (ids) |id| self.suspects.appendAssumeCapacity(.{ .id = id, .gen = self.genOf(id) });
-    }
-
-    /// End of the revision (world quiescent): every suspect nothing demanded
-    /// is re-armed, and every suspect import entry reset. A later revision
-    /// cannot verify them: "changed" is only known within this one.
+    /// End of the revision (world quiescent): if propagation never completed
+    /// (e.g. evaluation aborted before forcing any suspect, or the fuse fired),
+    /// re-arm every remaining unsettled suspect and reset suspect imports.
+    /// When propagation completed normally (`suspect_mask == 0`), this does
+    /// O(1) work and touches zero pages of `heap.objects`.
     pub fn finish(self: *Pass) void {
         const heap = &self.engine.heap;
         const inc = heap.incremental.?;
-        for (self.suspects.items) |s| {
-            if (self.genOf(s.id) != s.gen) continue;
-            const object = heap.objects.getMut(s.id);
-            if (object.* != .thunk or !object.thunk.isSuspect()) continue;
-            object.thunk.clearSuspect();
-            Tables.clearBit(inc.updated, s.id);
-            const saved = &inc.saved[s.id];
-            if (!saved.valid) continue;
-            self.stats.unvisited += 1;
-            object.thunk.rearmQuiescent(saved.target);
-            saved.valid = false;
-            inc.edge_refs[s.id] = .{};
+        const mask = inc.suspect_mask.swap(0, .acq_rel);
+        if (mask != 0) {
+            const count = heap.objects.count();
+            var id: types.ObjectId = 0;
+            while (id < count) : (id += 1) {
+                const updated = inc.isUpdated(id);
+                if (!updated and (inc.footprints[id] & mask == 0 or inc.isSettled(id))) continue;
+                Tables.clearBit(inc.updated, id);
+                const saved = &inc.saved[id];
+                if (!saved.valid) continue;
+                const object = heap.objects.getMut(id);
+                if (object.* != .thunk) continue;
+                const state = object.thunk.future.stateField(.acquire);
+                if (state != .resolved and state != .errored) continue;
+                self.stats.unvisited += 1;
+                object.thunk.rearmQuiescent(saved.target);
+                saved.valid = false;
+                inc.edge_refs[id] = .{};
+            }
+            inc.clearAllSettled();
         }
         for (inc.updated_log.items) |logged| {
             const id = logged.id;
             if (id >= heap.objects.count() or self.genOf(id) != logged.gen) continue;
+            if (!inc.isUpdated(id)) continue;
             Tables.clearBit(inc.updated, id);
-            const object = heap.objects.getMut(id);
-            if (object.* != .thunk or !object.thunk.isSuspect()) continue;
-            object.thunk.clearSuspect();
             const saved = &inc.saved[id];
             if (!saved.valid) continue;
+            const object = heap.objects.getMut(id);
+            if (object.* != .thunk) continue;
             const state = object.thunk.future.stateField(.acquire);
             if (state != .resolved and state != .errored) continue;
             self.stats.unvisited += 1;
@@ -603,13 +605,20 @@ pub const Pass = struct {
         return id < self.changed.bit_length and self.changed.isSet(id);
     }
 
+    fn isThunkSuspect(self: *const Pass, id: types.ObjectId) bool {
+        const object = self.engine.heap.objects.get(id);
+        if (object.* != .thunk) return false;
+        const state = object.thunk.future.stateField(.acquire);
+        if (state != .resolved and state != .errored) return false;
+        return self.engine.heap.incremental.?.isSuspect(id);
+    }
+
     /// Settle suspect thunk `id`. True when the caller should look at it
     /// again (settled, or no longer suspect); false when its verification is
     /// already in progress further down this pass (a dependency cycle through
     /// a recompute): the caller reads it as it stands.
     pub fn verifyThunk(self: *Pass, vm: *VM, id: types.ObjectId) anyerror!bool {
-        const object = self.engine.heap.objects.get(id);
-        if (object.* != .thunk or !object.thunk.isSuspect()) return true;
+        if (!self.isThunkSuspect(id)) return true;
         if (self.cleanByLevel(id)) {
             self.keepClean(id);
             return true;
@@ -623,7 +632,6 @@ pub const Pass = struct {
             // pending frame is skipped when reached.
             try markIn(self.engine.allocator, &self.early, id);
             defer self.noteSettled();
-            defer Tables.clearBit(self.engine.heap.incremental.?.updated, id);
             try self.recomputeThunk(vm, id, self.genOf(id));
             return true;
         }
@@ -661,8 +669,7 @@ pub const Pass = struct {
     /// Take suspect thunk `id` for pull verification. False if it is not a
     /// suspect thunk or already on the active pull stack.
     fn claimThunk(self: *Pass, id: types.ObjectId) !bool {
-        const object = self.engine.heap.objects.get(id);
-        if (object.* != .thunk or !object.thunk.isSuspect()) return false;
+        if (!self.isThunkSuspect(id)) return false;
         if (isIn(&self.pull_active, id)) return false;
         try markIn(self.engine.allocator, &self.pull_active, id);
         return true;
@@ -769,16 +776,17 @@ pub const Pass = struct {
                     if (dep.id >= heap.objects.count() or self.genOf(dep.id) != dep.gen) return true;
                     const dep_object = heap.objects.get(dep.id);
                     if (dep_object.* != .thunk) return true;
-                    if (dep_object.thunk.isSuspect() and self.cleanByLevel(dep.id)) self.keepClean(dep.id);
-                    if (dep_object.thunk.isSuspect()) {
-                        if (!try self.claimThunk(dep.id)) return true; // in progress
-                        try self.pushFrame(.{ .thunk = .{ .id = dep.id, .gen = dep.gen } });
-                        return null;
-                    }
                     // Re-armed since (an undemanded suspect of an earlier
                     // revision, or recomputing): its old value is gone.
                     const dep_state = dep_object.thunk.future.stateField(.acquire);
                     if (dep_state != .resolved and dep_state != .errored) return true;
+                    const inc = heap.incremental.?;
+                    if (inc.isSuspect(dep.id) and self.cleanByLevel(dep.id)) self.keepClean(dep.id);
+                    if (inc.isSuspect(dep.id)) {
+                        if (!try self.claimThunk(dep.id)) return true; // in progress
+                        try self.pushFrame(.{ .thunk = .{ .id = dep.id, .gen = dep.gen } });
+                        return null;
+                    }
                     if (self.isChanged(dep.id)) return true;
                 },
             }
@@ -792,11 +800,11 @@ pub const Pass = struct {
             self.stats.green += 1;
             switch (node) {
                 .thunk => |t| if (self.genOf(t.id) == t.gen) {
-                    const object = self.engine.heap.objects.getMut(t.id);
+                    const object = self.engine.heap.objects.get(t.id);
                     if (object.* == .thunk) {
                         const inc = self.engine.heap.incremental.?;
                         inc.footprints[t.id] |= self.footprintOf(inc.edgesOf(t.id));
-                        object.thunk.clearSuspect();
+                        inc.markSettled(self.engine.allocator, t.id);
                     }
                 },
                 .entry => |entry| {
@@ -807,21 +815,15 @@ pub const Pass = struct {
             return;
         }
         switch (node) {
-            .thunk => |t| {
-                defer Tables.clearBit(self.engine.heap.incremental.?.updated, t.id);
-                try self.recomputeThunk(vm, t.id, t.gen);
-            },
+            .thunk => |t| try self.recomputeThunk(vm, t.id, t.gen),
             .entry => |entry| try self.recomputeEntry(vm, entry),
         }
     }
 
-    /// One more suspect settled. Once none is left, demand may fan out
-    /// again, and nothing may be updated in place any more.
+    /// One more suspect settled. Once propagation finishes, `keepUnreached`
+    /// restores fan-out and clears `suspect_mask`.
     fn noteSettled(self: *Pass) void {
         self.settled_count += 1;
-        // Propagation decides when nothing is left (`keepUnreached`).
-        if (!self.propagated or self.queue.count() != 0) return;
-        if (self.settled_count >= self.stats.suspects) self.restoreFanout();
     }
 
     /// What a green node now transitively reads: a dependency recomputed to
@@ -855,10 +857,11 @@ pub const Pass = struct {
         if (self.genOf(id) != gen or heap.objects.get(id).* != .thunk) return;
         const thunk = &heap.objects.getMut(id).thunk;
         const saved = &inc.saved[id];
+        Tables.clearBit(inc.updated, id);
         if (!saved.valid) {
             // Nothing to recompute from: treat as changed (its holders were
             // charged with its footprint and re-verify themselves).
-            thunk.clearSuspect();
+            inc.markSettled(self.engine.allocator, id);
             try self.markChanged(id);
             try self.pushReaders(id);
             return;
