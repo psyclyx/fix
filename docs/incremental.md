@@ -38,9 +38,9 @@ the first evaluation, `Engine.beginRevision()` between evaluations, and
   compact bitset — O(1) with no per-thunk scan or copy-on-write faults). A
   thunk or import is *suspect* iff its footprint intersects `suspect_mask` and
   its bit in `settled_bits` is unset. The reverse dependency graph
-  (`base_reverse` plus an incremental `delta_readers` overlay for newly
-  recorded edges) is already persisted in the image rather than rebuilt each
-  revision. Nothing is recomputed yet.
+  (`base_reverse` minus `stale_base_readers` plus an exact `delta_readers`
+  overlay for modified and post-base readers) is already persisted in the
+  image rather than rebuilt each revision. Nothing is recomputed yet.
 
 ## Change propagation (eval/verify.zig)
 
@@ -118,12 +118,13 @@ incremental mode (the lazy-derivation and source-ingest memos, the thunk
 result memo, single-worker capture write-back), and an in-place update
 invalidates the token-keyed caches.
 
-## Heap image (eval/image.zig)
+## Heap image (eval/image.zig, eval/image_delta.zig)
 
-The image (format v12) is the engine's whole evaluated state, id-exact:
-objects, side stores, free lists, compiled chunks, deferred bodies, the intern
-table, `NameTree`, import entries, incremental tables (footprints, levels,
-names, signatures, retained targets, dependency edges), and pre-built `memo`,
+The base image (format v13) is the engine's whole evaluated state, id-exact:
+objects (with free slots zeroed so mixed pages stay self-describing), side
+stores, free lists, compiled chunks, deferred bodies, the intern table,
+`NameTree`, import entries, incremental tables (footprints, levels, names,
+signatures, retained targets, dependency edges), and pre-built `memo`,
 `strings`, `base_reverse`, and `intern.base_lookup` indexes. Thunks use an
 extern-pinned layout with index-based spills (`spill_base`) rather than raw
 pointers, so object pages need zero relocation at load. It is keyed by the
@@ -131,20 +132,35 @@ binary's build id and by everything that shapes the evaluation other than file
 contents (sources, selectors, arguments, working directory, search path,
 store, language policy); a rebuild of `fix` starts cold.
 
-- **Save.** The CLI prepares the heap (a collection, when enough has been
-  allocated since the last one, counted across runs) and forks: the child
-  lays each bulk store out at 4 KB page-aligned offsets using run-buffered
-  sparse writes (skipping zero/free pages as filesystem holes) and reuses
-  immutable chunk bytes while the command exits. A lock file makes the next
-  run wait for a write still in progress.
-- **Load.** `load()` maps the image file once with `MAP_PRIVATE` and verifies
-  only the header, footer cookie, exact file size, and metadata directory
-  checksum — bulk pages are never scanned or copied up front. Object slots,
-  value/attr/byte stores, incremental tables, intern entries, and `NameTree`
-  overlay `MAP_PRIVATE` slices directly from the file; `memo`, `strings`,
-  `base_reverse`, `intern.base_lookup`, chunk records/blobs/dedup, deferred
-  bodies, and free lists borrow slices inside the mapping and materialize
-  lazily on demand. Untouched pages stay unmapped in RSS.
+- **Load.** `load()` maps the base image file once with `MAP_PRIVATE` and
+  verifies only the header, footer cookie, exact file size, and metadata
+  directory checksum — bulk pages are never scanned or copied up front. Object
+  slots, value/attr/byte stores, incremental tables, intern entries, and
+  `NameTree` overlay `MAP_PRIVATE` slices directly from the file; `memo`,
+  `strings`, `base_reverse`, `intern.base_lookup`, chunk records/blobs/dedup,
+  deferred bodies, and free lists borrow slices inside the mapping and
+  materialize lazily on demand. Untouched pages stay unmapped in RSS. If a
+  matching `<image>.delta` sidecar (`FIXD`) is present and verified against
+  the base image's cookie and evaluation key, `load()` reads it sequentially
+  (serving straight from page cache / ARC with zero `mmap` faults) and patches
+  only the modified 4 KB pages, appended tails, and post-base metadata; a
+  corrupt, truncated, or stale sidecar is ignored cleanly.
+- **Save (base + CoW page-delta).** The CLI prepares the heap (a collection,
+  when enough has been allocated since the last one, counted across runs) and
+  forks so the command exits immediately while a lock file serializes writers.
+  - On a cold evaluation, after a GC, or once the consolidated delta exceeds
+    its compaction threshold (64 MiB), the child writes a full page-aligned
+    sparse base image (skipping zero/free pages as filesystem holes) and
+    unlinks any old `.delta` sidecar.
+  - On a resumed no-GC save, the child leaves the base image inode untouched
+    — preserving warm working-set pages in the Linux VFS page cache across
+    processes — and atomically writes a compact `<image>.delta` (~6–8 MB on
+    NixOS, in **5–9 ms**). On Linux, `PAGEMAP_SCAN` (falling back to
+    `/proc/self/pagemap`, `src/base/pagemap.zig`) identifies only the
+    `MAP_PRIVATE` COW-dirtied 4 KB pages across the object, range, and
+    incremental stores; `memo`/`strings` stay clean via the in-memory
+    `delta_memo`/`delta_strings` overlay, and `base_reverse` stays clean via
+    `stale_base_readers` + `delta_readers`.
 
 ## Measured
 
@@ -152,42 +168,42 @@ Desktop, 32 cores, Linux, ReleaseFast; every incremental result (CLI and
 `--watch`) was verified for exact `.drv` parity and zero phantom warnings
 against a plain evaluation. CLI runs are separate processes after the
 background save completes; medians across `n=10` runs (best in parentheses).
-Plain evaluation itself is 4.8–11.1% faster than before the zero-copy layout
-changes (interleaved A/B).
+Plain evaluation matches the pre-incremental-overhaul baseline within noise
+(`-1.2%` to `+0.2%` interleaved A/B).
 
-| Workload (filesystem) | plain median (best), RSS | `--incremental` cold (on-disk / sparse) | no-change median (best), RSS | hostname edit median (best), RSS | package edit (`+tree`), RSS | speedup (no-change / edit) |
-|---|---|---|---|---|---|---|
-| NixOS minimal, single file (OpenZFS) | 654 ms (590 ms), 1.42 GB | 942 ms (375 MB / 2.4 GB) | **5.0 ms** (4.6 ms), **16 MB** | **125 ms** (76 ms), **63 MB** | — | **132× / 5.2×** |
-| NixOS minimal, split module (OpenZFS) | 662 ms (620 ms), 1.44 GB | 1,141 ms (336 MB / 2.1 GB) | **5.0 ms** (4.3 ms), **16 MB** | **122 ms** (62 ms), **57 MB** | — | **133× / 5.4×** |
-| NixOS desktop, split module (OpenZFS) | 902 ms (852 ms), 1.72 GB | 1,522 ms (446 MB / 2.9 GB) | **5.1 ms** (4.6 ms), **16 MB** | **222 ms** (185 ms), **76 MB** | **499 ms**, **101 MB** | **177× / 4.1×** |
-| NixOS + Home Manager (OpenZFS) | 1,186 ms (1,038 ms), 1.73 GB | 1,595 ms (471 MB / 3.0 GB) | **5.0 ms** (4.5 ms), **16 MB** | **207 ms** (137 ms), **82 MB** | **227 ms**, **86 MB** | **237× / 5.7×** |
-| NixOS desktop, split module (`tmpfs`) | 902 ms\* (852 ms), 1.72 GB | 2,687 ms | **5.0 ms** (4.5 ms), **16 MB** | **28.9 ms** (25.9 ms), **213 MB** | **43.0 ms**, **366 MB** | **180× / 31.2×** |
-
-\*`tmpfs` speedup is compared against the warm-cache plain baseline on OpenZFS
-(902 ms) rather than a cold-cache `tmpfs` run.
+| Workload (filesystem) | plain median (best), RSS | `--incremental` cold (on-disk / sparse) | no-change median (best), RSS | hostname edit `e1` / steady-state `e2+` median (best), RSS | `bg_save` (`.delta`) | package edit (`+tree` / `+patch`), RSS | speedup (no-change / edit) |
+|---|---|---|---|---|---|---|---|
+| NixOS minimal, single file (OpenZFS `zstd-3`) | 633 ms (603 ms), 1.48 GB | 913 ms (331 MB / 2.15 GB) | **4.9 ms** (4.2 ms), **15 MB** | 63.6 ms / **26.7 ms** (24.1 ms), **66 MB** | **6 ms** (6.3 MB) | — | **128× / 23.7×** |
+| NixOS minimal, split module (OpenZFS `zstd-3`) | 611 ms (572 ms), 1.44 GB | 874 ms (326 MB / 2.10 GB) | **4.8 ms** (4.0 ms), **15 MB** | 50.3 ms / **24.1 ms** (21.5 ms), **62 MB** | **5 ms** (6.0 MB) | — | **127× / 25.3×** |
+| NixOS desktop, split module (OpenZFS `zstd-3`) | 843 ms (810 ms), 1.72 GB | 1,347 ms (453 MB / 2.97 GB) | **5.4 ms** (4.7 ms), **15 MB** | 121.1 ms / **27.5 ms** (26.7 ms), **78 MB** | **6 ms** (6.9 MB) | **132 ms** / **42.2 ms**, **110 / 103 MB** | **156× / 30.6×** |
+| NixOS + Home Manager (OpenZFS `zstd-3`) | 1,099 ms (973 ms), 1.70 GB | 1,596 ms (454 MB / 2.95 GB) | **6.7 ms** (6.3 ms), **15 MB** | 137.4 ms / **31.3 ms** (30.3 ms), **90 MB** | **8 ms** (8.2 MB) | **79.0 ms**, **99 MB** | **164× / 35.0×** |
+| NixOS desktop, split module (`tmpfs`) | 804 ms (779 ms), 1.72 GB | 1,278 ms (2.76 GB / 3.09 GB) | **5.7 ms** (5.0 ms), **15 MB** | 30.5 ms / **31.3 ms** (29.8 ms), **199 MB** | **9 ms** (7.5 MB) | **43.4 ms**, **360 MB** | **142× / 25.9×** |
 
 - A NixOS hostname edit recomputes ~250–400 thunks (with only 3–27 pull-path
   verifications after nested level-order draining) and leaves millions of
-  untouched thunks unmapped in RSS: **57–86 MB** on OpenZFS vs **1.4–1.7 GB**
+  untouched thunks unmapped in RSS: **62–90 MB** on OpenZFS vs **1.4–1.7 GB**
   for plain evaluation (and 3.5 GB before zero-copy mapping).
-- User CPU for a resumed NixOS/Home-Manager hostname edit is only **10–17 ms**.
-  On OpenZFS (`write()` lands in ARC rather than the Linux VFS page cache),
-  faulting freshly written image pages accounts for ~110–200 ms of kernel
-  `sys` time (`zpl_fault`); on a page-cache-coherent filesystem (`tmpfs`,
-  matching ext4/btrfs/xfs), `sys` drops to **15.6 ms** and a full NixOS
-  desktop hostname edit across separate processes finishes in **28.9 ms**
-  (**31× faster** than plain).
-- In one process (`--watch`), steady-state edits complete in ~15–20 ms of
-  evaluation time (~159–162 ms wall including the file watcher's 150 ms poll
+- Keeping the base image inode immutable across edits preserves warm
+  working-set pages in the Linux VFS page cache even on OpenZFS with
+  `compression=zstd-3`: only the first edit (`e1`) after a cold save or
+  compaction faults the working set from ARC (~50–137 ms); every subsequent
+  edit (`e2+`) pays **10–41 major faults** instead of 11,000–17,000 and
+  finishes in **24–31 ms** (**24–35× faster** than plain, matching `tmpfs`)
+  with a **5–8 ms** background `.delta` save (down from 3–4.6 s for a full
+  rewrite). Across 60 cold→e1→e2 stress trials (30 minimal + 30 Home Manager)
+  there were 0 latency spikes (`e2` max 27.8 ms / 49.9 ms).
+- In one process (`--watch`), steady-state edits complete in ~10–15 ms of
+  evaluation time (~161 ms wall including the file watcher's 150 ms poll
   window).
 
 ## Limits and next steps
 
-- **OpenZFS page-fault latency.** On OpenZFS, writes populate ZFS ARC rather
-  than the Linux VFS page cache, so the first `MAP_PRIVATE` run after a
-  background save pays `zpl_fault` kernel time (~110–200 ms on NixOS) even
-  though user CPU is ~10–17 ms. Filesystems with a unified page cache do not
-  pay this penalty.
+- **First edit after cold save / compaction on OpenZFS.** On OpenZFS, writes
+  populate ZFS ARC rather than the Linux VFS page cache, so the first edit
+  (`e1`) after writing a new base image faults its working set through
+  `zpl_fault` (~50–137 ms on NixOS). Subsequent edits (`e2+`) reuse the warm
+  base inode in the Linux page cache (~24–31 ms) until GC or the 64 MiB delta
+  cap triggers compaction.
 - **Image size** scales with the id space (in sparse logical bytes; empty
   pages stay filesystem holes), not just the live set: live objects
   interleaved with garbage keep their ids. Compaction would need renumbering.
@@ -198,16 +214,19 @@ changes (interleaved A/B).
   expr` definition after the `:l` loads.
 - The debugger (`--debugger`) keeps whole re-evaluation.
 
-Code: `src/runtime/incremental.zig` (footprints, levels, retained targets,
-edges, the reverse graph, names, signatures, the reuse memo),
+Code: `src/base/pagemap.zig` (Linux `PAGEMAP_SCAN` / `/proc/self/pagemap` dirty
+page scanner), `src/runtime/incremental.zig` (footprints, levels, retained
+targets, edges, the reverse graph with `stale_base_readers` / `delta_readers`,
+names, signatures, the reuse memo and `delta_memo` / `delta_strings` overlays),
 `src/expr/eval/incremental.zig` (inputs, fingerprints, refresh),
 `src/expr/eval/verify.zig` (propagation, verification and equality),
-`src/expr/eval/image.zig` (heap image), `Engine.beginRevision`/
-`settleRevision` in `src/expr/evaluator.zig`, the force hooks (`IncFrame`,
-`incPublish`, the suspect hook) in `src/expr/vm/force.zig`, in-place update
-(`installUpdate`, `reclaimCell`, `rebindCell`) in `src/runtime/heap.zig`, and
-the GC's dependency and retained-target tracing (`heap/edges.zig`) and
-release (`heap/collector.zig`). Tests: `src/expr/eval/tests/incremental.zig`
-(randomized differentials against fresh engines, including a
-module-system-shaped fixpoint, in-process and across image round-trips, with
-collections; `FIX_FUZZ_SEEDS` widens them) and `test/e2e/incremental.sh`.
+`src/expr/eval/image.zig` (base heap image), `src/expr/eval/image_delta.zig`
+(CoW page-delta sidecar persistence), `Engine.beginRevision`/`settleRevision`
+in `src/expr/evaluator.zig`, the force hooks (`IncFrame`, `incPublish`, the
+suspect hook) in `src/expr/vm/force.zig`, in-place update (`installUpdate`,
+`reclaimCell`, `rebindCell`) in `src/runtime/heap.zig`, and the GC's dependency
+and retained-target tracing (`heap/edges.zig`) and release (`heap/collector.zig`).
+Tests: `src/expr/eval/tests/incremental.zig` (randomized differentials against
+fresh engines, including a module-system-shaped fixpoint, in-process and across
+base/delta image round-trips, with collections; `FIX_FUZZ_SEEDS` widens them)
+and `test/e2e/incremental.sh`.
