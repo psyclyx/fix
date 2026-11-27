@@ -76,9 +76,16 @@ inc() { (cd "$dir" && XDG_CACHE_HOME="$dir/cache" "$FIX" eval --incremental -v -
 
 t "image: first run evaluates" '{ a = { v = 1; }; b = "one"; big = 44999850000; }' "$(inc)"
 t "image: first run starts cold" "0" "$(grep -c resumed "$dir/err")"
+# Wait briefly for detached save to finish and record the base image inode.
+sleep 0.2
+base_img="$(ls "$dir"/cache/fix/images/*/*.img 2>/dev/null | head -n 1)"
+base_ino="$(stat -c %i "$base_img")"
 echo '{ v = 2; }' >"$dir/a.nix"
 t "image: an edit is seen after resuming" '{ a = { v = 2; }; b = "one"; big = 44999850000; }' "$(inc)"
 t "image: the edit resumes the saved state" "1 changed input(s)" "$(cat "$dir/err")"
+sleep 0.2
+t "image: delta save preserves base inode" "$base_ino" "$(stat -c %i "$base_img")"
+t "image: delta sidecar exists" "1" "$(ls "$dir"/cache/fix/images/*/*.img.delta 2>/dev/null | wc -l | tr -d ' ')"
 t "image: an unchanged run resumes" '{ a = { v = 2; }; b = "one"; big = 44999850000; }' "$(inc)"
 t "image: nothing changed" "0 changed input(s)" "$(cat "$dir/err")"
 printf 'two' >"$dir/b.txt"

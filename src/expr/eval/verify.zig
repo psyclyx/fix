@@ -252,6 +252,7 @@ pub const Pass = struct {
         while (i < inputs_count) : (i += 1) {
             if (!inputs.changedNow(i)) continue;
             for (inc.base_reverse.readersOfInput(i)) |reader| {
+                if (inc.isBaseReaderStale(reader)) continue;
                 if (!inc_rt.isEntryKey(reader)) try direct_thunks.put(allocator, reader, {});
             }
             for (inc.deltaReadersOfInput(i)) |reader| {
@@ -263,6 +264,7 @@ pub const Pass = struct {
             if (!entry.suspect) continue;
             const entry_key = inc_rt.entryReaderKey(entry.index);
             for (inc.base_reverse.readersOfEntry(entry.index)) |reader| {
+                if (inc.isBaseReaderStale(reader)) continue;
                 if (!inc_rt.isEntryKey(reader)) try direct_thunks.put(allocator, reader, {});
             }
             for (inc.deltaReadersOfKey(entry_key)) |reader| {
@@ -299,7 +301,10 @@ pub const Pass = struct {
         if (total == 0) return std.math.maxInt(u32);
         if (total > 64) return self.levelOfKey(key) +| 1;
         var low: u32 = std.math.maxInt(u32);
-        for (base) |reader| low = @min(low, self.levelOfKey(reader));
+        for (base) |reader| {
+            if (inc.isBaseReaderStale(reader)) continue;
+            low = @min(low, self.levelOfKey(reader));
+        }
         for (delta) |reader| low = @min(low, self.levelOfKey(reader.id));
         return low;
     }
@@ -414,27 +419,37 @@ pub const Pass = struct {
         const inc = self.engine.heap.incremental.?;
         if (!inc.base_reverse_valid or level == std.math.maxInt(u32)) return;
         const allocator = self.engine.allocator;
-        const Entry = struct { key: u32, level: u32, exiting: bool = false };
+        // True ancestor tracking: `on_stack` holds ONLY nodes currently being
+        // expanded (not unvisited siblings waiting on `stack`), so diamond DAGs
+        // (`A -> B`, `A -> C`, `C -> B`) raise `B` cleanly without triggering a
+        // false cycle. `pushed_level` skips subsumed lower-level copies in O(1).
+        const Entry = struct { key: u32, pushed_level: u32 = 0, exiting: bool = false };
         var stack: std.ArrayListUnmanaged(Entry) = .empty;
         defer stack.deinit(allocator);
         var on_stack: std.AutoHashMapUnmanaged(u32, void) = .empty;
         defer on_stack.deinit(allocator);
-        try on_stack.put(allocator, key, {});
-        try stack.append(allocator, .{ .key = key, .level = level, .exiting = true });
-        try stack.append(allocator, .{ .key = key, .level = level });
+        try stack.append(allocator, .{ .key = key, .pushed_level = level });
         var steps: u32 = 0;
         while (stack.pop()) |top| {
             if (top.exiting) {
                 _ = on_stack.remove(top.key);
                 continue;
             }
-            if (top.level == std.math.maxInt(u32)) continue;
-            const next_lvl = top.level +| 1;
+            const top_lvl = self.levelOfKey(top.key);
+            if (top_lvl == std.math.maxInt(u32) or top_lvl > top.pushed_level) continue;
+            if (on_stack.contains(top.key)) {
+                self.level_order_broken = true;
+                continue;
+            }
+            try on_stack.put(allocator, top.key, {});
+            try stack.append(allocator, .{ .key = top.key, .exiting = true });
+            const next_lvl = top_lvl +| 1;
             for (inc.base_reverse.readersOfKey(top.key)) |reader| {
-                if (!try self.raiseOneReader(allocator, &stack, &on_stack, &steps, top.level, next_lvl, reader)) return;
+                if (inc.isBaseReaderStale(reader)) continue;
+                if (!try self.raiseOneReader(allocator, &stack, &on_stack, &steps, top_lvl, next_lvl, reader)) return;
             }
             for (inc.deltaReadersOfKey(top.key)) |reader| {
-                if (!try self.raiseOneReader(allocator, &stack, &on_stack, &steps, top.level, next_lvl, reader.id)) return;
+                if (!try self.raiseOneReader(allocator, &stack, &on_stack, &steps, top_lvl, next_lvl, reader.id)) return;
             }
         }
     }
@@ -443,7 +458,7 @@ pub const Pass = struct {
         self: *Pass,
         allocator: std.mem.Allocator,
         stack: anytype,
-        on_stack: *std.AutoHashMapUnmanaged(u32, void),
+        on_stack: *const std.AutoHashMapUnmanaged(u32, void),
         steps: *u32,
         top_level: u32,
         next_lvl: u32,
@@ -461,9 +476,7 @@ pub const Pass = struct {
         }
         self.setLevelOfKey(reader, next_lvl);
         if (next_lvl < std.math.maxInt(u32)) {
-            try on_stack.put(allocator, reader, {});
-            try stack.append(allocator, .{ .key = reader, .level = next_lvl, .exiting = true });
-            try stack.append(allocator, .{ .key = reader, .level = next_lvl });
+            try stack.append(allocator, .{ .key = reader, .pushed_level = next_lvl });
         }
         return true;
     }
@@ -485,9 +498,13 @@ pub const Pass = struct {
         const inc = self.engine.heap.incremental.?;
         const base = inc.base_reverse.readersOfInput(index);
         if (inc.base_reverse.readerGensOfInput(index)) |gens| {
-            for (base, gens) |reader, gen| try self.enqueue(reader, gen);
+            for (base, gens) |reader, gen| {
+                if (!inc.isBaseReaderStale(reader)) try self.enqueue(reader, gen);
+            }
         } else {
-            for (base) |reader| try self.enqueue(reader, 0);
+            for (base) |reader| {
+                if (!inc.isBaseReaderStale(reader)) try self.enqueue(reader, 0);
+            }
         }
         for (inc.deltaReadersOfInput(index)) |reader| try self.enqueue(reader.id, reader.gen);
     }
@@ -524,11 +541,11 @@ pub const Pass = struct {
         const base = inc.base_reverse.readersOfKey(key);
         if (inc.base_reverse.readerGensOfKey(key)) |gens| {
             for (base, gens) |reader, gen| {
-                if (!self.shouldSkipActiveReader(reader, key)) try self.enqueue(reader, gen);
+                if (!inc.isBaseReaderStale(reader) and !self.shouldSkipActiveReader(reader, key)) try self.enqueue(reader, gen);
             }
         } else {
             for (base) |reader| {
-                if (!self.shouldSkipActiveReader(reader, key)) try self.enqueue(reader, 0);
+                if (!inc.isBaseReaderStale(reader) and !self.shouldSkipActiveReader(reader, key)) try self.enqueue(reader, 0);
             }
         }
         for (inc.deltaReadersOfKey(key)) |reader| {
@@ -619,7 +636,7 @@ pub const Pass = struct {
         self.keepUnreached();
         const t2 = if (inc_prof) clock_mod.monotonicNs() else 0;
         if (inc_prof) {
-            std.debug.print("inc-prof propagate: loop={d:.1}ms keepUnreached={d:.1}ms pops={d}(nested={d}) rec={d} cut={d} pulled={d} cmp={d} pairs={d} exh={d} upd={d} reused={d}\n", .{
+            std.debug.print("inc-prof propagate: loop={d:.1}ms keepUnreached={d:.1}ms pops={d}(nested={d}) rec={d} cut={d} pulled={d} broken={} cmp={d} pairs={d} exh={d} upd={d} reused={d}\n", .{
                 @as(f64, @floatFromInt(t1 - t0)) / 1e6,
                 @as(f64, @floatFromInt(t2 - t1)) / 1e6,
                 pops,
@@ -627,6 +644,7 @@ pub const Pass = struct {
                 self.stats.recomputed,
                 self.stats.cut_off,
                 self.stats.pulled,
+                self.level_order_broken,
                 self.stats.compared,
                 self.stats.pairs,
                 self.stats.exhausted,
@@ -693,7 +711,7 @@ pub const Pass = struct {
                             t.rearmQuiescent(inc.saved[key].target);
                             inc.saved[key].valid = false;
                         }
-                        inc.edge_refs[key] = .{};
+                        inc.clearEdges(allocator, key);
                         Tables.clearBit(inc.updated, key);
                     }
                 }
@@ -701,7 +719,9 @@ pub const Pass = struct {
                 entry.suspect = false;
                 imports.resetEntry(allocator, entry);
             }
-            for (inc.base_reverse.readersOfKey(key)) |reader| stack.append(allocator, reader) catch {};
+            for (inc.base_reverse.readersOfKey(key)) |reader| {
+                if (!inc.isBaseReaderStale(reader)) stack.append(allocator, reader) catch {};
+            }
             for (inc.deltaReadersOfKey(key)) |reader| stack.append(allocator, reader.id) catch {};
         }
         self.finish();
@@ -720,6 +740,7 @@ pub const Pass = struct {
         try stack.append(allocator, start_key);
         while (stack.pop()) |key| {
             for (inc.base_reverse.readersOfKey(key)) |reader| {
+                if (inc.isBaseReaderStale(reader)) continue;
                 if (!inc_rt.isEntryKey(reader)) {
                     if (inc.footprints[reader] & bits == bits) continue;
                     inc.footprints[reader] |= bits;
@@ -796,7 +817,7 @@ pub const Pass = struct {
                 self.stats.unvisited += 1;
                 object.thunk.rearmQuiescent(saved.target);
                 saved.valid = false;
-                inc.edge_refs[id] = .{};
+                inc.clearEdges(self.engine.allocator, id);
             }
             inc.clearAllSettled();
         }
@@ -814,7 +835,7 @@ pub const Pass = struct {
             self.stats.unvisited += 1;
             object.thunk.rearmQuiescent(saved.target);
             saved.valid = false;
-            inc.edge_refs[id] = .{};
+            inc.clearEdges(self.engine.allocator, id);
         }
         self.stats.updated = inc.updates.load(.monotonic);
         const imports = &self.engine.sources.imports;
@@ -1517,4 +1538,40 @@ fn positionsOf(heap: *ObjectHeap, id: types.ObjectId) []const heap_mod.AttrPosEn
         else => return &.{},
     };
     return heap.attrPositionsEntries(attrs.positions);
+}
+
+test "raiseReaders handles diamond DAGs without false cycles and still detects real cycles" {
+    const a = std.testing.allocator;
+    var ev = try Engine.init(a, .{ .worker_count = 0 });
+    defer ev.deinit();
+    try ev.enableIncremental();
+    const inc = ev.heap.incremental.?;
+
+    // Diamond DAG: 0 -> 1, 0 -> 2, and 2 -> 1 (sibling 1 pushed before 2, so 2
+    // expands while 1 is still waiting on the stack). Must raise 1 above 2
+    // without setting `level_order_broken`.
+    var e1 = [_]inc_rt.Edge{ inc_rt.thunkEdge(0, 0), inc_rt.thunkEdge(2, 0) };
+    var e2 = [_]inc_rt.Edge{inc_rt.thunkEdge(0, 0)};
+    try inc.setEdges(a, 1, &e1, null);
+    try inc.setEdges(a, 2, &e2, null);
+    inc.levels[0] = 5;
+    inc.levels[1] = 2;
+    inc.levels[2] = 2;
+    var entry_dirty: [0]bool = .{};
+    try inc.prepareReverse(a, 4, &.{}, &entry_dirty, 0, 0);
+
+    var pass: Pass = .{ .engine = &ev };
+    defer pass.deinit();
+    try pass.raiseReaders(0, 5);
+    try std.testing.expect(!pass.level_order_broken);
+    try std.testing.expect(inc.levels[2] > inc.levels[0]);
+    try std.testing.expect(inc.levels[1] > inc.levels[2]);
+
+    // Real cycle: 1 -> 2 and 2 -> 1 must set `level_order_broken` and terminate.
+    var e2_cyc = [_]inc_rt.Edge{ inc_rt.thunkEdge(0, 0), inc_rt.thunkEdge(1, 0) };
+    try inc.setEdges(a, 2, &e2_cyc, null);
+    try inc.prepareReverse(a, 4, &.{}, &entry_dirty, 0, 0);
+    inc.levels[0] = 20;
+    try pass.raiseReaders(0, 20);
+    try std.testing.expect(pass.level_order_broken);
 }

@@ -648,6 +648,9 @@ pub const Engine = struct {
     /// Retained `MAP_PRIVATE` mapping of a loaded heap image, unmapped LAST in
     /// `lifecycle.destroy` after every store and table borrowing from it is gone.
     image_mapping: ?[]align(std.heap.page_size_min) u8 = null,
+    /// Base image layout metadata captured at `load()` for incremental delta
+    /// saves (`eval/image.zig`). Owned by `Engine` and freed in `lifecycle.destroy`.
+    image_base: ?*image_mod.BaseLayout = null,
     /// The bootstrap boundary a loaded heap image was saved with; the GC
     /// policy pins only that prefix (see `installPolicy`).
     image_bootstrap_end: ?types.ObjectId = null,
@@ -3279,7 +3282,7 @@ pub const Engine = struct {
         // re-executions get back the previous revision's identical objects.
         const inc = self.heap.incremental.?;
         const gc_epoch = self.heap.collection.report.collections.load(.monotonic);
-        if (!inc.prepareMemoFast(self.heap.objectCount(), gc_epoch)) {
+        if (!inc.prepareMemoFast(self.allocator, self.heap.objectCount(), gc_epoch)) {
             var free = try self.heap.freeObjectBits(self.allocator);
             defer free.deinit(self.allocator);
             try inc.buildMemo(self.allocator, self.heap.objectCount(), gc_epoch, &free);

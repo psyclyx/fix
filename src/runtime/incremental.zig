@@ -261,8 +261,15 @@ pub const Tables = struct {
     /// no identity Nix can observe): signature -> object.
     strings: Index = .{},
     memo_built: bool = false,
+    /// When true (loaded from a base heap image), incremental memo/string
+    /// updates go into `delta_memo` / `delta_strings` instead of mutating
+    /// the `MAP_PRIVATE` base index tables (avoiding thousands of COW faults
+    /// and enabling compact delta saves).
+    memo_overlay_mode: bool = false,
     memo_gc_epoch: u64 = 0,
     memo_count: ObjectId = 0,
+    delta_memo: std.AutoHashMapUnmanaged(u64, ObjectId) = .empty,
+    delta_strings: std.AutoHashMapUnmanaged(u64, ObjectId) = .empty,
     /// Newly named/string object slots created since `memo`/`strings` were last
     /// refreshed (only recorded once `memo_built == true`). Applied in place
     /// when the next revision opens if no GC ran and load stays <= 70%.
@@ -275,6 +282,12 @@ pub const Tables = struct {
     base_reverse_valid: bool = false,
     base_reverse_gc_epoch: u64 = 0,
     base_reverse_thunks: u32 = 0,
+    base_reverse_entries: u32 = 0,
+    /// Base reader keys (`< base_reverse.thunks` / `< base_reverse.entries`)
+    /// whose edge lists have been replaced or cleared since `base_reverse` was
+    /// built. Callers iterating `base_reverse` skip these keys because their
+    /// current edges live exclusively in `delta_readers`.
+    stale_base_readers: std.AutoHashMapUnmanaged(u32, void) = .empty,
     dirty_edge_thunks: std.ArrayListUnmanaged(ObjectId) = .empty,
     dirty_edges_mu: @import("base").sync.SpinMutex = .{},
     dirty_edge_overflow: bool = false,
@@ -432,6 +445,7 @@ pub const Tables = struct {
     }
 
     const max_pending_memo_ids: usize = 250_000;
+    const max_delta_memo_entries: usize = 250_000;
     const max_delta_dirty_thunks: usize = 250_000;
     const max_delta_edges: usize = 250_000;
 
@@ -456,6 +470,11 @@ pub const Tables = struct {
         if (!self.memo_active or name == 0) return null;
         if (self.in_place.load(.acquire)) {
             if (self.rev_memo.get(name)) |id| {
+                if (self.names[id] == name) return id;
+            }
+        }
+        if (self.delta_memo.count() != 0) {
+            if (self.delta_memo.get(name)) |id| {
                 if (self.names[id] == name) return id;
             }
         }
@@ -494,6 +513,9 @@ pub const Tables = struct {
         if (self.in_place.load(.acquire)) {
             if (self.rev_memo.get(name) == id) return true;
         }
+        if (self.delta_memo.count() != 0) {
+            if (self.delta_memo.get(name)) |did| return did == id;
+        }
         return self.memo.get(name, self.names) == id;
     }
 
@@ -503,6 +525,13 @@ pub const Tables = struct {
         if (self.in_place.load(.acquire)) {
             if (self.rev_memo.get(name)) |id| {
                 if (self.names[id] == name and self.sigs[id] == sig) return id;
+            }
+        }
+        if (self.delta_memo.count() != 0) {
+            if (self.delta_memo.get(name)) |id| {
+                if (self.names[id] == name) {
+                    return if (self.sigs[id] == sig) id else null;
+                }
             }
         }
         const id = self.memo.get(name, self.names) orelse return null;
@@ -518,12 +547,47 @@ pub const Tables = struct {
                 if (self.names[id] == 0 and self.sigs[id] == sig) return id;
             }
         }
+        if (self.delta_strings.count() != 0) {
+            if (self.delta_strings.get(sig)) |id| {
+                if (self.names[id] == 0 and self.sigs[id] == sig) return id;
+            }
+        }
         const id = self.strings.get(sig, self.sigs) orelse return null;
         if (self.names[id] != 0) return null;
         return id;
     }
 
-    fn applyPendingMemo(self: *Tables, count: ObjectId, gc_collections: u64) bool {
+    fn applyPendingToOverlay(self: *Tables, allocator: std.mem.Allocator, count: ObjectId, gc_collections: u64) bool {
+        if (!self.memo_built or gc_collections != self.memo_gc_epoch or self.pending_memo_overflow) return false;
+        var added_named: usize = 0;
+        var added_strings: usize = 0;
+        for (self.pending_memo_ids.items) |id| {
+            if (id >= count or self.sigs[id] == 0) continue;
+            if (self.names[id] != 0) added_named += 1 else added_strings += 1;
+        }
+        if (self.delta_memo.count() + self.delta_strings.count() + added_named + added_strings > max_delta_memo_entries)
+            return false;
+        if (added_named != 0) {
+            self.delta_memo.ensureUnusedCapacity(allocator, @intCast(added_named)) catch return false;
+        }
+        if (added_strings != 0) {
+            self.delta_strings.ensureUnusedCapacity(allocator, @intCast(added_strings)) catch return false;
+        }
+        for (self.pending_memo_ids.items) |id| {
+            if (id >= count or self.sigs[id] == 0) continue;
+            if (self.names[id] != 0) {
+                self.delta_memo.putAssumeCapacity(self.names[id], id);
+            } else {
+                self.delta_strings.putAssumeCapacity(self.sigs[id], id);
+            }
+        }
+        self.pending_memo_ids.clearRetainingCapacity();
+        self.memo_count = count;
+        return true;
+    }
+
+    fn applyPendingMemo(self: *Tables, allocator: std.mem.Allocator, count: ObjectId, gc_collections: u64) bool {
+        if (self.memo_overlay_mode) return self.applyPendingToOverlay(allocator, count, gc_collections);
         if (!self.memo_built or gc_collections != self.memo_gc_epoch or self.pending_memo_overflow) return false;
         var added_named: usize = 0;
         var added_strings: usize = 0;
@@ -548,21 +612,66 @@ pub const Tables = struct {
         return true;
     }
 
-    /// Bring persisted `memo` and `strings` up to date for saving an image
-    /// when no GC ran since the table was built/loaded and all newly created
-    /// objects fit under the 70% load cap. Avoids rebuilding the full index
-    /// and preserves `upsert` (latest-id) semantics across revisions.
+    /// Flush newly created objects into `delta_memo` / `delta_strings` without
+    /// mutating the `MAP_PRIVATE` base index tables (used by delta image saves).
+    pub fn flushDeltaMemoForSave(self: *Tables, allocator: std.mem.Allocator, count: ObjectId, gc_collections: u64) bool {
+        return self.applyPendingToOverlay(allocator, count, gc_collections);
+    }
+
+    /// Bring persisted `memo` and `strings` up to date for a full base image
+    /// save when no GC ran since the table was built/loaded and all overlay +
+    /// newly created objects fit under the 70% load cap. Avoids rebuilding the
+    /// full index and preserves `upsert` (latest-id) semantics across revisions.
     pub fn syncMemoForSave(self: *Tables, count: ObjectId, gc_collections: u64) bool {
-        return self.applyPendingMemo(count, gc_collections);
+        if (!self.memo_built or gc_collections != self.memo_gc_epoch or self.pending_memo_overflow) return false;
+        var added_named: usize = self.delta_memo.count();
+        var added_strings: usize = self.delta_strings.count();
+        for (self.pending_memo_ids.items) |id| {
+            if (id >= count or self.sigs[id] == 0) continue;
+            if (self.names[id] != 0) added_named += 1 else added_strings += 1;
+        }
+        const memo_fits = added_named == 0 or (self.memo.slots.len != 0 and (self.memo.count + added_named) * 10 <= self.memo.slots.len * 7);
+        const strings_fits = added_strings == 0 or (self.strings.slots.len != 0 and (self.strings.count + added_strings) * 10 <= self.strings.slots.len * 7);
+        if (!memo_fits or !strings_fits) return false;
+
+        if (self.delta_memo.count() != 0) {
+            var it = self.delta_memo.iterator();
+            while (it.next()) |kv| {
+                const id = kv.value_ptr.*;
+                if (id >= count or self.sigs[id] == 0 or self.names[id] != kv.key_ptr.*) continue;
+                if (self.memo.upsert(kv.key_ptr.*, id, self.names)) self.memo.count += 1;
+            }
+            self.delta_memo.clearRetainingCapacity();
+        }
+        if (self.delta_strings.count() != 0) {
+            var it = self.delta_strings.iterator();
+            while (it.next()) |kv| {
+                const id = kv.value_ptr.*;
+                if (id >= count or self.names[id] != 0 or self.sigs[id] != kv.key_ptr.*) continue;
+                if (self.strings.upsert(kv.key_ptr.*, id, self.sigs)) self.strings.count += 1;
+            }
+            self.delta_strings.clearRetainingCapacity();
+        }
+        for (self.pending_memo_ids.items) |id| {
+            if (id >= count or self.sigs[id] == 0) continue;
+            if (self.names[id] != 0) {
+                if (self.memo.upsert(self.names[id], id, self.names)) self.memo.count += 1;
+            } else {
+                if (self.strings.upsert(self.sigs[id], id, self.sigs)) self.strings.count += 1;
+            }
+        }
+        self.pending_memo_ids.clearRetainingCapacity();
+        self.memo_count = count;
+        return true;
     }
 
     /// Fast path for opening a revision's memo index without computing
     /// `freeObjectBits` or scanning the heap: valid whenever `memo` is already
     /// built (from a previous revision or a loaded image), no GC ran since, and
-    /// all objects created since fit under the 70% load cap. Returns false if
-    /// the caller should compute `freeObjectBits` and call `buildMemo`.
-    pub fn prepareMemoFast(self: *Tables, count: ObjectId, gc_collections: u64) bool {
-        if (!self.applyPendingMemo(count, gc_collections)) return false;
+    /// all objects created since fit under the cap. Returns false if the caller
+    /// should compute `freeObjectBits` and call `buildMemo`.
+    pub fn prepareMemoFast(self: *Tables, allocator: std.mem.Allocator, count: ObjectId, gc_collections: u64) bool {
+        if (!self.applyPendingMemo(allocator, count, gc_collections)) return false;
         self.memo_active = true;
         self.reused.store(0, .monotonic);
         self.updates.store(0, .monotonic);
@@ -576,13 +685,15 @@ pub const Tables = struct {
     /// Index the live objects in `[0, count)` for this revision's reuse
     /// (in parallel: the heap has millions of named objects).
     pub fn buildMemo(self: *Tables, allocator: std.mem.Allocator, count: ObjectId, gc_collections: u64, free: *const std.DynamicBitSetUnmanaged) !void {
-        _ = allocator;
         self.memo.deinit();
         self.strings.deinit();
+        self.delta_memo.clearAndFree(allocator);
+        self.delta_strings.clearAndFree(allocator);
         const built = try buildIndexes(self.names[0..count], self.sigs[0..count], free);
         self.memo = built.memo;
         self.strings = built.strings;
         self.memo_built = true;
+        self.memo_overlay_mode = false;
         self.memo_gc_epoch = gc_collections;
         self.memo_count = count;
         self.pending_memo_ids.clearRetainingCapacity();
@@ -617,7 +728,10 @@ pub const Tables = struct {
         self.deactivateMemo(allocator);
         self.memo.deinit();
         self.strings.deinit();
+        self.delta_memo.clearAndFree(allocator);
+        self.delta_strings.clearAndFree(allocator);
         self.memo_built = false;
+        self.memo_overlay_mode = false;
         self.memo_count = 0;
         self.pending_memo_ids.clearAndFree(allocator);
         self.pending_memo_overflow = false;
@@ -628,6 +742,150 @@ pub const Tables = struct {
         while (it.next()) |list| list.deinit(allocator);
         self.delta_readers.clearRetainingCapacity();
         self.delta_edge_count = 0;
+    }
+
+    /// Sort and deduplicate every target's reader list in `delta_readers` so
+    /// repeated edits to the same computations do not grow `delta_readers`.
+    pub fn dedupDeltaReaders(self: *Tables) void {
+        var total: usize = 0;
+        var it = self.delta_readers.valueIterator();
+        while (it.next()) |list| {
+            const items = list.items;
+            if (items.len > 1) {
+                std.mem.sortUnstable(Logged, items, {}, struct {
+                    fn lessThan(_: void, a: Logged, b: Logged) bool {
+                        return if (a.id != b.id) a.id < b.id else a.gen < b.gen;
+                    }
+                }.lessThan);
+                var w: usize = 1;
+                for (items[1..]) |item| {
+                    const prev = items[w - 1];
+                    if (item.id != prev.id or item.gen != prev.gen) {
+                        items[w] = item;
+                        w += 1;
+                    }
+                }
+                list.shrinkRetainingCapacity(w);
+            }
+            total += list.items.len;
+        }
+        self.delta_edge_count = total;
+    }
+
+    /// Exact incremental maintenance of `stale_base_readers` + `delta_readers`
+    /// over an immutable `base_reverse`: every modified base reader is added to
+    /// `stale_base_readers` (so its superseded edges in `base_reverse` are
+    /// ignored), and whenever any reader already represented in `delta_readers`
+    /// changes again, `delta_readers` is rebuilt cleanly from only
+    /// `stale_base_readers` plus post-base thunks/entries (typically < 1 ms).
+    /// This guarantees `(base_reverse \ stale_base_readers) U delta_readers`
+    /// matches a full `Reverse.build()` edge-for-edge with zero stale edges or
+    /// phantom cycles.
+    fn syncDeltaReverse(
+        self: *Tables,
+        allocator: std.mem.Allocator,
+        thunks: u32,
+        entry_edges: []const []const Edge,
+        entry_dirty: []bool,
+        inputs: u32,
+        dedup: bool,
+    ) !bool {
+        const entries_count: u32 = @intCast(entry_edges.len);
+        const old_thunks = self.base_reverse_thunks;
+        const old_entries = self.base_reverse_entries;
+        var needs_rebuild = false;
+
+        for (self.dirty_edge_thunks.items) |id| {
+            if (id >= thunks) continue;
+            if (id < self.base_reverse.thunks) {
+                const gop = try self.stale_base_readers.getOrPut(allocator, thunkReaderKey(id));
+                if (gop.found_existing) needs_rebuild = true;
+            } else if (id < old_thunks) {
+                needs_rebuild = true;
+            }
+        }
+        for (entry_dirty, 0..) |dirty, e| {
+            if (!dirty) continue;
+            if (e < self.base_reverse.entries) {
+                const gop = try self.stale_base_readers.getOrPut(allocator, entryReaderKey(@intCast(e)));
+                if (gop.found_existing) needs_rebuild = true;
+            } else if (e < old_entries) {
+                needs_rebuild = true;
+            }
+        }
+        if (self.stale_base_readers.count() > max_delta_dirty_thunks) return false;
+
+        if (needs_rebuild) {
+            self.clearDeltaReaders(allocator);
+            var it = self.stale_base_readers.keyIterator();
+            while (it.next()) |key_ptr| {
+                const key = key_ptr.*;
+                if (isEntryKey(key)) {
+                    const e = entryIndex(key);
+                    if (e < entries_count and entry_edges[e].len != 0) {
+                        try self.addDeltaEdges(allocator, key, 0, entry_edges[e], thunks, entries_count, inputs);
+                    }
+                } else if (key < thunks) {
+                    const edges = self.edgesOf(key);
+                    if (edges.len != 0) {
+                        try self.addDeltaEdges(allocator, key, @intCast(self.gens[key] & edge_gen_mask), edges, thunks, entries_count, inputs);
+                    }
+                }
+            }
+            var id = self.base_reverse.thunks;
+            while (id < thunks) : (id += 1) {
+                const edges = self.edgesOf(id);
+                if (edges.len == 0) continue;
+                try self.addDeltaEdges(allocator, thunkReaderKey(id), @intCast(self.gens[id] & edge_gen_mask), edges, thunks, entries_count, inputs);
+            }
+            var e = self.base_reverse.entries;
+            while (e < entries_count) : (e += 1) {
+                const edges = entry_edges[e];
+                if (edges.len == 0) continue;
+                try self.addDeltaEdges(allocator, entryReaderKey(e), 0, edges, thunks, entries_count, inputs);
+            }
+        } else {
+            for (self.dirty_edge_thunks.items) |id| {
+                if (id >= thunks) continue;
+                const edges = self.edgesOf(id);
+                if (edges.len == 0) continue;
+                try self.addDeltaEdges(allocator, thunkReaderKey(id), @intCast(self.gens[id] & edge_gen_mask), edges, thunks, entries_count, inputs);
+            }
+            var id = old_thunks;
+            while (id < thunks) : (id += 1) {
+                const edges = self.edgesOf(id);
+                if (edges.len == 0) continue;
+                try self.addDeltaEdges(allocator, thunkReaderKey(id), @intCast(self.gens[id] & edge_gen_mask), edges, thunks, entries_count, inputs);
+            }
+            for (entry_edges, entry_dirty, 0..) |edges, dirty, e| {
+                if (!dirty and e < old_entries) continue;
+                if (edges.len == 0) continue;
+                try self.addDeltaEdges(allocator, entryReaderKey(@intCast(e)), 0, edges, thunks, entries_count, inputs);
+            }
+        }
+
+        self.dirty_edge_thunks.clearRetainingCapacity();
+        @memset(entry_dirty, false);
+        self.base_reverse_thunks = thunks;
+        self.base_reverse_entries = entries_count;
+        if (dedup or self.delta_edge_count > max_delta_edges) self.dedupDeltaReaders();
+        return self.delta_edge_count <= max_delta_edges;
+    }
+
+    /// Flush dirty/new edges into `stale_base_readers` + `delta_readers` for a
+    /// delta image save and deduplicate. Returns false if compaction is needed.
+    pub fn flushDeltaReverseForSave(
+        self: *Tables,
+        allocator: std.mem.Allocator,
+        thunks: u32,
+        entry_edges: []const []const Edge,
+        entry_dirty: []bool,
+        inputs: u32,
+        gc_collections: u64,
+    ) !bool {
+        if (!self.base_reverse_valid or gc_collections != self.base_reverse_gc_epoch or self.dirty_edge_overflow)
+            return false;
+        return self.syncDeltaReverse(allocator, thunks, entry_edges, entry_dirty, inputs, true);
     }
 
     fn addDeltaEdges(self: *Tables, allocator: std.mem.Allocator, reader_key: u32, reader_gen: u32, edges: []const Edge, thunks_count: u32, entries_count: u32, inputs_count: u32) !void {
@@ -653,10 +911,11 @@ pub const Tables = struct {
         }
     }
 
-    /// Ensure `base_reverse` + `delta_readers` cover all edges of `[0, thunks)`,
-    /// `entry_edges`, and `[0, inputs)`. Updates incrementally when `base_reverse`
-    /// is valid, no GC ran since, and the delta has not grown past the compaction
-    /// threshold; otherwise runs a full parallel `Reverse.build`.
+    /// Ensure `(base_reverse \ stale_base_readers) U delta_readers` covers all
+    /// edges of `[0, thunks)`, `entry_edges`, and `[0, inputs)` with zero stale
+    /// edges. Updates incrementally when `base_reverse` is valid, no GC ran
+    /// since, and the delta has not grown past the compaction threshold;
+    /// otherwise runs a full parallel `Reverse.build`.
     pub fn prepareReverse(
         self: *Tables,
         allocator: std.mem.Allocator,
@@ -666,32 +925,11 @@ pub const Tables = struct {
         inputs: u32,
         gc_collections: u64,
     ) !void {
-        const entries_count: u32 = @intCast(entry_edges.len);
         if (self.base_reverse_valid and gc_collections == self.base_reverse_gc_epoch and !self.dirty_edge_overflow and self.delta_edge_count <= max_delta_edges) {
-            const old_thunks = self.base_reverse_thunks;
-            for (self.dirty_edge_thunks.items) |id| {
-                if (id >= thunks) continue;
-                const edges = self.edgesOf(id);
-                if (edges.len == 0) continue;
-                try self.addDeltaEdges(allocator, thunkReaderKey(id), @intCast(self.gens[id] & edge_gen_mask), edges, thunks, entries_count, inputs);
-            }
-            self.dirty_edge_thunks.clearRetainingCapacity();
-            var id = old_thunks;
-            while (id < thunks) : (id += 1) {
-                const edges = self.edgesOf(id);
-                if (edges.len == 0) continue;
-                try self.addDeltaEdges(allocator, thunkReaderKey(id), @intCast(self.gens[id] & edge_gen_mask), edges, thunks, entries_count, inputs);
-            }
-            for (entry_edges, entry_dirty, 0..) |edges, *dirty, e| {
-                if (!dirty.*) continue;
-                dirty.* = false;
-                if (edges.len == 0) continue;
-                try self.addDeltaEdges(allocator, entryReaderKey(@intCast(e)), 0, edges, thunks, entries_count, inputs);
-            }
-            self.base_reverse_thunks = thunks;
-            if (self.delta_edge_count <= max_delta_edges) return;
+            if (try self.syncDeltaReverse(allocator, thunks, entry_edges, entry_dirty, inputs, false)) return;
         }
         self.base_reverse.deinit(allocator);
+        self.stale_base_readers.clearRetainingCapacity();
         self.clearDeltaReaders(allocator);
         self.dirty_edge_thunks.clearRetainingCapacity();
         self.dirty_edge_overflow = false;
@@ -699,7 +937,12 @@ pub const Tables = struct {
         self.base_reverse_valid = true;
         self.base_reverse_gc_epoch = gc_collections;
         self.base_reverse_thunks = thunks;
+        self.base_reverse_entries = @intCast(entry_edges.len);
         @memset(entry_dirty, false);
+    }
+
+    pub inline fn isBaseReaderStale(self: *const Tables, reader_key: u32) bool {
+        return self.stale_base_readers.count() != 0 and self.stale_base_readers.contains(reader_key);
     }
 
     pub inline fn deltaReadersOfKey(self: *const Tables, key: u32) []const Logged {
@@ -726,8 +969,11 @@ pub const Tables = struct {
         self.updated_log.deinit(allocator);
         self.memo.deinit();
         self.strings.deinit();
+        self.delta_memo.deinit(allocator);
+        self.delta_strings.deinit(allocator);
         self.pending_memo_ids.deinit(allocator);
         self.base_reverse.deinit(allocator);
+        self.stale_base_readers.deinit(allocator);
         self.dirty_edge_thunks.deinit(allocator);
         self.clearDeltaReaders(allocator);
         self.delta_readers.deinit(allocator);
@@ -739,22 +985,7 @@ pub const Tables = struct {
         self.* = undefined;
     }
 
-    /// Record `edges` as thunk `id`'s dependencies (replacing earlier ones).
-    /// `tlab` is the publishing worker's own edge buffer (lock-free); null
-    /// reserves under the store's lock.
-    pub fn setEdges(self: *Tables, allocator: std.mem.Allocator, id: ObjectId, edges_in: []Edge, tlab: ?*EdgeStore.Tlab) !void {
-        const edges = dedupConsecutive(edges_in);
-        if (edges.len == 0) {
-            self.edge_refs[id] = .{};
-            return;
-        }
-        const range = if (tlab) |t| try self.edges.reserveLocal(allocator, t, @intCast(edges.len)) else blk: {
-            self.edges_mu.lock();
-            defer self.edges_mu.unlock();
-            break :blk try self.edges.reserve(allocator, @intCast(edges.len));
-        };
-        @memcpy(self.edges.sliceMut(range), edges);
-        self.edge_refs[id] = .{ .start = EdgeStore.globalIdOf(range.segment, range.offset), .len = range.len };
+    fn recordDirtyEdgeThunk(self: *Tables, allocator: std.mem.Allocator, id: ObjectId) void {
         if (self.base_reverse_valid and id < self.base_reverse_thunks and !self.dirty_edge_overflow) {
             self.dirty_edges_mu.lock();
             defer self.dirty_edges_mu.unlock();
@@ -770,6 +1001,33 @@ pub const Tables = struct {
                 }
             }
         }
+    }
+
+    /// Clear thunk `id`'s recorded dependency edges and mark it dirty for
+    /// incremental reverse-graph maintenance.
+    pub fn clearEdges(self: *Tables, allocator: std.mem.Allocator, id: ObjectId) void {
+        if (self.edge_refs[id].len == 0) return;
+        self.edge_refs[id] = .{};
+        self.recordDirtyEdgeThunk(allocator, id);
+    }
+
+    /// Record `edges` as thunk `id`'s dependencies (replacing earlier ones).
+    /// `tlab` is the publishing worker's own edge buffer (lock-free); null
+    /// reserves under the store's lock.
+    pub fn setEdges(self: *Tables, allocator: std.mem.Allocator, id: ObjectId, edges_in: []Edge, tlab: ?*EdgeStore.Tlab) !void {
+        const edges = dedupConsecutive(edges_in);
+        if (edges.len == 0) {
+            self.clearEdges(allocator, id);
+            return;
+        }
+        const range = if (tlab) |t| try self.edges.reserveLocal(allocator, t, @intCast(edges.len)) else blk: {
+            self.edges_mu.lock();
+            defer self.edges_mu.unlock();
+            break :blk try self.edges.reserve(allocator, @intCast(edges.len));
+        };
+        @memcpy(self.edges.sliceMut(range), edges);
+        self.edge_refs[id] = .{ .start = EdgeStore.globalIdOf(range.segment, range.offset), .len = range.len };
+        self.recordDirtyEdgeThunk(allocator, id);
     }
 
     /// Thunk `id`'s recorded dependency edges.
@@ -1303,14 +1561,31 @@ test "reverse fixed keys and incremental delta maintenance" {
     try std.testing.expectEqualSlices(u32, &.{entryReaderKey(0)}, t.base_reverse.readersOfThunk(2));
     try std.testing.expect(!entry_dirty[0]);
 
-    // Update existing thunk 2 and add brand-new thunk 3 reading new input 1 (no GC).
+    // Update existing thunk 2 (superseding its base edge thunk 1 -> 2) and add
+    // brand-new thunk 3 reading new input 1 (no GC).
     var e2_new = [_]Edge{ inputEdge(1), thunkEdge(1, 0) };
     try t.setEdges(a, 2, &e2_new, null);
     var e3 = [_]Edge{ importEdge(0), inputEdge(1) };
     try t.setEdges(a, 3, &e3, null);
     try t.prepareReverse(a, 4, &entry_edges, &entry_dirty, 2, 0);
 
+    try std.testing.expect(t.isBaseReaderStale(thunkReaderKey(2)));
+    try std.testing.expect(!t.isBaseReaderStale(thunkReaderKey(1)));
     try std.testing.expectEqual(@as(usize, 2), t.deltaReadersOfInput(1).len);
     try std.testing.expectEqual(@as(usize, 1), t.deltaReadersOfKey(entryReaderKey(0)).len);
     try std.testing.expectEqual(@as(ObjectId, 3), t.deltaReadersOfKey(entryReaderKey(0))[0].id);
+
+    // Re-updating thunk 2 so it no longer reads thunk 1 (and thunk 1 now reads
+    // thunk 2) must drop the old delta edge 1 -> 2 and leave zero phantom cycle.
+    var e2_only_in1 = [_]Edge{inputEdge(1)};
+    try t.setEdges(a, 2, &e2_only_in1, null);
+    var e1_reads_2 = [_]Edge{ thunkEdge(2, 0), inputEdge(0) };
+    try t.setEdges(a, 1, &e1_reads_2, null);
+    try t.prepareReverse(a, 4, &entry_edges, &entry_dirty, 2, 0);
+
+    try std.testing.expect(t.isBaseReaderStale(thunkReaderKey(1)));
+    try std.testing.expect(t.isBaseReaderStale(thunkReaderKey(2)));
+    try std.testing.expectEqual(@as(usize, 0), t.deltaReadersOfKey(thunkReaderKey(1)).len);
+    try std.testing.expectEqual(@as(usize, 1), t.deltaReadersOfKey(thunkReaderKey(2)).len);
+    try std.testing.expectEqual(@as(ObjectId, 1), t.deltaReadersOfKey(thunkReaderKey(2))[0].id);
 }

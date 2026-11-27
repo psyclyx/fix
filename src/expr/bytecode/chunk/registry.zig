@@ -705,6 +705,65 @@ pub const ChunkRegistry = struct {
         };
     }
 
+    /// Decode a persisted `ChunkRecord` into an owned `Chunk` whose non-empty
+    /// slices are freshly allocated in `allocator` (matching `Chunk.deinit`).
+    pub fn decodeRecordOwned(allocator: std.mem.Allocator, rec: *const ChunkRecord, blob: []const u8) !Chunk {
+        const view = try decodeRecord(rec, blob);
+        const dupSlice = struct {
+            fn f(comptime T: type, a: std.mem.Allocator, src: []const T) ![]T {
+                return if (src.len == 0) &.{} else try a.dupe(T, src);
+            }
+        }.f;
+        const code = try dupSlice(u8, allocator, view.code);
+        errdefer allocator.free(code);
+        const constants = try dupSlice(Value, allocator, view.constants);
+        errdefer allocator.free(constants);
+        const function_args = try dupSlice(@import("runtime").heap.AttrEntry, allocator, view.function_args);
+        errdefer allocator.free(function_args);
+        const function_arg_pos = try dupSlice(@import("runtime").heap.AttrPosEntry, allocator, view.function_arg_pos);
+        errdefer allocator.free(function_arg_pos);
+        const attr_pos = try dupSlice(@import("runtime").heap.AttrPosEntry, allocator, view.attr_pos);
+        errdefer allocator.free(attr_pos);
+        const attr_names = try dupSlice(types.InternId, allocator, view.attr_names);
+        errdefer allocator.free(attr_names);
+        const capture_bytes = try dupSlice(u8, allocator, view.capture_bytes);
+        errdefer allocator.free(capture_bytes);
+        const source_map = try dupSlice(Chunk.SourceMapEntry, allocator, view.source_map);
+        return .{
+            .code = code,
+            .constants = constants,
+            .local_count = view.local_count,
+            .arity = view.arity,
+            .strict_params = view.strict_params,
+            .scheduling = view.scheduling,
+            .function_args = function_args,
+            .function_arg_pos = function_arg_pos,
+            .attr_pos = attr_pos,
+            .attr_names = attr_names,
+            .capture_bytes = capture_bytes,
+            .source_map = source_map,
+            .body_span = view.body_span,
+            .lambda_pattern = view.lambda_pattern,
+        };
+    }
+
+    /// Append a delta-loaded owned chunk at the exact next `ChunkId` and index
+    /// it in `dedup_shards` so subsequent compilations deduplicate against it.
+    pub fn registerDeltaChunk(self: *ChunkRegistry, chunk: Chunk, name: name_tree_mod.NameId) !ChunkId {
+        const h = contentHash(&chunk);
+        const new_candidate = try self.allocator.create(DedupCandidate);
+        errdefer self.allocator.destroy(new_candidate);
+        const id = try self.registerNamed(chunk, name);
+        const shard = &self.dedup_shards[@as(usize, @intCast(h >> 58))];
+        if (!self.solo) shard.mu.lock();
+        defer if (!self.solo) shard.mu.unlock();
+        const gop = try shard.map.getOrPut(self.allocator, h);
+        if (!gop.found_existing) gop.value_ptr.* = null;
+        new_candidate.* = .{ .id = id, .next = gop.value_ptr.* };
+        gop.value_ptr.* = new_candidate;
+        return id;
+    }
+
     /// Encode `chunk` and its `name` into a `ChunkRecord` whose slice offsets
     /// have already been placed in `blob`.
     pub fn encodeRecord(

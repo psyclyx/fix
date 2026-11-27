@@ -86,6 +86,10 @@ fn destroy(engine: anytype) void {
     engine.registry.deinit();
     engine.intern.deinit();
     engine.builtins_value = null;
+    if (engine.image_base) |base| {
+        engine.allocator.destroy(base);
+        engine.image_base = null;
+    }
     // Unmap the retained heap-image file mapping LAST, after heap, deferred,
     // chunk registry, and intern table have released every slice borrowing it.
     if (engine.image_mapping) |mapping| {

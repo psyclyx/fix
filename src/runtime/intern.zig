@@ -352,6 +352,55 @@ pub const InternTable = struct {
         self.* = next;
     }
 
+    /// Collect every intern id inserted into the live shards since `restoreMapped`
+    /// (for delta image saves). Table must be quiescent.
+    pub fn collectDeltaIds(self: *const InternTable, allocator: std.mem.Allocator) ![]InternId {
+        var total: usize = 0;
+        for (&self.shards) |*shard| total += shard.lookup.count();
+        const out = try allocator.alloc(InternId, total);
+        var at: usize = 0;
+        for (&self.shards) |*shard| {
+            var it = shard.lookup.keyIterator();
+            while (it.next()) |id| {
+                out[at] = id.*;
+                at += 1;
+            }
+        }
+        return out;
+    }
+
+    /// Replay delta interned strings on top of a `restoreMapped` base table:
+    /// expands `entries` to `entries_count`, appends each string into `data`,
+    /// writes `entries[id]`, and indexes `id` in its shard lookup map.
+    pub fn applyDelta(
+        self: *InternTable,
+        entries_count: u32,
+        ids: []const InternId,
+        texts: []const []const u8,
+    ) !void {
+        if (ids.len != texts.len) return error.InvalidInternImage;
+        if (entries_count < self.entries.count()) return error.InvalidInternImage;
+        if (entries_count > self.entries.count()) {
+            try self.entries.ensureCountForDelta(self.allocator, entries_count);
+        }
+        const ctx = IdContext{ .table = self };
+        for (ids, texts) |id, text| {
+            if (id == 0 or id >= entries_count) return error.InvalidInternImage;
+            if (text.len > 0) {
+                const data_range = try self.data.reserve(self.allocator, @intCast(text.len));
+                @memcpy(self.data.sliceMut(data_range), text);
+                self.entries.getMut(id).* = .{ .segment = data_range.segment, .offset = data_range.offset, .len = data_range.len };
+            } else {
+                self.entries.getMut(id).* = .{ .segment = 0, .offset = 0, .len = 0 };
+            }
+            const h = hashString(text);
+            const shard = &self.shards[h & shard_mask];
+            const adapter = StringAdapter{ .table = self, .precomputed_hash = h };
+            const gop = try shard.lookup.getOrPutContextAdapted(self.allocator, text, adapter, ctx);
+            if (!gop.found_existing) gop.key_ptr.* = id;
+        }
+    }
+
     inline fn baseLookup(self: *const InternTable, h: u64, s: []const u8) ?InternId {
         if (self.base_lookup.len == 0) return null;
         const tag: u32 = @truncate(h >> 32);

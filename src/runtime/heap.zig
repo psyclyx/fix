@@ -2619,6 +2619,18 @@ pub const ObjectHeap = struct {
         try self.objects.mapFromFile(fd, file_offset, file_len, n);
     }
 
+    pub fn objectsRawBytesMut(self: *ObjectHeap, byte_len: usize) []align(std.heap.page_size_min) u8 {
+        return self.objects.rawBytesMut(byte_len);
+    }
+
+    pub fn setObjectCountForDelta(self: *ObjectHeap, n: u32) !void {
+        try self.objects.setLoadedCount(n);
+    }
+
+    pub fn zeroObjectSlot(self: *ObjectHeap, id: ObjectId) void {
+        @memset(std.mem.asBytes(self.objects.getMut(id)), 0);
+    }
+
     pub inline fn valueSlice(self: *const ObjectHeap, range: ValueRange) []const Value {
         return self.values.slice(range);
     }

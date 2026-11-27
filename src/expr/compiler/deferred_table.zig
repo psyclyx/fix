@@ -16,7 +16,7 @@
 const std = @import("std");
 const ast = @import("syntax").ast;
 const types = @import("runtime").types;
-const Capture = @import("types.zig").Capture;
+pub const Capture = @import("types.zig").Capture;
 const segments = @import("base").segments;
 const sync = @import("base").sync;
 const diagnostic = @import("syntax").diagnostic;
@@ -143,7 +143,7 @@ pub const Table = struct {
     };
 
     pub const ImageDeferred = struct {
-        records: []const DeferredRecord = &.{},
+        records: []DeferredRecord = &.{},
         sources_meta: []const Span32 = &.{},
         sources_blob: []const u8 = &.{},
         paths_meta: []const Span32 = &.{},
@@ -182,6 +182,12 @@ pub const Table = struct {
     /// Owned base/source path strings, deduped by content: all entries of
     /// one file share the same two paths, so dupe each once, not per entry.
     paths: std.StringHashMapUnmanaged(void) = .empty,
+    /// Owned synthetic `.elided` AST nodes for delta-loaded deferred entries
+    /// (freed at `deinit`).
+    delta_nodes: std.ArrayListUnmanaged(*ast.Node) = .empty,
+    /// Base image deferred ids whose `compiled` chunk id was patched by a
+    /// delta load, so subsequent delta saves retain them even if unmaterialized.
+    compiled_base_patches: std.AutoHashMapUnmanaged(u32, u32) = .empty,
     shared_mu: sync.SpinMutex = .{},
 
     pub fn init(allocator: std.mem.Allocator) Table {
@@ -207,6 +213,9 @@ pub const Table = struct {
             self.allocator.destroy(self.entries.get(id).*);
         }
         self.entries.deinit(self.allocator);
+        for (self.delta_nodes.items) |n| self.allocator.destroy(n);
+        self.delta_nodes.deinit(self.allocator);
+        self.compiled_base_patches.deinit(self.allocator);
         for (self.scopes.items) |caps| {
             for (caps) |cap| self.allocator.free(cap.name);
             self.allocator.free(caps);
@@ -347,6 +356,51 @@ pub const Table = struct {
         self.image_count = @intCast(data.records.len);
         self.image_data = data;
         self.image_entries = ptr[0..data.records.len];
+    }
+
+    /// Apply a delta update to a base image deferred body whose `compiled`
+    /// chunk id was populated after the base image was saved.
+    pub fn patchImageCompiled(self: *Table, id: u32, compiled: u32) !void {
+        if (id >= self.image_count) return error.ImageCorrupt;
+        self.image_data.records[id].compiled = compiled;
+        try self.compiled_base_patches.put(self.allocator, id, compiled);
+        if (self.image_entries[id].load(.acquire)) |pair| {
+            pair.entry.compiled.store(compiled, .release);
+        }
+    }
+
+    /// Append a delta-restored `.elided` deferred body into `self.entries`,
+    /// owning the synthetic `ast.Node` inside `self.delta_nodes`.
+    pub fn registerDeltaElided(
+        self: *Table,
+        atom_offset: u32,
+        atom_len: u32,
+        scope: []const Capture,
+        with_count: u16,
+        source: []const u8,
+        base_path: ?[]const u8,
+        source_path: ?[]const u8,
+        source_file_id: ?u32,
+        compiled: u32,
+        name_id: u32,
+        policy: LanguagePolicy,
+    ) !u32 {
+        const node = try self.allocator.create(ast.Node);
+        errdefer self.allocator.destroy(node);
+        node.* = .{ .tag = .elided, .data = .{ .atom = .{ .offset = atom_offset, .len = atom_len } }, .span = null };
+        try self.delta_nodes.append(self.allocator, node);
+        return self.register(.{
+            .node = node,
+            .scope = scope,
+            .with_count = with_count,
+            .source = source,
+            .base_path = base_path,
+            .source_path = source_path,
+            .source_file_id = source_file_id,
+            .policy = policy,
+            .compiled = .init(compiled),
+            .name_id = name_id,
+        });
     }
 
     pub fn imageSpanSlice(meta: []const Span32, blob: []const u8, index: u32) ?[]const u8 {

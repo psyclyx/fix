@@ -85,7 +85,13 @@ pub const Registry = struct {
     pub fn resetEntry(self: *Registry, allocator: std.mem.Allocator, entry: *ImportEntry) void {
         _ = self;
         allocator.free(entry.edges);
-        entry.* = .{ .future = future_mod.Future.init(), .index = entry.index, .path = entry.path, .changed = entry.changed };
+        entry.* = .{
+            .future = future_mod.Future.init(),
+            .index = entry.index,
+            .path = entry.path,
+            .changed = entry.changed,
+            .edges_dirty = true,
+        };
     }
 
     pub fn entryAt(self: *Registry, index: u32) ?*ImportEntry {

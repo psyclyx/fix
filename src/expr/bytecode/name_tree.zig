@@ -61,6 +61,10 @@ pub const NameTree = struct {
         self.nodes.setLoadedCount(n);
     }
 
+    pub fn appendDeltaNodes(self: *NameTree, allocator: std.mem.Allocator, delta_nodes: []const Node) !void {
+        for (delta_nodes) |n| _ = try self.nodes.append(allocator, n);
+    }
+
     /// Intern a child name `parent`/`segment`. Returns its `NameId`.
     pub fn child(self: *NameTree, allocator: std.mem.Allocator, parent: NameId, segment: types.InternId, synthetic: bool) !NameId {
         const idx = try self.nodes.append(allocator, .{ .parent = parent, .segment = segment, .synthetic = synthetic });

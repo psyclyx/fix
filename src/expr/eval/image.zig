@@ -1,9 +1,13 @@
 //! Persistent zero-copy `MAP_PRIVATE` heap image for incremental evaluation
 //! across processes (docs/incremental.md).
 //!
-//! Format v12 lays every bulk store out at 4 KB page-aligned file offsets with
-//! sparse holes for empty/free pages, followed by a checksummed metadata
-//! directory and a matching 64-bit header/footer cookie. On load:
+//! Format v13 lays every bulk store out at 4 KB page-aligned file offsets with
+//! sparse holes for empty/free pages (free object slots zeroed to inert tag 0),
+//! followed by a checksummed metadata directory and a matching 64-bit
+//! header/footer cookie. Resumed no-GC saves preserve the base image inode and
+//! atomically write a compact `<image>.delta` overlay (`eval/image_delta.zig`)
+//! so warm working-set pages stay resident in the OS page cache across edits.
+//! On load:
 //!   - `load()` maps the image file once with `MAP_PRIVATE` (retained on
 //!     `Engine.image_mapping` and unmapped LAST in `lifecycle.zig`), verifies
 //!     the header, footer cookie, exact file size, and metadata checksum
@@ -31,6 +35,7 @@ const deferred_compile = @import("../compiler.zig").deferred;
 const key_mod = @import("../bytecode/chunk/cache/key.zig");
 const imports_mod = @import("imports.zig");
 const incremental_mod = @import("incremental.zig");
+const image_delta = @import("image_delta.zig");
 
 const heap_mod = runtime.heap;
 const ObjectHeap = heap_mod.ObjectHeap;
@@ -48,22 +53,54 @@ const inc_rt = runtime.incremental;
 const page_size: usize = std.heap.page_size_min;
 const magic: [4]u8 = "FIXI".*;
 const footer_magic: [4]u8 = "END!".*;
-const checksum_seed: u64 = 0x1a6e_c4ec;
-const format_version: u32 = 12;
+pub const checksum_seed: u64 = 0x1a6e_c4ec;
+const format_version: u32 = 13;
 
-fn profEnabled() bool {
+pub const BaseSegLayout = struct {
+    present: bool = false,
+    mapped: bool = false,
+    len_slots: u32 = 0,
+    p1_mapped_bytes: usize = 0,
+    p2_mapped_bytes: usize = 0,
+};
+
+pub const BaseLayout = struct {
+    cookie: u64 = 0,
+    intern_entries_count: u32 = 0,
+    names_count: u32 = 0,
+    deferred_count: u32 = 0,
+    chunks_count: u32 = 0,
+    objects_count: u32 = 0,
+    objects_mapped_bytes: usize = 0,
+    range_counts: [heap_mod.range_stores.len]u32 = @splat(0),
+    range_segs: [heap_mod.range_stores.len][32]BaseSegLayout = @splat(@splat(.{})),
+    inc_count: u32 = 0,
+    inc_mapped_bytes: [6]usize = @splat(0),
+    edges_seg: u32 = 0,
+    edges_len: u32 = 0,
+    imports_count: u32 = 0,
+    inputs_count: u32 = 0,
+};
+
+comptime {
+    for (heap_mod.range_stores) |row| {
+        std.debug.assert(row.Store.segment_count <= 32);
+    }
+}
+
+pub fn profEnabled() bool {
     return std.c.getenv("FIX_INC_PROFILE") != null;
 }
 
-fn nowNs() u64 {
+pub fn nowNs() u64 {
     return @import("base").clock.monotonicNs();
 }
 
-fn ms(ns: u64) f64 {
+pub fn ms(ns: u64) f64 {
     return @as(f64, @floatFromInt(ns)) / 1e6;
 }
 
-pub const Error = error{ ImageMismatch, ImageCorrupt, Unpersistable, UnpersistableSettledThunk, UnpersistableDeferredBody, UnpersistableName, UnpersistableChunk } || std.mem.Allocator.Error;
+pub const Error = error{ ImageMismatch, ImageCorrupt, Unpersistable, UnpersistableSettledThunk, UnpersistableDeferredBody, UnpersistableName, UnpersistableChunk, ImageWriteFailed } || std.mem.Allocator.Error;
 
 const FileHeader = extern struct {
     magic: [4]u8,
@@ -85,70 +122,86 @@ comptime {
     std.debug.assert(@sizeOf(FileFooter) == 16);
 }
 
+/// Read the 64-bit cookie from an existing base image header on disk without
+/// mapping the file (used under the exclusive lock before writing a delta).
+pub fn readHeaderCookie(path: []const u8) ?u64 {
+    var path_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const path_z = std.fmt.bufPrintZ(&path_buf, "{s}", .{path}) catch return null;
+    const fd = c.open(path_z.ptr, @bitCast(std.posix.O{ .ACCMODE = .RDONLY, .CLOEXEC = true }), @as(c_uint, 0));
+    if (fd < 0) return null;
+    defer _ = c.close(fd);
+    var hdr: FileHeader = undefined;
+    const dst = std.mem.asBytes(&hdr);
+    const r = c.pread(fd, dst.ptr, dst.len, 0);
+    if (r != dst.len) return null;
+    if (!std.mem.eql(u8, &hdr.magic, &magic) or hdr.version != format_version) return null;
+    return hdr.cookie;
+}
+
 // --- metadata directory encoding --------------------------------------------
 
-const MetaOut = struct {
+pub const MetaOut = struct {
     allocator: std.mem.Allocator,
     buf: std.ArrayListUnmanaged(u8) = .empty,
 
-    fn deinit(self: *MetaOut) void {
+    pub fn deinit(self: *MetaOut) void {
         self.buf.deinit(self.allocator);
     }
-    fn put(self: *MetaOut, b: []const u8) !void {
+    pub fn put(self: *MetaOut, b: []const u8) !void {
         try self.buf.appendSlice(self.allocator, b);
     }
-    fn u8_(self: *MetaOut, v: u8) !void {
+    pub fn u8_(self: *MetaOut, v: u8) !void {
         try self.buf.append(self.allocator, v);
     }
-    fn int(self: *MetaOut, comptime T: type, v: T) !void {
+    pub fn int(self: *MetaOut, comptime T: type, v: T) !void {
         var tmp: [@sizeOf(T)]u8 = undefined;
         std.mem.writeInt(T, &tmp, v, .little);
         try self.put(&tmp);
     }
-    fn u32_(self: *MetaOut, v: u32) !void {
+    pub fn u32_(self: *MetaOut, v: u32) !void {
         try self.int(u32, v);
     }
-    fn u64_(self: *MetaOut, v: u64) !void {
+    pub fn u64_(self: *MetaOut, v: u64) !void {
         try self.int(u64, v);
     }
-    fn bytes(self: *MetaOut, b: []const u8) !void {
+    pub fn bytes(self: *MetaOut, b: []const u8) !void {
         try self.u64_(b.len);
         try self.put(b);
     }
-    fn raw(self: *MetaOut, comptime T: type, items: []const T) !void {
+    pub fn raw(self: *MetaOut, comptime T: type, items: []const T) !void {
         try self.put(std.mem.sliceAsBytes(items));
     }
-    fn pod(self: *MetaOut, value: anytype) !void {
+    pub fn pod(self: *MetaOut, value: anytype) !void {
         try self.put(std.mem.asBytes(&value));
     }
 };
 
-const MetaIn = struct {
+pub const MetaIn = struct {
     data: []const u8,
     at: usize = 0,
 
-    fn take(self: *MetaIn, n: usize) Error![]const u8 {
+    pub fn take(self: *MetaIn, n: usize) Error![]const u8 {
         if (n > self.data.len - self.at) return error.ImageCorrupt;
         const out = self.data[self.at..][0..n];
         self.at += n;
         return out;
     }
-    fn u8_(self: *MetaIn) Error!u8 {
+    pub fn u8_(self: *MetaIn) Error!u8 {
         return (try self.take(1))[0];
     }
-    fn u32_(self: *MetaIn) Error!u32 {
+    pub fn u32_(self: *MetaIn) Error!u32 {
         return std.mem.readInt(u32, (try self.take(4))[0..4], .little);
     }
-    fn u64_(self: *MetaIn) Error!u64 {
+    pub fn u64_(self: *MetaIn) Error!u64 {
         return std.mem.readInt(u64, (try self.take(8))[0..8], .little);
     }
-    fn bytes(self: *MetaIn) Error![]const u8 {
+    pub fn bytes(self: *MetaIn) Error![]const u8 {
         return self.take(@intCast(try self.u64_()));
     }
-    fn rawInto(self: *MetaIn, comptime T: type, dst: []T) Error!void {
+    pub fn rawInto(self: *MetaIn, comptime T: type, dst: []T) Error!void {
         @memcpy(std.mem.sliceAsBytes(dst), try self.take(dst.len * @sizeOf(T)));
     }
-    fn pod(self: *MetaIn, comptime T: type) Error!T {
+    pub fn pod(self: *MetaIn, comptime T: type) Error!T {
         var out: T = undefined;
         @memcpy(std.mem.asBytes(&out), try self.take(@sizeOf(T)));
         return out;
@@ -286,6 +339,83 @@ const SectionWriter = struct {
         try self.seekTo(start + std.mem.alignForward(u64, data.len, page_size));
         return start;
     }
+
+    /// Write `objects` `[0, n)` while zeroing every free slot (so dead slots on
+    /// mixed pages hold inert tag-0 `.list` bytes for delta normalization and
+    /// better compression) and skipping all-free/all-zero pages as sparse holes.
+    fn writeObjectsFreeZeroed(
+        self: *SectionWriter,
+        items: []const Object,
+        free: *const std.DynamicBitSetUnmanaged,
+    ) !u64 {
+        if (items.len == 0) return 0;
+        const data = std.mem.sliceAsBytes(items);
+        try self.alignPage();
+        const start = self.pos;
+        var off: usize = 0;
+        var run_start: usize = 0;
+        var in_run = false;
+        var page_buf: [page_size]u8 = undefined;
+        while (off < data.len) {
+            const chunk_len = @min(page_size, data.len - off);
+            const slot_lo = off / @sizeOf(Object);
+            const slot_hi = @min(items.len, (off + chunk_len + @sizeOf(Object) - 1) / @sizeOf(Object));
+            var all_free = true;
+            var any_free = false;
+            var s = slot_lo;
+            while (s < slot_hi) : (s += 1) {
+                if (free.isSet(s)) {
+                    any_free = true;
+                } else {
+                    all_free = false;
+                }
+            }
+            if (all_free) {
+                if (in_run) {
+                    try self.seekTo(start + run_start);
+                    try self.writeAllRaw(data[run_start..off]);
+                    in_run = false;
+                }
+            } else if (!any_free) {
+                if (isAllZero(data[off..][0..chunk_len])) {
+                    if (in_run) {
+                        try self.seekTo(start + run_start);
+                        try self.writeAllRaw(data[run_start..off]);
+                        in_run = false;
+                    }
+                } else if (!in_run) {
+                    run_start = off;
+                    in_run = true;
+                }
+            } else {
+                if (in_run) {
+                    try self.seekTo(start + run_start);
+                    try self.writeAllRaw(data[run_start..off]);
+                    in_run = false;
+                }
+                @memcpy(page_buf[0..chunk_len], data[off..][0..chunk_len]);
+                s = slot_lo;
+                while (s < slot_hi) : (s += 1) {
+                    if (free.isSet(s)) {
+                        const s_lo = @max(off, s * @sizeOf(Object)) - off;
+                        const s_hi = @min(off + chunk_len, (s + 1) * @sizeOf(Object)) - off;
+                        @memset(page_buf[s_lo..s_hi], 0);
+                    }
+                }
+                if (!isAllZero(page_buf[0..chunk_len])) {
+                    try self.seekTo(start + off);
+                    try self.writeAllRaw(page_buf[0..chunk_len]);
+                }
+            }
+            off += chunk_len;
+        }
+        if (in_run) {
+            try self.seekTo(start + run_start);
+            try self.writeAllRaw(data[run_start..data.len]);
+        }
+        try self.seekTo(start + std.mem.alignForward(u64, data.len, page_size));
+        return start;
+    }
 };
 
 fn isAllZero(bytes: []const u8) bool {
@@ -383,8 +513,12 @@ pub fn save(engine: *Engine, io: std.Io, path: []const u8, key_text: []const u8,
                 if (devnull > 2) _ = c.close(devnull);
             }
             const ok = blk: {
-                normalizeForSave(engine) catch break :blk false;
-                writeImageFile(engine, tmp_path, path_z, key_text, cookie) catch break :blk false;
+                const saved_delta = image_delta.trySaveDelta(engine, path, key_text, cookie, random[0..8]) catch break :blk false;
+                if (!saved_delta) {
+                    normalizeForSave(engine) catch break :blk false;
+                    writeImageFile(engine, tmp_path, path_z, key_text, cookie) catch break :blk false;
+                    image_delta.unlinkDelta(path);
+                }
                 break :blk true;
             };
             c._exit(if (ok) 0 else 1);
@@ -397,8 +531,11 @@ pub fn save(engine: *Engine, io: std.Io, path: []const u8, key_text: []const u8,
     }
     defer if (stopped) engine.resumeWorldAfterFork();
     defer _ = c.close(lock);
-    try normalizeForSave(engine);
-    try writeImageFile(engine, tmp_path, path_z, key_text, cookie);
+    if (!try image_delta.trySaveDelta(engine, path, key_text, cookie, random[0..8])) {
+        try normalizeForSave(engine);
+        try writeImageFile(engine, tmp_path, path_z, key_text, cookie);
+        image_delta.unlinkDelta(path);
+    }
 }
 
 fn writeImageFile(engine: *Engine, tmp_path: [:0]const u8, path: [:0]const u8, key_text: []const u8, cookie: u64) !void {
@@ -455,18 +592,21 @@ fn lockImage(path: []const u8, mode: LockMode) !c_int {
     return fd;
 }
 
+pub const c_api = c;
+
 const c = struct {
-    extern "c" fn fork() c_int;
-    extern "c" fn open(path: [*:0]const u8, flags: c_int, ...) c_int;
-    extern "c" fn write(fd: c_int, buf: [*]const u8, n: usize) isize;
-    extern "c" fn pwrite(fd: c_int, buf: [*]const u8, n: usize, offset: i64) isize;
-    extern "c" fn lseek(fd: c_int, offset: i64, whence: c_int) i64;
-    extern "c" fn close(fd: c_int) c_int;
-    extern "c" fn rename(old: [*:0]const u8, new: [*:0]const u8) c_int;
-    extern "c" fn unlink(path: [*:0]const u8) c_int;
-    extern "c" fn dup2(old: c_int, new: c_int) c_int;
-    extern "c" fn flock(fd: c_int, op: c_int) c_int;
-    extern "c" fn _exit(code: c_int) noreturn;
+    pub extern "c" fn fork() c_int;
+    pub extern "c" fn open(path: [*:0]const u8, flags: c_int, ...) c_int;
+    pub extern "c" fn write(fd: c_int, buf: [*]const u8, n: usize) isize;
+    pub extern "c" fn pwrite(fd: c_int, buf: [*]const u8, n: usize, offset: i64) isize;
+    pub extern "c" fn pread(fd: c_int, buf: [*]u8, n: usize, offset: i64) isize;
+    pub extern "c" fn lseek(fd: c_int, offset: i64, whence: c_int) i64;
+    pub extern "c" fn close(fd: c_int) c_int;
+    pub extern "c" fn rename(old: [*:0]const u8, new: [*:0]const u8) c_int;
+    pub extern "c" fn unlink(path: [*:0]const u8) c_int;
+    pub extern "c" fn dup2(old: c_int, new: c_int) c_int;
+    pub extern "c" fn flock(fd: c_int, op: c_int) c_int;
+    pub extern "c" fn _exit(code: c_int) noreturn;
 };
 
 fn writeBody(engine: *Engine, sw: *SectionWriter, meta: *MetaOut, key_text: []const u8) !void {
@@ -525,7 +665,7 @@ fn writeBody(engine: *Engine, sw: *SectionWriter, meta: *MetaOut, key_text: []co
 }
 
 /// Bytes a resumed run may allocate before its save collects first.
-const save_collect_threshold: u64 = 256 << 20;
+pub const save_collect_threshold: u64 = 256 << 20;
 
 fn normalizeForSave(engine: *Engine) !void {
     const prof = profEnabled();
@@ -904,7 +1044,7 @@ fn writeDeferred(engine: *Engine, sw: *SectionWriter, meta: *MetaOut) !void {
     try meta.u64_(try sw.writeBytes(cap_names_blob.items));
 }
 
-fn appendAlignedSliceAt(allocator: std.mem.Allocator, blob: *std.ArrayListUnmanaged(u8), base_off: usize, comptime T: type, items: []const T) !u64 {
+pub fn appendAlignedSliceAt(allocator: std.mem.Allocator, blob: *std.ArrayListUnmanaged(u8), base_off: usize, comptime T: type, items: []const T) !u64 {
     if (items.len == 0) return 0;
     const align_to = @alignOf(T);
     const cur = base_off + blob.items.len;
@@ -1056,12 +1196,12 @@ fn markFreeRanges(comptime Store: type, list: anytype, free: *std.DynamicBitSetU
     try list.forEachRange(marker, FreeRangeMarker.mark(Store));
 }
 
-const FreeRangeCollector = struct {
+pub const FreeRangeCollector = struct {
     allocator: std.mem.Allocator,
     store_end: u32,
     global: *const fn (u32, u32) u32,
     out: *std.ArrayListUnmanaged(ObjectHeap.DeferredFreeRange),
-    fn emit(self: *FreeRangeCollector, segment: u32, offset: u32, len: u32) anyerror!void {
+    pub fn emit(self: *FreeRangeCollector, segment: u32, offset: u32, len: u32) anyerror!void {
         const first = self.global(segment, offset);
         if (first >= self.store_end) return;
         const kept = @min(len, self.store_end - first);
@@ -1084,7 +1224,7 @@ fn writeHeap(
 ) !void {
     try meta.u32_(n);
     const objects_off: u64 = if (n > 0)
-        try sw.writeSparseFreeAware(Object, heap.objectsPrefix(n), free_objects_bits, 0)
+        try sw.writeObjectsFreeZeroed(heap.objectsPrefix(n), free_objects_bits)
     else
         0;
     try meta.u64_(objects_off);
@@ -1488,7 +1628,46 @@ fn writeImports(meta: *MetaOut, heap: *ObjectHeap, free: *const std.DynamicBitSe
     }
 }
 
-fn writeInputs(meta: *MetaOut, inputs: *incremental_mod.Inputs) !void {
+/// Delta save variant of `writeImports`: uses only the small post-base
+/// `tail_free` bitset (base free object slots are already zeroed to `.list`).
+pub fn writeImportsDelta(
+    meta: *MetaOut,
+    heap: *ObjectHeap,
+    base_objects_count: u32,
+    tail_free: *const std.DynamicBitSetUnmanaged,
+    live_n: u32,
+    registry: *imports_mod.Registry,
+) !void {
+    const inc = heap.incremental.?;
+    try meta.u32_(@intCast(registry.by_index.items.len));
+    for (registry.by_index.items) |entry| {
+        try meta.bytes(entry.path);
+        const uncommitted_effects = entry.effect_group != 0 and !entry.demanded;
+        const resolved = entry.future.stateField(.monotonic) == .resolved and !uncommitted_effects;
+        try meta.u8_(@intFromBool(resolved));
+        if (!resolved) continue;
+        try meta.u8_(@intFromBool(entry.demanded));
+        try meta.u64_(entry.result.bits);
+        try meta.u64_(entry.footprint);
+        try meta.u32_(inc.entryLevel(entry.index));
+        try meta.u32_(@intCast(entry.edges.len));
+        for (entry.edges) |edge| {
+            const reencoded: u64 = switch (inc_rt.decodeEdge(edge)) {
+                .thunk => |dep| blk: {
+                    const tail_is_free = dep.id >= base_objects_count and dep.id < live_n and tail_free.isSet(dep.id - base_objects_count);
+                    if (dep.id < live_n and !tail_is_free and
+                        (inc.gens[dep.id] & ((1 << 30) - 1)) == dep.gen and heap.rawObject(dep.id).* == .thunk)
+                        break :blk inc_rt.thunkEdge(dep.id, 0);
+                    break :blk dead_edge;
+                },
+                else => edge,
+            };
+            try meta.u64_(reencoded);
+        }
+    }
+}
+
+pub fn writeInputs(meta: *MetaOut, inputs: *incremental_mod.Inputs) !void {
     try meta.u32_(@intCast(inputs.list.items.len));
     for (inputs.list.items) |input| {
         try meta.bytes(input.path);
@@ -1497,7 +1676,7 @@ fn writeInputs(meta: *MetaOut, inputs: *incremental_mod.Inputs) !void {
     }
 }
 
-fn writeDerivations(meta: *MetaOut, registry: *store_domain.derivation.Registry) !void {
+pub fn writeDerivations(meta: *MetaOut, registry: *store_domain.derivation.Registry) !void {
     registry.mu.lock();
     defer registry.mu.unlock();
     try meta.u32_(registry.records.count());
@@ -1591,15 +1770,29 @@ pub fn load(engine: *Engine, io: std.Io, path: []const u8, key_text: []const u8)
     engine.image_mapping = mapped;
     adopted = true;
 
-    readAll(engine, &in, file.handle, mapped) catch |err| switch (err) {
+    const base = try engine.allocator.create(BaseLayout);
+    base.* = .{ .cookie = header.cookie };
+    engine.image_base = base;
+
+    var maybe_delta = image_delta.openVerifiedDelta(engine.allocator, io, path, header.cookie, key_text);
+    defer if (maybe_delta) |*d| d.deinit();
+
+    readAll(engine, &in, file.handle, mapped, base, maybe_delta != null) catch |err| switch (err) {
         error.ImageMismatch, error.ImageCorrupt, error.InvalidInternImage, error.InvalidMapping => return .mismatch,
         else => return err,
     };
-    if (in.at != meta_slice.len) return .mismatch;
+    if (maybe_delta) |*d| {
+        image_delta.applyDelta(engine, base, d) catch |err| switch (err) {
+            error.ImageMismatch, error.ImageCorrupt, error.InvalidMapping => return .mismatch,
+            else => return err,
+        };
+    } else {
+        if (in.at != meta_slice.len) return .mismatch;
+    }
     return .loaded;
 }
 
-fn readAll(engine: *Engine, in: *MetaIn, fd: std.posix.fd_t, mapped: []u8) !void {
+fn readAll(engine: *Engine, in: *MetaIn, fd: std.posix.fd_t, mapped: []u8, base: *BaseLayout, has_delta: bool) !void {
     const prof = profEnabled();
     var t_prev = if (prof) nowNs() else 0;
     const mark = struct {
@@ -1611,25 +1804,31 @@ fn readAll(engine: *Engine, in: *MetaIn, fd: std.posix.fd_t, mapped: []u8) !void
         }
     }.log;
 
-    try readIntern(in, engine.allocator, &engine.intern, fd, mapped);
+    try readIntern(in, engine.allocator, &engine.intern, fd, mapped, base);
     mark(prof, "intern", &t_prev);
-    try readNames(in, engine.allocator, &engine.registry.name_tree, fd, mapped);
+    try readNames(in, engine.allocator, &engine.registry.name_tree, fd, mapped, base);
     mark(prof, "names", &t_prev);
-    try readDeferred(engine, in, mapped);
+    try readDeferred(engine, in, mapped, base);
     mark(prof, "deferred", &t_prev);
-    try readChunks(in, &engine.registry, mapped);
+    try readChunks(in, &engine.registry, mapped, base);
     engine.collection.chunks_scanned = engine.registry.count();
     mark(prof, "chunks", &t_prev);
-    try readHeap(in, &engine.heap, fd, mapped);
+    try readHeap(in, &engine.heap, fd, mapped, base);
     mark(prof, "heap", &t_prev);
     const builtins_bits = try in.u64_();
     if (builtins_bits == 0) return error.ImageCorrupt;
     engine.image_builtins = .{ .bits = builtins_bits };
-    try readIncremental(in, &engine.heap, fd, mapped);
+    try readIncremental(in, &engine.heap, fd, mapped, base);
     mark(prof, "inc", &t_prev);
+    if (has_delta) {
+        // Delta carries the authoritative post-edit imports, inputs, and derivations.
+        return;
+    }
     try readImports(in, engine);
+    base.imports_count = @intCast(engine.sources.imports.by_index.items.len);
     mark(prof, "imports", &t_prev);
     try readInputs(in, engine.incremental_inputs.?);
+    base.inputs_count = @intCast(engine.incremental_inputs.?.count());
     mark(prof, "inputs", &t_prev);
     const rev = &engine.heap.incremental.?.base_reverse;
     if (engine.sources.imports.by_index.items.len != rev.entries or engine.incremental_inputs.?.count() != rev.inputs)
@@ -1646,7 +1845,7 @@ fn readSegmentInfos(in: *MetaIn, comptime Store: type, buf: *[Store.segment_coun
     return buf[0..count];
 }
 
-fn readIntern(in: *MetaIn, allocator: std.mem.Allocator, intern: *InternTable, fd: std.posix.fd_t, mapped: []u8) !void {
+fn readIntern(in: *MetaIn, allocator: std.mem.Allocator, intern: *InternTable, fd: std.posix.fd_t, mapped: []u8, base: *BaseLayout) !void {
     _ = allocator;
     const entries_count = try in.u32_();
     var entry_segs_buf: [runtime.intern.EntryStore.segment_count]runtime.intern.EntryStore.SegmentMapInfo = undefined;
@@ -1662,18 +1861,21 @@ fn readIntern(in: *MetaIn, allocator: std.mem.Allocator, intern: *InternTable, f
     const base_lookup = try mappedSlice(runtime.intern.BaseSlot, mapped, lookup_off, lookup_slots);
 
     try intern.restoreMapped(entries_count, data_count, base_count, base_lookup, fd, mapped, entry_segs, data_segs);
+    base.intern_entries_count = entries_count;
 }
 
-fn readNames(in: *MetaIn, allocator: std.mem.Allocator, tree: *NameTree, fd: std.posix.fd_t, mapped: []u8) !void {
+fn readNames(in: *MetaIn, allocator: std.mem.Allocator, tree: *NameTree, fd: std.posix.fd_t, mapped: []u8, base: *BaseLayout) !void {
     const n = try in.u32_();
     var segs_buf: [NameTree.Store.segment_count]NameTree.Store.SegmentMapInfo = undefined;
     const segs = try readSegmentInfos(in, NameTree.Store, &segs_buf);
     try tree.restoreMapped(allocator, n, fd, mapped, segs);
+    base.names_count = n;
 }
 
-fn readDeferred(engine: *Engine, in: *MetaIn, mapped: []u8) !void {
+fn readDeferred(engine: *Engine, in: *MetaIn, mapped: []u8, base: *BaseLayout) !void {
     const table = &engine.compilation.deferred_table;
     const n = try in.u32_();
+    base.deferred_count = n;
     if (n == 0) return;
 
     const rec_len: usize = @intCast(try in.u64_());
@@ -1707,8 +1909,9 @@ fn readDeferred(engine: *Engine, in: *MetaIn, mapped: []u8) !void {
     });
 }
 
-fn readChunks(in: *MetaIn, registry: *ChunkRegistry, mapped: []u8) !void {
+fn readChunks(in: *MetaIn, registry: *ChunkRegistry, mapped: []u8, base: *BaseLayout) !void {
     const n = try in.u32_();
+    base.chunks_count = n;
     const rec_off = try in.u64_();
     const blob_len: usize = @intCast(try in.u64_());
     const blob_off = try in.u64_();
@@ -1724,20 +1927,36 @@ fn readChunks(in: *MetaIn, registry: *ChunkRegistry, mapped: []u8) !void {
     try registry.restoreMapped(records, blob, dedup, heap_consts);
 }
 
-fn readHeap(in: *MetaIn, heap: *ObjectHeap, fd: std.posix.fd_t, mapped: []u8) !void {
+fn readHeap(in: *MetaIn, heap: *ObjectHeap, fd: std.posix.fd_t, mapped: []u8, base: *BaseLayout) !void {
     const n = try in.u32_();
     const objects_off = try in.u64_();
     if (heap.objectCount() != 0) return error.ImageMismatch;
     try heap.mapObjectsFromFile(fd, objects_off, mapped.len, n);
+    base.objects_count = n;
+    base.objects_mapped_bytes = if (n > 0) std.mem.alignForward(usize, @as(usize, n) * @sizeOf(Object), page_size) else 0;
 
-    inline for (heap_mod.range_stores) |row| {
+    inline for (heap_mod.range_stores, 0..) |row, si| {
         const store = &@field(heap, row.store);
         if (store.count() != 0) return error.ImageMismatch;
         const count = try in.u32_();
         var segs_buf: [row.Store.segment_count]row.Store.SegmentMapInfo = undefined;
         const segs = try readSegmentInfos(in, row.Store, &segs_buf);
-        for (segs) |info| try store.mapSegmentFromFile(heap.allocator, fd, mapped, info);
+        for (segs) |info| {
+            try store.mapSegmentFromFile(heap.allocator, fd, mapped, info);
+            const is_mapped = row.Store.canMapSegment(info.segment);
+            base.range_segs[si][info.segment] = .{
+                .present = true,
+                .mapped = is_mapped,
+                .len_slots = info.len_slots,
+                .p1_mapped_bytes = if (is_mapped and info.len_slots > 0) std.mem.alignForward(usize, @as(usize, info.len_slots) * @sizeOf(row.Store.Elem), page_size) else 0,
+                .p2_mapped_bytes = if (comptime row.Store.has_second)
+                    (if (is_mapped and info.len_slots > 0) std.mem.alignForward(usize, @as(usize, info.len_slots) * @sizeOf(row.Store.Paired), page_size) else 0)
+                else
+                    0,
+            };
+        }
         store.setLoadedCount(count);
+        base.range_counts[si] = count;
     }
 
     const free_objects_len: usize = @intCast(try in.u64_());
@@ -1760,7 +1979,7 @@ fn readHeap(in: *MetaIn, heap: *ObjectHeap, fd: std.posix.fd_t, mapped: []u8) !v
     heap.collection.alloc_since_gc.store(try in.u64_(), .monotonic);
 }
 
-fn readIncremental(in: *MetaIn, heap: *ObjectHeap, fd: std.posix.fd_t, mapped: []u8) !void {
+fn readIncremental(in: *MetaIn, heap: *ObjectHeap, fd: std.posix.fd_t, mapped: []u8, base: *BaseLayout) !void {
     const inc = heap.incremental orelse return error.ImageMismatch;
     const count = heap.objectCount();
     const n = try in.u32_();
@@ -1795,6 +2014,18 @@ fn readIncremental(in: *MetaIn, heap: *ObjectHeap, fd: std.posix.fd_t, mapped: [
     try inc_rt.Tables.mapSliceFromFile(u32, inc.levels, fd, levels_off, mapped.len, n);
     try inc_rt.Tables.mapSliceFromFile(inc_rt.Saved, inc.saved, fd, saved_off, mapped.len, n);
     try inc_rt.Tables.mapSliceFromFile(inc_rt.EdgeRef, inc.edge_refs, fd, edge_refs_off, mapped.len, n);
+
+    base.inc_count = n;
+    base.inc_mapped_bytes = .{
+        if (n > 0) std.mem.alignForward(usize, @as(usize, n) * @sizeOf(u64), page_size) else 0,
+        if (n > 0) std.mem.alignForward(usize, @as(usize, n) * @sizeOf(u64), page_size) else 0,
+        if (n > 0) std.mem.alignForward(usize, @as(usize, n) * @sizeOf(u64), page_size) else 0,
+        if (n > 0) std.mem.alignForward(usize, @as(usize, n) * @sizeOf(u32), page_size) else 0,
+        if (n > 0) std.mem.alignForward(usize, @as(usize, n) * @sizeOf(inc_rt.Saved), page_size) else 0,
+        if (n > 0) std.mem.alignForward(usize, @as(usize, n) * @sizeOf(inc_rt.EdgeRef), page_size) else 0,
+    };
+    base.edges_seg = edges_seg;
+    base.edges_len = total_edges;
 
     if (total_edges != 0) {
         try inc.edges.mapSegmentFromFile(heap.allocator, fd, mapped, .{
@@ -1832,14 +2063,16 @@ fn readIncremental(in: *MetaIn, heap: *ObjectHeap, fd: std.posix.fd_t, mapped: [
 
     const gc_epoch = heap.collection.report.collections.load(.monotonic);
     inc.memo_built = true;
+    inc.memo_overlay_mode = true;
     inc.memo_gc_epoch = gc_epoch;
     inc.memo_count = n;
     inc.base_reverse_valid = true;
     inc.base_reverse_gc_epoch = gc_epoch;
     inc.base_reverse_thunks = rev_thunks;
+    inc.base_reverse_entries = rev_entries;
 }
 
-fn readImports(in: *MetaIn, engine: *Engine) !void {
+pub fn readImports(in: *MetaIn, engine: *Engine) !void {
     const n = try in.u32_();
     var scratch: std.ArrayListUnmanaged(u64) = .empty;
     defer scratch.deinit(engine.allocator);
@@ -1859,7 +2092,7 @@ fn readImports(in: *MetaIn, engine: *Engine) !void {
     }
 }
 
-fn readInputs(in: *MetaIn, inputs: *incremental_mod.Inputs) !void {
+pub fn readInputs(in: *MetaIn, inputs: *incremental_mod.Inputs) !void {
     const n = try in.u32_();
     var k: u32 = 0;
     while (k < n) : (k += 1) {
@@ -1871,7 +2104,7 @@ fn readInputs(in: *MetaIn, inputs: *incremental_mod.Inputs) !void {
     }
 }
 
-fn readDerivations(in: *MetaIn, registry: *store_domain.derivation.Registry) !void {
+pub fn readDerivations(in: *MetaIn, registry: *store_domain.derivation.Registry) !void {
     var scratch = std.heap.ArenaAllocator.init(registry.allocator);
     defer scratch.deinit();
     const sa = scratch.allocator();

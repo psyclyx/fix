@@ -823,3 +823,153 @@ test "incremental: editing root file does not re-enqueue active root or lose cal
         try ev.saveImage(image_path, source);
     }
 }
+
+test "image: delta saves preserve base inode across edits, new imports, and deferred bodies" {
+    var p = try Project.init();
+    defer p.deinit();
+    try p.write("cfg.nix", "{ host = \"h0\"; extra = false; }");
+    try p.write("mod.nix", "let c = import ./cfg.nix; in { label = \"srv-\" + c.host; more = if c.extra then import ./extra.nix else { a = 1; }; }");
+    const source = try p.importSource(testing.allocator, "mod.nix");
+    defer testing.allocator.free(source);
+    const image_path = try std.fs.path.join(testing.allocator, &.{ p.root, "delta.img" });
+    defer testing.allocator.free(image_path);
+    const delta_path = try std.fmt.allocPrint(testing.allocator, "{s}.delta", .{image_path});
+    defer testing.allocator.free(delta_path);
+
+    // Cold save writes the base image with no delta sidecar.
+    {
+        const out = try imageStep(source, image_path, 0, false);
+        defer testing.allocator.free(out);
+        try testing.expectEqualStrings("{ label = \"srv-h0\"; more = { a = 1; }; }", out);
+    }
+    const base_stat = try std.Io.Dir.cwd().statFile(io, image_path, .{});
+    try testing.expectError(error.FileNotFound, std.Io.Dir.cwd().statFile(io, delta_path, .{}));
+
+    // Edit 1: modify existing file -> delta save preserves base inode.
+    try p.write("cfg.nix", "{ host = \"h1\"; extra = false; }");
+    {
+        const out = try imageStep(source, image_path, 0, true);
+        defer testing.allocator.free(out);
+        const want = try renderFresh(source, 0);
+        defer testing.allocator.free(want);
+        try testing.expectEqualStrings(want, out);
+    }
+    try testing.expectEqual(base_stat.inode, (try std.Io.Dir.cwd().statFile(io, image_path, .{})).inode);
+    const d1_stat = try std.Io.Dir.cwd().statFile(io, delta_path, .{});
+    try testing.expect(d1_stat.size > 0);
+
+    // Edit 2: add a brand-new imported file with new interned names & chunks.
+    try p.write("extra.nix", "{ added_attr = \"hello-extra\"; nested = { k = 7 + 8; }; }");
+    try p.write("cfg.nix", "{ host = \"h2\"; extra = true; }");
+    {
+        const out = try imageStep(source, image_path, 0, true);
+        defer testing.allocator.free(out);
+        const want = try renderFresh(source, 0);
+        defer testing.allocator.free(want);
+        try testing.expectEqualStrings(want, out);
+    }
+    try testing.expectEqual(base_stat.inode, (try std.Io.Dir.cwd().statFile(io, image_path, .{})).inode);
+
+    // Edit 3: edit the newly imported file (exercises delta_readers on new import).
+    try p.write("extra.nix", "{ added_attr = \"updated-extra\"; nested = { k = 99; }; }");
+    {
+        const out = try imageStep(source, image_path, 0, true);
+        defer testing.allocator.free(out);
+        const want = try renderFresh(source, 0);
+        defer testing.allocator.free(want);
+        try testing.expectEqualStrings(want, out);
+    }
+    try testing.expectEqual(base_stat.inode, (try std.Io.Dir.cwd().statFile(io, image_path, .{})).inode);
+
+    // Edit 4: major GC compacts into a new base image and removes `.delta`.
+    try p.write("cfg.nix", "{ host = \"h4\"; extra = true; }");
+    {
+        var ev = try Engine.init(testing.allocator, .{ .worker_count = 0 });
+        defer ev.deinit();
+        ev.setFileIo(io);
+        try ev.enableIncremental();
+        try testing.expectEqual(.loaded, try ev.loadImage(image_path, source));
+        _ = try ev.beginRevision();
+        const out = try render(&ev, source);
+        defer testing.allocator.free(out);
+        const want = try renderFresh(source, 0);
+        defer testing.allocator.free(want);
+        try testing.expectEqualStrings(want, out);
+        _ = ev.collectMajorNow();
+        _ = ev.collectMajorNow();
+        try ev.saveImage(image_path, source);
+    }
+    try testing.expectError(error.FileNotFound, std.Io.Dir.cwd().statFile(io, delta_path, .{}));
+
+    // Edit 5: delta on top of the compacted base works cleanly too.
+    try p.write("cfg.nix", "{ host = \"h5\"; extra = false; }");
+    {
+        const out = try imageStep(source, image_path, 0, true);
+        defer testing.allocator.free(out);
+        const want = try renderFresh(source, 0);
+        defer testing.allocator.free(want);
+        try testing.expectEqualStrings(want, out);
+    }
+    _ = try std.Io.Dir.cwd().statFile(io, delta_path, .{});
+}
+
+test "image: corrupt, truncated, or stale delta falls back cleanly to base image" {
+    var p = try Project.init();
+    defer p.deinit();
+    try p.write("a.nix", "{ v = import ./b.nix; }");
+    try p.write("b.nix", "10");
+    const source = try p.importSource(testing.allocator, "a.nix");
+    defer testing.allocator.free(source);
+    const image_path = try std.fs.path.join(testing.allocator, &.{ p.root, "recover.img" });
+    defer testing.allocator.free(image_path);
+    const delta_path = try std.fmt.allocPrint(testing.allocator, "{s}.delta", .{image_path});
+    defer testing.allocator.free(delta_path);
+
+    // Cold save + 1 delta save.
+    {
+        const out = try imageStep(source, image_path, 0, false);
+        defer testing.allocator.free(out);
+        try testing.expectEqualStrings("{ v = 10; }", out);
+    }
+    try p.write("b.nix", "20");
+    {
+        const out = try imageStep(source, image_path, 0, true);
+        defer testing.allocator.free(out);
+        try testing.expectEqualStrings("{ v = 20; }", out);
+    }
+    const orig_delta = try std.Io.Dir.cwd().readFileAlloc(io, delta_path, testing.allocator, .limited(64 << 20));
+    defer testing.allocator.free(orig_delta);
+
+    // 1. Corrupt body byte -> delta ignored, base image loaded and recomputed cleanly.
+    try p.write("b.nix", "30");
+    {
+        const dup = try testing.allocator.dupe(u8, orig_delta);
+        defer testing.allocator.free(dup);
+        dup[dup.len / 2] ^= 0xaa;
+        try std.Io.Dir.cwd().writeFile(io, .{ .sub_path = delta_path, .data = dup });
+        const out = try imageStep(source, image_path, 0, true);
+        defer testing.allocator.free(out);
+        try testing.expectEqualStrings("{ v = 30; }", out);
+    }
+
+    // 2. Wrong base_cookie (offset 8..16 in DeltaHeader) -> stale delta ignored.
+    try p.write("b.nix", "40");
+    {
+        const dup = try testing.allocator.dupe(u8, orig_delta);
+        defer testing.allocator.free(dup);
+        dup[8] ^= 0xff;
+        try std.Io.Dir.cwd().writeFile(io, .{ .sub_path = delta_path, .data = dup });
+        const out = try imageStep(source, image_path, 0, true);
+        defer testing.allocator.free(out);
+        try testing.expectEqualStrings("{ v = 40; }", out);
+    }
+
+    // 3. Truncated delta -> ignored, falls back cleanly to base.
+    try p.write("b.nix", "50");
+    {
+        try std.Io.Dir.cwd().writeFile(io, .{ .sub_path = delta_path, .data = orig_delta[0..16] });
+        const out = try imageStep(source, image_path, 0, true);
+        defer testing.allocator.free(out);
+        try testing.expectEqualStrings("{ v = 50; }", out);
+    }
+}
