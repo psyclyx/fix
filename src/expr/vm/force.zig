@@ -763,8 +763,18 @@ inline fn incObserveResult(self: *VM, thunk_id: types.ObjectId, result: Value) v
     if (fp == 0) return;
     self.heap.incAcc().* |= fp;
     const edges = self.heap.incEdges();
+    const edge = incremental_rt.thunkEdge(thunk_id, inc.gens[thunk_id]);
+    const naming = self.heap.incNaming();
+    if (!result.isAttrs()) {
+        if (naming.last_dedup_edge) |prev| {
+            if (prev == edge and edges.items.len > 0 and edges.items[edges.items.len - 1] == edge) return;
+        }
+        naming.last_dedup_edge = edge;
+    } else {
+        naming.last_dedup_edge = null;
+    }
     const edge_pos = edges.items.len;
-    edges.append(self.heap.allocator, incremental_rt.thunkEdge(thunk_id, inc.gens[thunk_id])) catch @panic("incremental: dependency buffer exhausted");
+    edges.append(self.heap.allocator, edge) catch @panic("incremental: dependency buffer exhausted");
     if (result.isAttrs()) incNoteLastForcedAttrs(self, result.asObjectId(), thunk_id, edge_pos);
 }
 

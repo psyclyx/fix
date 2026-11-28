@@ -246,6 +246,10 @@ pub const Naming = struct {
     /// speculative computation never does: it only reuses exact matches.
     update: bool = false,
     last_forced_attrs: LastForcedAttrs = .{},
+    /// Last consecutive non-attr thunk edge recorded in this scope, used to
+    /// collapse tight recursive re-reads of the same resolved cell (e.g. `fib`)
+    /// without losing edges across nested `IncFrame` scopes.
+    last_dedup_edge: ?Edge = null,
 
     const inline_limit: u8 = 26;
     const count_mask: u64 = 0xFF_FFFF;
