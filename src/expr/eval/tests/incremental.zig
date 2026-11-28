@@ -1634,3 +1634,58 @@ test "incremental: lazy MappedAttrs persists sparse slots across base+delta imag
         try testing.expectEqualStrings(want, out);
     }
 }
+
+test "incremental: topological cell elimination, pattern defaults, mapAttrs, and nested let prefix stay sound across edits" {
+    const a = testing.allocator;
+    var p = try Project.init();
+    defer p.deinit();
+
+    try p.write("cfg.nix", "{ n = 10; tag = \"v1\"; }");
+    try p.write("top.nix",
+        \\let
+        \\  cfg = import ./cfg.nix;
+        \\  mk = { base, doubled ? base * 2, label ? "${cfg.tag}-${toString doubled}" }: {
+        \\    inherit doubled label;
+        \\  };
+        \\  r = rec {
+        \\    out = mid + 1;
+        \\    mid = cfg.n * 3;
+        \\  };
+        \\  mapped = builtins.mapAttrs (k: v: v + 1) { x = r.out; y = 100; };
+        \\  nested = let f = z: let w = z + 5; in w * 2; in f r.out;
+        \\  heavy = builtins.foldl' (acc: i: acc + i) 0 (builtins.genList (i: i + 1) 150);
+        \\in {
+        \\  info = mk { base = cfg.n; };
+        \\  mx = mapped.x;
+        \\  my = mapped.y;
+        \\  nv = nested;
+        \\  sum = heavy;
+        \\}
+    );
+
+    const source = try p.importSource(a, "top.nix");
+    defer a.free(source);
+
+    var ev = try Engine.init(a, .{ .worker_count = 0 });
+    defer ev.deinit();
+    ev.setFileIo(std.testing.io);
+    try ev.enableIncremental();
+
+    const out1 = try render(&ev, source);
+    defer a.free(out1);
+    const want1 = try renderFresh(source, 0);
+    defer a.free(want1);
+    try testing.expectEqualStrings(want1, out1);
+
+    // Edit cfg.nix: `info`, `mx`, `nv` must update cleanly to match fresh eval while
+    // unaffected `heavy` / `my` avoid recomputation.
+    try p.write("cfg.nix", "{ n = 20; tag = \"v2\"; }");
+    _ = try ev.beginRevision();
+    const out2 = try render(&ev, source);
+    defer a.free(out2);
+    const want2 = try renderFresh(source, 0);
+    defer a.free(want2);
+    try testing.expectEqualStrings(want2, out2);
+    const st = ev.verifyStats();
+    try testing.expect(st.recomputed < 40);
+}

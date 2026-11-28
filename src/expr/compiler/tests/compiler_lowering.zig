@@ -1181,3 +1181,213 @@ test "soundness guardrails: rec, mutual recursion, assert, with, and short-circu
     const with_builtins = try ev.evaluate("with { builtins = { length = _: 99; }; }; builtins.length [ 1 2 ]");
     try testing.expectEqual(@as(i64, 2), with_builtins.asInt());
 }
+
+test "topological cell elimination drops cells for acyclic rec, let, and lambda_attrs while preserving blackholes and __overrides" {
+    var ev = try Engine.init(testing.allocator, .{ .worker_count = 0 });
+    defer ev.deinit();
+
+    // Forward-referenced acyclic `rec` needs zero binding cells.
+    {
+        var d = try disassemble(&ev, "x: rec { a = b + 1; b = c * 2; c = x + 3; }");
+        defer d.deinit(testing.allocator);
+        try testing.expect(!d.contains("cell_init"));
+        try testing.expect(!d.contains("cell_set"));
+    }
+    try testing.expectEqual(@as(i64, 17), (try ev.evaluate("(x: (rec { a = b + 1; b = c * 2; c = x + 3; }).a) 5")).asInt());
+
+    // Forward-referenced acyclic `let` needs zero binding cells.
+    {
+        var d = try disassemble(&ev, "x: let a = b + 1; b = c * 2; c = x + 3; in [ a b c ]");
+        defer d.deinit(testing.allocator);
+        try testing.expect(!d.contains("cell_init"));
+        try testing.expect(!d.contains("cell_set"));
+    }
+    try testing.expectEqual(@as(i64, 17), (try ev.evaluate("(x: let a = b + 1; b = c * 2; c = x + 3; in a) 5")).asInt());
+
+    // `lambda_attrs` with defaults referencing required formals and acyclic optional
+    // chains (`mkOptionType` shape) emits zero cells.
+    {
+        var d = try disassemble(&ev, "f: g: { name, typeMerge ? g functor, functor ? f name }: typeMerge");
+        defer d.deinit(testing.allocator);
+        try testing.expect(!d.contains("cell_init"));
+        try testing.expect(!d.contains("cell_set"));
+    }
+    try testing.expectEqual(
+        @as(i64, 21),
+        (try ev.evaluate("(f: g: ({ name, typeMerge ? g functor, functor ? f name }: typeMerge) { name = 10; }) (n: n * 2) (x: x + 1)")).asInt(),
+    );
+
+    // Cyclic `rec` and cyclic `lambda_attrs` defaults still detect RecursiveThunk blackholes.
+    try testing.expectError(error.RecursiveThunk, ev.evaluate("(rec { a = b; b = a; }).a"));
+    try testing.expectError(error.RecursiveThunk, ev.evaluate("(rec { a = a; }).a"));
+    try testing.expectError(error.RecursiveThunk, ev.evaluate("({ a ? b, b ? a }: a) {}"));
+    try testing.expectError(error.RecursiveThunk, ev.evaluate("({ a ? a }: a) {}"));
+    try testing.expectEqual(@as(i64, 42), (try ev.evaluate("({ a ? b, b ? a }: a) { b = 42; }")).asInt());
+    try testing.expectEqual(@as(i64, 42), (try ev.evaluate("({ a ? b, b ? a }: b) { a = 42; }")).asInt());
+    try testing.expectEqual(@as(i64, 7), (try ev.evaluate("({ a ? a }: a) { a = 7; }")).asInt());
+
+    // Deprecated `rec { __overrides = ...; }` keeps cell semantics intact.
+    {
+        var ov_ev = try Engine.init(testing.allocator, .{ .worker_count = 0 });
+        defer ov_ev.deinit();
+        var policy = ov_ev.languagePolicy();
+        policy.allow_rec_set_overrides = true;
+        ov_ev.configureLanguage(policy);
+        try testing.expectEqual(
+            @as(i64, 12),
+            (try ov_ev.evaluate("(rec { __overrides = { a = 10; }; a = 1; b = a + 2; }).b")).asInt(),
+        );
+    }
+
+    // Regression: reordered `inherit (sunk)` and dead-first-member `inherit (sunk) dead live;`
+    // must always compile the rewritten owner source expression.
+    try testing.expectEqual(
+        @as(i64, 3),
+        (try ev.evaluate("({ f, x ? \"a\" }: let v = { a = rec { r = 1; rev = 2; s = f { inherit rev; }; }; }; in let inherit (v.${x}) r rev s; in r + rev) { f = a: a; }")).asInt(),
+    );
+    try testing.expectEqual(
+        @as(i64, 2),
+        (try ev.evaluate("({ f, x ? \"a\" }: let v = { a = rec { r = 1; rev = 2; s = f { inherit rev; }; }; }; in let inherit (v.${x}) r rev s; in rev) { f = a: a; }")).asInt(),
+    );
+
+    // `unsafeGetAttrPos` retains exact line/column positions on reordered acyclic `rec`.
+    const pos = try ev.evaluatePath(
+        "(builtins.unsafeGetAttrPos \"a\" (rec { a = b; b = 1; })).line",
+        "/test.nix",
+    );
+    try testing.expectEqual(@as(i64, 1), pos.asInt());
+}
+
+test "pre-lazy strict prefix, strict_param effect ordering, mapAttrs call_tail_n, and list thunk_attr parity" {
+    var capture: EffectCapture = .{};
+    var ev = try Engine.init(testing.allocator, .{ .worker_count = 0 });
+    defer ev.deinit();
+    ev.setEffectSink(.{ .context = &capture, .emit_fn = EffectCapture.emit });
+
+    // Pre-lazy strict prefix (Pass 1.5): `a` is demanded first and referenced by
+    // a lazy sibling `lazy` used across two separate `if`s (so `lazy` cannot sink
+    // or branch-float); `a` still evaluates directly into its slot before `lazy`
+    // is allocated (no thunk and no cell for `a`; only `lazy` keeps a `thunk_st`).
+    {
+        var d = try disassemble(&ev, "x: c: let a = x + 1; lazy = a * 2; in a + (if c then lazy else 0) + (if c then lazy else 0)");
+        defer d.deinit(testing.allocator);
+        try testing.expect(!d.contains("cell_init"));
+        try testing.expectEqual(@as(usize, 1), d.count("thunk_st") + d.count("thunk"));
+        try testing.expect(d.find("loc_set").? < d.find("thunk_st").?);
+    }
+    try testing.expectEqual(@as(i64, 30), (try ev.evaluate("(x: c: let a = x + 1; lazy = a * 2; in a + (if c then lazy else 0) + (if c then lazy else 0)) 5 true")).asInt());
+    try testing.expectEqual(@as(i64, 6), (try ev.evaluate("(x: c: let a = x + 1; lazy = a * 2; in a + (if c then lazy else 0) + (if c then lazy else 0)) 5 false")).asInt());
+
+    // Multi-local 1-arg value lambda sets `strict_param` ONLY when param is forced
+    // first: `c = x + 1` keeps `slot_count > 1` while `a` runs before `x`, so
+    // `"A"` MUST fire before `"B"`.
+    const ordered_trace = try ev.evaluate("let f = x: let a = builtins.trace \"A\" 1; c = x + 1; in a + a + c + c; in f (builtins.trace \"B\" 2)");
+    try testing.expectEqual(@as(i64, 8), ordered_trace.asInt());
+    try testing.expectEqual(@as(usize, 2), capture.count);
+    try testing.expectEqualStrings("A", capture.message(0));
+    try testing.expectEqualStrings("B", capture.message(1));
+
+    // `lambda_attrs` and first-forced multi-local 1-arg value lambdas set `strict_param`.
+    {
+        const pat_id = try ev.compileSource("{ a, b ? 1 }: a + b", null);
+        const pat_top = ev.getChunk(pat_id).?;
+        // Find the inner lambda chunk (first registered non-well-known chunk before top).
+        try testing.expect(pat_top.code.len > 0);
+        const inner_pat = ev.getChunk(pat_id - 1).?;
+        try testing.expect(inner_pat.scheduling.strict_param);
+
+        const let_lam_id = try ev.compileSource("x: let y = x + 1; z = y * 2; in z", null);
+        const inner_let_lam = ev.getChunk(let_lam_id - 1).?;
+        try testing.expect(inner_let_lam.scheduling.strict_param);
+    }
+
+    // `mapAttrs` `call_tail_n 2` handles uncurried 2-arg lambdas, curried arity-1
+    // lambdas, builtins, functors, and lazy recursive attrsets identically.
+    try testing.expectEqual(@as(i64, 11), (try ev.evaluate("(builtins.mapAttrs (n: v: v + 1) { a = 10; }).a")).asInt());
+    try testing.expectEqual(@as(i64, 12), (try ev.evaluate("(builtins.mapAttrs (n: let k = 2; in v: v + k) { a = 10; }).a")).asInt());
+    try testing.expectEqual(@as(i64, 5), (try ev.evaluate("(builtins.mapAttrs (builtins.seq) { a = 5; }).a")).asInt());
+    try testing.expectEqual(@as(i64, 15), (try ev.evaluate("let fn = { __functor = self: n: v: v + self.d; d = 5; }; in (builtins.mapAttrs fn { a = 10; }).a")).asInt());
+    try testing.expectEqual(@as(i64, 2), (try ev.evaluate("(rec { a = 1; m = builtins.mapAttrs (n: v: if n == \"x\" then a + 1 else v) { x = builtins.throw \"unused\"; y = 9; }; }).m.x")).asInt());
+
+    // Higher-order strict builtins (`map`, `filter`, `foldl'`, `seq`) eagerize
+    // lambda arg 0 and compact arg 1/2 without `thunk_shell`.
+    {
+        var d = try disassemble(&ev, "xs: builtins.filter (x: x > 0) (xs.items)");
+        defer d.deinit(testing.allocator);
+        try testing.expect(!anyThunkOp(&d));
+    }
+    {
+        var d = try disassemble(&ev, "a: b: builtins.seq (a + 1) (b + 2)");
+        defer d.deinit(testing.allocator);
+        try testing.expect(!d.contains("call_n"));
+        try testing.expect(!d.contains("call_tail_n"));
+        try testing.expect(d.contains("pop"));
+    }
+
+    // List element `[ a.b ]` uses `thunk_attr` (no child bytecode chunk) while
+    // remaining an unforced thunk in non-strict evaluation.
+    {
+        var d = try disassemble(&ev, "a: [ a.b ]");
+        defer d.deinit(testing.allocator);
+        try testing.expect(d.contains("thunk_attr"));
+        try testing.expect(!d.contains("thunk"));
+        try testing.expect(!d.contains("thunk_st"));
+    }
+    const list_val = try ev.evaluate("let a = { b = 1; }; in [ a.b ]");
+    try testing.expect(list_val.isList());
+    const elem0 = try ev.heap.getListItem(list_val.asObjectId(), 0);
+    try testing.expect(elem0.isThunk());
+}
+
+test "demand_prefix crosses nested lets and static attrsets; let_float inlines literals before float-out" {
+    var ev = try Engine.init(testing.allocator, .{ .worker_count = 0 });
+    defer ev.deinit();
+
+    // `let_float` Pass A runs before Pass B0: literals inside a lambda inline
+    // directly with zero upvalue captures (no `closure_cap`).
+    {
+        var d = try disassemble(&ev, "x: let y = 1; in x + y");
+        defer d.deinit(testing.allocator);
+        try testing.expect(!d.contains("closure_cap"));
+        try testing.expect(!d.contains("up_get"));
+        try testing.expect(d.contains("closure"));
+    }
+
+    // Nested `.let_in` inside a sibling lambda body propagates demand order
+    // back to outer bindings while respecting inner shadowing and cycles.
+    {
+        var d = try disassemble(&ev, "x: let f = y: let z = y + x; in z * 2; a = x + 3; in f a + a");
+        defer d.deinit(testing.allocator);
+        try testing.expect(!d.contains("thunk"));
+        try testing.expect(!d.contains("thunk_st"));
+        try testing.expect(!d.contains("cell_init"));
+    }
+    try testing.expectEqual(@as(i64, 29), (try ev.evaluate("(x: let f = y: let z = y + x; in z * 2; a = x + 3; in f a + a) 4")).asInt());
+
+    // Inner `let` shadowing an outer binding must NOT force the outer binding,
+    // even across an intervening inner `let` frame when calling a closure.
+    try testing.expectEqual(
+        @as(i64, 11),
+        (try ev.evaluate("let a = builtins.throw \"outer\"; in let a = 10; in a + 1")).asInt(),
+    );
+    try testing.expectEqual(
+        @as(i64, 20),
+        (try ev.evaluate("let z = builtins.throw \"outer\"; in let z = 10; h = y: z; in let w = 1; in h 2 + z")).asInt(),
+    );
+    // Inner `let` cycle must NOT allow demand to continue to later outer bindings.
+    try testing.expectError(
+        error.RecursiveThunk,
+        ev.evaluate("let outer = 1 / 0; in let loop = loop; in loop + outer"),
+    );
+
+    // Let-bound static attrset projection (`let s = { a = x; }; in s.a`) propagates
+    // demand and stays cycle-safe on self-referential static attrsets.
+    try testing.expectEqual(
+        @as(i64, 14),
+        (try ev.evaluate("(n: let a = n + 1; s = { k = a; unused = builtins.throw \"u\"; }; in s.k + a) 6")).asInt(),
+    );
+    try testing.expectError(
+        error.RecursiveThunk,
+        ev.evaluate("let s = { k = s.k; }; in s.k"),
+    );
+}
