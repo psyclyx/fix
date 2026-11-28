@@ -8,11 +8,9 @@
 const std = @import("std");
 const types = @import("runtime").types;
 const Value = @import("runtime").value.Value;
-const Chunk = @import("../bytecode.zig").chunk.Chunk;
 
 pub const memo_size: usize = 1 << 13; // 8192 × 32B = 256 KiB
 pub const attr_cache_size: usize = 8192; // 8192 × 16B = 128 KiB
-pub const call_ic_size: usize = 256;
 
 /// 32-byte thunk-memo slot (2 per 64-byte cache line, zero splits).
 /// `count_plus1 == 0` is the empty sentinel (1..3 = 0..2 upvalues).
@@ -41,23 +39,14 @@ pub const AttrCacheSlot = extern struct {
     }
 };
 
-pub const CallICSlot = struct {
-    caller_chunk_id: types.ChunkId,
-    caller_ip: u32,
-    callee_chunk_id: types.ChunkId,
-    callee_ch_ptr: ?*const Chunk,
-};
-
 pub const Caches = struct {
     heap_token: u64,
     thunk_memo: [memo_size]MemoSlot,
     attr_cache: [attr_cache_size]AttrCacheSlot,
-    call_ic: [call_ic_size]CallICSlot,
 
     noinline fn resetForToken(self: *Caches, token: u64) void {
         @memset(std.mem.asBytes(&self.thunk_memo), 0);
         @memset(std.mem.asBytes(&self.attr_cache), 0);
-        @memset(std.mem.asBytes(&self.call_ic), 0);
         self.heap_token = token;
     }
 };

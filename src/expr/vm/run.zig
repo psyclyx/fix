@@ -22,6 +22,7 @@ const bytecode_mod = @import("../bytecode.zig");
 const opcode = bytecode_mod.opcode;
 const OpCode = opcode.OpCode;
 const heap_mod = @import("runtime").heap;
+const int_mod = @import("runtime").int;
 const numeric = @import("runtime").numeric;
 const prof = @import("../probe.zig").prof;
 const prof_census = @import("../probe.zig").prof_census;
@@ -264,6 +265,12 @@ fn opGetUpvalueRet(vm: *VM, frame: *Frame, code: []const u8, ip: usize, stop_dep
 
 fn opAddInt(vm: *VM, frame: *Frame, code: []const u8, ip: usize, stop_depth: usize) anyerror!void {
     frame.ip = ip;
+    const ops = stack.binTop(vm);
+    if (ops.left.isInt() and ops.right.isInt()) {
+        stack.dropBin(vm);
+        try stack.push(vm, try int_mod.make(vm.heap, ops.left.asInt() + ops.right.asInt()));
+        return dispatch(vm, frame, code, ip, stop_depth);
+    }
     // Force both operands in place (they stay on the stack, so a GC at
     // either force keeps both rooted); drop only after. `forceAt` is the
     // GC-safe primitive — never `forceValue(pop())`. See vm/force.zig.
@@ -293,6 +300,10 @@ fn opSubInt(vm: *VM, frame: *Frame, code: []const u8, ip: usize, stop_depth: usi
     frame.ip = ip;
     const b = stack.pop(vm);
     const a = stack.pop(vm);
+    if (a.isInt() and b.isInt()) {
+        try stack.push(vm, try int_mod.make(vm.heap, a.asInt() - b.asInt()));
+        return dispatch(vm, frame, code, ip, stop_depth);
+    }
     try stack.push(vm, try numeric.sub(vm.heap, a, b));
     return dispatch(vm, frame, code, ip, stop_depth);
 }
@@ -414,6 +425,12 @@ fn opNeqNull(vm: *VM, frame: *Frame, code: []const u8, ip: usize, stop_depth: us
 fn opLt(vm: *VM, frame: *Frame, code: []const u8, ip: usize, stop_depth: usize) anyerror!void {
     frame.ip = ip;
     const ops = stack.binTop(vm);
+    if (ops.left.isInt() and ops.right.isInt()) {
+        const result = ops.left.asInt() < ops.right.asInt();
+        stack.dropBin(vm);
+        try stack.push(vm, Value.boolVal(result));
+        return dispatch(vm, frame, code, ip, stop_depth);
+    }
     const r = try equality.compareValues(vm, ops.left, ops.right);
     stack.dropBin(vm);
     try stack.push(vm, Value.boolVal(r == .lt));
@@ -423,6 +440,12 @@ fn opLt(vm: *VM, frame: *Frame, code: []const u8, ip: usize, stop_depth: usize) 
 fn opLte(vm: *VM, frame: *Frame, code: []const u8, ip: usize, stop_depth: usize) anyerror!void {
     frame.ip = ip;
     const ops = stack.binTop(vm);
+    if (ops.left.isInt() and ops.right.isInt()) {
+        const result = ops.left.asInt() <= ops.right.asInt();
+        stack.dropBin(vm);
+        try stack.push(vm, Value.boolVal(result));
+        return dispatch(vm, frame, code, ip, stop_depth);
+    }
     const r = try equality.compareValues(vm, ops.left, ops.right);
     stack.dropBin(vm);
     try stack.push(vm, Value.boolVal(r == .lt or r == .eq));
@@ -432,6 +455,12 @@ fn opLte(vm: *VM, frame: *Frame, code: []const u8, ip: usize, stop_depth: usize)
 fn opGt(vm: *VM, frame: *Frame, code: []const u8, ip: usize, stop_depth: usize) anyerror!void {
     frame.ip = ip;
     const ops = stack.binTop(vm);
+    if (ops.left.isInt() and ops.right.isInt()) {
+        const result = ops.left.asInt() > ops.right.asInt();
+        stack.dropBin(vm);
+        try stack.push(vm, Value.boolVal(result));
+        return dispatch(vm, frame, code, ip, stop_depth);
+    }
     const r = try equality.compareValues(vm, ops.left, ops.right);
     stack.dropBin(vm);
     try stack.push(vm, Value.boolVal(r == .gt));
@@ -441,6 +470,12 @@ fn opGt(vm: *VM, frame: *Frame, code: []const u8, ip: usize, stop_depth: usize) 
 fn opGte(vm: *VM, frame: *Frame, code: []const u8, ip: usize, stop_depth: usize) anyerror!void {
     frame.ip = ip;
     const ops = stack.binTop(vm);
+    if (ops.left.isInt() and ops.right.isInt()) {
+        const result = ops.left.asInt() >= ops.right.asInt();
+        stack.dropBin(vm);
+        try stack.push(vm, Value.boolVal(result));
+        return dispatch(vm, frame, code, ip, stop_depth);
+    }
     const r = try equality.compareValues(vm, ops.left, ops.right);
     stack.dropBin(vm);
     try stack.push(vm, Value.boolVal(r == .gt or r == .eq));

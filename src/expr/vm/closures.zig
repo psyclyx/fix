@@ -1,9 +1,6 @@
 //! Closure creation and upvalue capture, bytecode/deferred thunk materialisation
 //! from capture descriptors (with trivial-body short-circuits), and function calls
-//! (doCall / callValue / doCallN, tail calls, partial applications), fronted by a
-//! per-call-site inline cache.
-//! Concurrency: the call IC is private to each evaluator OS thread's lazily
-//! allocated cache bundle and heap-token-gated across evaluator instances.
+//! (doCall / callValue / doCallN, tail calls, partial applications).
 const std = @import("std");
 const vm_mod = @import("context.zig");
 const rt_builtins = @import("runtime").builtins;
@@ -31,7 +28,6 @@ const trace_log = @import("trace_log.zig");
 const prof = @import("../probe.zig").prof;
 const prof_census = @import("../probe.zig").prof_census;
 const run_mod = @import("run.zig");
-const thread_caches = @import("thread_caches.zig");
 
 const VM = vm_mod.VM;
 const Frame = vm_mod.Frame;
@@ -365,43 +361,6 @@ inline fn recordBytecodeThunkCreate(self: *VM, id: types.ObjectId, frame: *const
 
 // ---- calls ----
 
-/// Per-call-site inline cache. Caches the (chunk_id → Chunk*) lookup
-/// at every `call`/`call_tail` site keyed by the caller's
-/// (chunk_id, ip). On hit the registry hashtable lookup is skipped.
-///
-/// Heap-token gated: chunk_ids aren't unique across Engine
-/// instances (each registry starts at 0), and the IC outlives individual VMs,
-/// so a stale `ch_ptr` from a prior eval would point at a freed
-/// chunk. Matching `heap_token` invalidates the cache when the
-/// evaluator changes — same trick the attr IC uses.
-inline fn callICIndex(caller_chunk_id: ChunkId, caller_ip: u32) usize {
-    const mixed: u64 = (@as(u64, caller_chunk_id) *% 0x9E3779B97F4A7C15) ^ @as(u64, caller_ip);
-    return @intCast(mixed % thread_caches.call_ic_size);
-}
-
-/// Resolve a closure's Chunk*, consulting the per-call-site IC keyed
-/// by the current frame's (chunk_id, ip). On miss the slot is
-/// updated to the observed callee. Used by `doCall` / `doTailCall`.
-inline fn closureChunkViaIC(self: *VM, callee_chunk_id: ChunkId) !*const Chunk {
-    const caller = stack.currentFrame(self);
-    const idx = callICIndex(caller.chunk_id, @intCast(caller.ip));
-    const slot = &thread_caches.getForToken(self.allocator, self.heap.token).call_ic[idx];
-    if (slot.callee_ch_ptr) |ch| {
-        if (slot.caller_chunk_id == caller.chunk_id and
-            slot.caller_ip == caller.ip and
-            slot.callee_chunk_id == callee_chunk_id)
-            return ch;
-    }
-    const ch = self.registry.get(callee_chunk_id) orelse return error.InvalidChunk;
-    slot.* = .{
-        .caller_chunk_id = caller.chunk_id,
-        .caller_ip = @intCast(caller.ip),
-        .callee_chunk_id = callee_chunk_id,
-        .callee_ch_ptr = ch,
-    };
-    return ch;
-}
-
 /// Hard cap on merged-chain arity; see `types.max_uncurry_arity`. Used
 /// to size the on-stack arg buffers in the PAP machinery below.
 const max_uncurry_arity: u16 = types.max_uncurry_arity;
@@ -426,6 +385,20 @@ pub inline fn forceStrictArgs(self: *VM, ch: *const Chunk, args_base: u32, n: u1
 pub fn doCall(self: *VM, callee: Value, arg: Value) !void {
     const t = prof.start(.do_call);
     defer prof.end(.do_call, t);
+    // Fast path: 1-arg Nix closure pushes the argument and frame directly with
+    // no forcing and no heap allocation (cannot trigger GC), so skip GC root
+    // scoping on the overwhelmingly common call path.
+    if (callee.isNixClosure()) {
+        const closure = try closureRef(self, callee);
+        const ch = self.registry.get(closure.chunk_id) orelse return error.InvalidChunk;
+        if (ch.arity == 1) {
+            try stack.push(self, arg); // arg is first local
+            return stack.pushFrame(self, ch, closure.chunk_id, 1, closure.upvalues, closure.owner, true);
+        }
+        // Uncurried closure, one arg supplied → under-applied PAP.
+        const id = try self.heap.addPartialApp(callee, &.{arg});
+        return stack.push(self, Value.partialApp(id));
+    }
     // GC: root callee+arg for the call — they were popped off the
     // operand stack into Zig locals, so a force inside the call must not sweep
     // them. See callValue / force.RootScope. Compiles away w/o GC.
@@ -433,19 +406,7 @@ pub fn doCall(self: *VM, callee: Value, arg: Value) !void {
     defer force.rootsEnd(self, gc_roots);
     force.rootKeep(self, callee);
     force.rootKeep(self, arg);
-    if (callee.isNixClosure()) {
-        const closure = try closureRef(self, callee);
-        const ch = try closureChunkViaIC(self, closure.chunk_id);
-        if (ch.arity != 1) {
-            // Uncurried closure, one arg supplied → under-applied PAP.
-            // (arity == 1 is the overwhelmingly common path and stays
-            // branch-cheap below.)
-            const id = try self.heap.addPartialApp(callee, &.{arg});
-            return stack.push(self, Value.partialApp(id));
-        }
-        try stack.push(self, arg); // arg is first local
-        try stack.pushFrame(self, ch, closure.chunk_id, 1, closure.upvalues, closure.owner, true);
-    } else if (callee.isPartialApp()) {
+    if (callee.isPartialApp()) {
         try applyToPartial(self, callee, arg);
     } else if (callee.isBuiltin()) {
         try stack.push(self, try access.applyBuiltin(self, callee.asBuiltinId(), &.{arg}));
@@ -485,6 +446,17 @@ fn applyToPartial(self: *VM, pap: Value, arg: Value) !void {
 pub fn doTailCall(self: *VM, callee: Value, arg: Value) !void {
     const t = prof.start(.do_tail_call);
     defer prof.end(.do_tail_call, t);
+    // Fast path: 1-arg Nix closure replaces the current frame with no forcing
+    // or heap allocation (cannot trigger GC).
+    if (callee.isNixClosure()) {
+        const closure = try closureRef(self, callee);
+        const ch = self.registry.get(closure.chunk_id) orelse return error.InvalidChunk;
+        if (ch.arity == 1) {
+            return replaceCurrentFrame(self, ch, closure.chunk_id, arg, closure.upvalues, closure.owner);
+        }
+        const id = try self.heap.addPartialApp(callee, &.{arg});
+        return stack.push(self, Value.partialApp(id));
+    }
     // GC: `arg` and the walked `current` are held in Zig locals across
     // forcing calls (applyToPartial/applyBuiltin*/callAttrFunctor) — none are on
     // the operand stack here — so root them. `current` is re-rooted after each
@@ -498,11 +470,8 @@ pub fn doTailCall(self: *VM, callee: Value, arg: Value) !void {
         switch (current.kind()) {
             .closure => {
                 const closure = try closureRef(self, current);
-                const ch = try closureChunkViaIC(self, closure.chunk_id);
+                const ch = self.registry.get(closure.chunk_id) orelse return error.InvalidChunk;
                 if (ch.arity != 1) {
-                    // Uncurried closure, one arg → under-applied PAP value.
-                    // The following `ret` returns it (mirrors the builtin
-                    // tail-call case below).
                     const id = try self.heap.addPartialApp(current, &.{arg});
                     return stack.push(self, Value.partialApp(id));
                 }
@@ -510,11 +479,6 @@ pub fn doTailCall(self: *VM, callee: Value, arg: Value) !void {
                 return;
             },
             .partial_app => {
-                // Saturation here pushes a fresh frame (non-tail) rather
-                // than reusing the current one — rare (a PAP saturating in
-                // tail position via a single arg); direct multi-arg tail
-                // spines go through `call_tail_n`, which DOES reuse the
-                // frame. Correctness preserved; depth grows by 1 here.
                 try applyToPartial(self, current, arg);
                 return;
             },
@@ -625,7 +589,7 @@ pub fn doCallN(self: *VM, n: u16) !void {
     const callee = self.stack[base - 1];
     if (callee.isNixClosure()) {
         const closure = try closureRef(self, callee);
-        const ch = try closureChunkViaIC(self, closure.chunk_id);
+        const ch = self.registry.get(closure.chunk_id) orelse return error.InvalidChunk;
         if (ch.arity == n) {
             // Saturated: drop the callee from below the args (shift the
             // args down one slot), then push one frame over the n args.
@@ -684,7 +648,7 @@ pub fn doTailCallN(self: *VM, n: u16) !void {
     const callee = self.stack[base - 1];
     if (callee.isNixClosure()) {
         const closure = try closureRef(self, callee);
-        const ch = try closureChunkViaIC(self, closure.chunk_id);
+        const ch = self.registry.get(closure.chunk_id) orelse return error.InvalidChunk;
         if (ch.arity == n) {
             try forceStrictArgs(self, ch, base, n);
             return replaceCurrentFrameMulti(self, ch, closure.chunk_id, base, n, closure.upvalues, closure.owner);
