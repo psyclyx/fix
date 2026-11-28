@@ -412,7 +412,7 @@ const max_uncurry_arity: u16 = types.max_uncurry_arity;
 /// is value-preserving; doing it before the body runs recovers the
 /// single-param eager-arg optimization for the multi-param case and stops
 /// lazy-thunk chains from accumulating in accumulator-style recursion.
-inline fn forceStrictArgs(self: *VM, ch: *const Chunk, args_base: u32, n: u16) !void {
+pub inline fn forceStrictArgs(self: *VM, ch: *const Chunk, args_base: u32, n: u16) !void {
     var mask = ch.strict_params;
     while (mask != 0) {
         const i = @ctz(mask);
@@ -748,6 +748,48 @@ pub fn callValue(self: *VM, callee: Value, arg: Value) !Value {
         return callValue(self, callable, arg);
     }
     return trace.notCallableError(self, callee);
+}
+
+/// Apply `callee` to two arguments in one step. When `callee` is an uncurried
+/// 2-arg Nix closure or a >=2-arg builtin, bypasses the throwaway intermediate
+/// `PartialApp` / `BuiltinClosure` allocation that two sequential `callValue`
+/// calls would incur (hot in `foldl'`, `sort`, `zipAttrsWith`, `filterSource`).
+pub fn callValue2(self: *VM, callee: Value, arg0: Value, arg1: Value) !Value {
+    const t = prof.start(.call_value);
+    defer prof.end(.call_value, t);
+    const gc_roots = force.rootsBegin(self);
+    defer force.rootsEnd(self, gc_roots);
+    force.rootKeep(self, callee);
+    force.rootKeep(self, arg0);
+    force.rootKeep(self, arg1);
+    if (callee.isNixClosure()) {
+        const closure = try closureRef(self, callee);
+        const ch = self.registry.get(closure.chunk_id) orelse return error.InvalidChunk;
+        if (ch.arity == 2) {
+            const args_base = self.sp;
+            try stack.push(self, arg0);
+            try stack.push(self, arg1);
+            forceStrictArgs(self, ch, args_base, 2) catch |err| {
+                self.sp = args_base;
+                return err;
+            };
+            return runIsolatedFrame(self, ch, closure.chunk_id, 2, closure.upvalues, closure.owner, true);
+        }
+        if (ch.arity == 1) {
+            try stack.push(self, arg0);
+            const partial = try force.forceValue(self, try runIsolatedFrame(self, ch, closure.chunk_id, 1, closure.upvalues, closure.owner, true));
+            return callValue(self, partial, arg1);
+        }
+        const id = try self.heap.addPartialApp(callee, &.{ arg0, arg1 });
+        return Value.partialApp(id);
+    } else if (callee.isBuiltin()) {
+        const builtin_id = callee.asBuiltinId();
+        if (rt_builtins.arity(@enumFromInt(builtin_id)) >= 2) {
+            return access.applyBuiltin(self, builtin_id, &.{ arg0, arg1 });
+        }
+    }
+    const partial = try callValue(self, callee, arg0);
+    return callValue(self, partial, arg1);
 }
 
 /// `callValue` for a partial-application callee: extend if still

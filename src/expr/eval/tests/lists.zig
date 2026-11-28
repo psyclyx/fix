@@ -148,3 +148,36 @@ test "foldl' on an empty list returns the seed without calling the operator" {
     defer std_testing.allocator.free(result);
     try std_testing.expectEqualStrings("5", result);
 }
+
+test "genList identity/constant fast paths and foldl'/callValue2 callable forms" {
+    const id_list = try renderForTest("builtins.genList (i: i) 5");
+    defer std_testing.allocator.free(id_list);
+    try std_testing.expectEqualStrings("[ 0 1 2 3 4 ]", id_list);
+
+    const const_list = try renderForTest("builtins.genList (_: 7) 4");
+    defer std_testing.allocator.free(const_list);
+    try std_testing.expectEqualStrings("[ 7 7 7 7 ]", const_list);
+
+    // Arity-1 foldl' callback returning a thunk that resolves to a function.
+    const thunk_partial = try renderForTest(
+        "builtins.foldl' (acc: let step = x: acc + x; in step) 0 [ 1 2 3 4 ]",
+    );
+    defer std_testing.allocator.free(thunk_partial);
+    try std_testing.expectEqualStrings("10", thunk_partial);
+
+    // Builtin and functor callees through callValue2 (sort / zipAttrsWith / foldl').
+    const builtin_fold = try renderForTest("builtins.foldl' builtins.add 0 [ 10 20 30 ]");
+    defer std_testing.allocator.free(builtin_fold);
+    try std_testing.expectEqualStrings("60", builtin_fold);
+
+    const functor_fold = try renderForTest(
+        "builtins.foldl' { __functor = self: a: b: a + b; } 1 [ 2 3 4 ]",
+    );
+    defer std_testing.allocator.free(functor_fold);
+    try std_testing.expectEqualStrings("10", functor_fold);
+
+    // Strict arg error order on arity-2 foldl' preserves lazy seed when unused.
+    const lazy_seed = try renderForTest("builtins.foldl' (_: x: x) (builtins.throw \"seed\") [ 42 ]");
+    defer std_testing.allocator.free(lazy_seed);
+    try std_testing.expectEqualStrings("42", lazy_seed);
+}

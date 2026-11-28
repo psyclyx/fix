@@ -152,8 +152,7 @@ pub fn reportUnsupportedType(self: *VM, unsupported: *const nar.Unsupported, err
 pub fn filterSourceAccepts(self: *VM, pred: Value, path: []const u8, kind: file_cache.FileCache.FileKind) !bool {
     const path_value = Value.string(try self.intern.intern(path));
     const kind_value = Value.string(try self.intern.intern(kind.nixTypeName()));
-    const partial = try vm_closures.callValue(self, pred, path_value);
-    const result = try vm_force.forceValue(self, try vm_closures.callValue(self, partial, kind_value));
+    const result = try vm_force.forceValue(self, try vm_closures.callValue2(self, pred, path_value, kind_value));
     if (!result.isBool()) return error.TypeError;
     return result.asBool();
 }

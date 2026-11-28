@@ -150,8 +150,7 @@ pub fn builtinZipAttrsWith(self: *VM, func_arg: Value, list_arg: Value) !Value {
 }
 
 pub fn builtinZipAttrsValue(self: *VM, func_arg: Value, name_arg: Value, values_arg: Value) !Value {
-    const partial = try vm_closures.callValue(self, func_arg, name_arg);
-    return vm_closures.callValue(self, partial, values_arg);
+    return vm_closures.callValue2(self, func_arg, name_arg, values_arg);
 }
 
 pub fn attrEntryNameIndex(entries: []const heap_mod.AttrEntry, name: InternId) ?usize {
@@ -295,8 +294,7 @@ pub fn builtinMapAttrs(self: *VM, fn_arg: Value, attrs_arg: Value) !Value {
 
 pub fn builtinMapAttrValue(self: *VM, func_arg: Value, name_arg: Value, value_arg: Value) !Value {
     const func = try vm_force.forceValue(self, func_arg);
-    const partial = try vm_closures.callValue(self, func, name_arg);
-    return vm_closures.callValue(self, partial, value_arg);
+    return vm_closures.callValue2(self, func, name_arg, value_arg);
 }
 
 pub fn builtinFunctionArgs(self: *VM, arg: Value) !Value {

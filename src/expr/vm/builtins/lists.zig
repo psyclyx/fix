@@ -18,7 +18,9 @@ const attrsets = @import("attrsets.zig");
 const vm_force = @import("../force.zig");
 const vm_equality = @import("../equality.zig");
 const vm_closures = @import("../closures.zig");
+const vm_stack = @import("../stack.zig");
 const vm_strings = @import("../strings.zig");
+const opcode_mod = @import("../../bytecode/opcode.zig");
 const prof = @import("../../probe.zig").prof;
 const prof_census = @import("../../probe.zig").prof_census;
 const prof_math = @import("../../probe.zig").prof_math;
@@ -154,8 +156,7 @@ pub fn builtinListToAttrs(self: *VM, arg: Value) !Value {
 }
 
 pub fn callComparator(self: *VM, cmp: Value, left: Value, right: Value) !bool {
-    const partial = try vm_closures.callValue(self, cmp, left);
-    const result = try vm_force.forceValue(self, try vm_closures.callValue(self, partial, right));
+    const result = try vm_force.forceValue(self, try vm_closures.callValue2(self, cmp, left, right));
     if (!result.isBool()) return error.TypeError;
     return result.asBool();
 }
@@ -483,6 +484,48 @@ pub fn builtinGenList(self: *VM, fn_arg: Value, count_arg: Value) !Value {
     const out = try self.allocator.alloc(Value, len);
     defer self.allocator.free(out);
 
+    // Direct fast paths for zero-capture trivial 1-arg lambdas:
+    // - identity `i: i` (`loc_get_ret #0; halt`) -> `[0, 1, ..., len-1]` directly
+    // - constant `_: C` (`push_const_ret #idx; halt` or `push_null/true/false; ret; halt`) -> `[C, C, ...]`
+    // Avoids allocating `len` `genlist_apply` thunks + `len` forced frames on
+    // the pervasive `builtins.genList (i: i) n` idiom.
+    if (func.isFunction()) {
+        if (self.registry.slot(func.asFunctionChunkId())) |slot| {
+            const ch = slot.ptr;
+            if (ch.arity == 1 and ch.code.len >= 3) {
+                const op0: opcode_mod.OpCode = @enumFromInt(ch.code[0]);
+                if (op0 == .loc_get_ret and ch.code.len == 3 and ch.code[1] == 0 and
+                    @as(opcode_mod.OpCode, @enumFromInt(ch.code[2])) == .halt)
+                {
+                    for (out, 0..) |*value, i| value.* = Value.int(@intCast(i));
+                    return Value.list(try self.heap.addList(out));
+                }
+                if (op0 == .push_const_ret and ch.code.len == 4 and
+                    @as(opcode_mod.OpCode, @enumFromInt(ch.code[3])) == .halt)
+                {
+                    const idx = std.mem.readInt(u16, ch.code[1..3], .little);
+                    if (idx < ch.constants.len) {
+                        @memset(out, ch.constants[idx]);
+                        return Value.list(try self.heap.addList(out));
+                    }
+                }
+                if ((op0 == .push_null or op0 == .push_true or op0 == .push_false) and ch.code.len == 3 and
+                    @as(opcode_mod.OpCode, @enumFromInt(ch.code[1])) == .ret and
+                    @as(opcode_mod.OpCode, @enumFromInt(ch.code[2])) == .halt)
+                {
+                    const lit: Value = switch (op0) {
+                        .push_null => Value.null_val,
+                        .push_true => Value.boolVal(true),
+                        .push_false => Value.boolVal(false),
+                        else => unreachable,
+                    };
+                    @memset(out, lit);
+                    return Value.list(try self.heap.addList(out));
+                }
+            }
+        }
+    }
+
     // Each element is one bytecode thunk over `genlist_apply`, with upvalues
     // `[func, index]`. Submit heavy user functions for speculative forcing.
     const apply_chunk_id = self.registry.well_known.genlist_apply;
@@ -705,18 +748,60 @@ pub fn builtinFoldlStrict(self: *VM, op_arg: Value, nul_arg: Value, list_arg: Va
     }
     vm_force.forceListAccelerate(self, list_id, items);
     // GC: `acc` becomes a NEW value produced by `op` (not reachable through any
-    // argument) and is held across the next iteration's call/force. Root the
-    // running accumulator so it survives collection between iterations. (`op`
-    // and `list`/its elements are covered by the arg roots; the seed `nul_arg`
-    // is an arg until the first iteration overwrites `acc`.)
-    const gc_roots = vm_force.rootsBegin(self);
-    defer vm_force.rootsEnd(self, gc_roots);
+    // argument) and is held across the next iteration's call/force. Keep `acc`
+    // in a SINGLE overwritten root slot (`acc_scope`) rather than appending
+    // once per iteration — otherwise a long strict fold (e.g. string-churn)
+    // retains every dead intermediate accumulator in `gc_roots.temporary`.
+    const op_scope = vm_force.rootsBegin(self);
+    defer vm_force.rootsEnd(self, op_scope);
+    vm_force.rootKeep(self, op);
+    const acc_scope = vm_force.rootsBegin(self);
+    defer vm_force.rootsEnd(self, acc_scope);
     const n = items.len;
+    if (n == 0) return acc;
+
+    // Fast path: hoist Nix closure + chunk lookup outside the loop to skip
+    // per-iteration PartialApp allocation, closureRef, and registry lookup.
+    if (op.isNixClosure()) {
+        const closure = try vm_closures.closureRef(self, op);
+        const ch = self.registry.get(closure.chunk_id) orelse return error.InvalidChunk;
+        if (ch.arity == 2) {
+            var i: usize = 0;
+            while (i < n) : (i += 1) {
+                const item = try self.heap.getListItem(list_id, i);
+                const args_base = self.sp;
+                try vm_stack.push(self, acc);
+                try vm_stack.push(self, item);
+                vm_closures.forceStrictArgs(self, ch, args_base, 2) catch |err| {
+                    self.sp = args_base;
+                    return err;
+                };
+                const raw = try vm_closures.runIsolatedFrame(self, ch, closure.chunk_id, 2, closure.upvalues, closure.owner, true);
+                acc = try vm_force.forceValue(self, raw);
+                vm_force.rootsEnd(self, acc_scope);
+                vm_force.rootKeep(self, acc);
+            }
+            return acc;
+        }
+        if (ch.arity == 1) {
+            var i: usize = 0;
+            while (i < n) : (i += 1) {
+                const item = try self.heap.getListItem(list_id, i);
+                try vm_stack.push(self, acc);
+                const partial = try vm_force.forceValue(self, try vm_closures.runIsolatedFrame(self, ch, closure.chunk_id, 1, closure.upvalues, closure.owner, true));
+                acc = try vm_force.forceValue(self, try vm_closures.callValue(self, partial, item));
+                vm_force.rootsEnd(self, acc_scope);
+                vm_force.rootKeep(self, acc);
+            }
+            return acc;
+        }
+    }
+
     var i: usize = 0;
     while (i < n) : (i += 1) {
         const item = try self.heap.getListItem(list_id, i);
-        const partial = try vm_closures.callValue(self, op, acc);
-        acc = try vm_force.forceValue(self, try vm_closures.callValue(self, partial, item));
+        acc = try vm_force.forceValue(self, try vm_closures.callValue2(self, op, acc, item));
+        vm_force.rootsEnd(self, acc_scope);
         vm_force.rootKeep(self, acc);
     }
 
