@@ -7,6 +7,7 @@ const types = @import("runtime").types;
 const builtins = @import("runtime").builtins;
 const scope = @import("../scope.zig");
 const fold = @import("../fold.zig");
+const access = @import("../access.zig");
 const attr_names = @import("../attr_names.zig");
 const model = @import("model.zig");
 const finalize = @import("finalize.zig");
@@ -95,7 +96,26 @@ pub const Walker = struct {
     skips: std.ArrayListUnmanaged(usize) = .empty,
     next_cluster_id: u32 = 0,
     once_depth: u32 = 0,
+    /// Dynamic call-multiplicity depth: incremented by escaping lambdas
+    /// (may run many times), NOT by directly-applied one-shot lambdas.
     many_depth: u32 = 0,
+    /// Lexical lambda-nesting depth (Lévy level for full-laziness floats).
+    /// Incremented by every lambda, including directly-applied ones.
+    levy_depth: u32 = 0,
+    /// Number of immediately-applied arguments pending on the current `apply`
+    /// spine. Consumed by `.lambda` / `.lambda_attrs` (proving one-shot
+    /// cardinality) and cleared on every other non-`.parens` node.
+    pending_apply_args: u32 = 0,
+    /// Enclosing plain static `.attr_path` node when walking its root (through
+    /// parens), null everywhere else. Drives non-escaping attrset scalar
+    /// replacement in `let_float/planner.zig`.
+    enclosing_attr_path: ?*const Node = null,
+    /// True while descending `attr_or.attr_path`'s lookup chain — its
+    /// `.attr_path` nodes must stay intact for `compileAttrOr`.
+    in_attr_or_path: bool = false,
+    /// True on the top expression of an `inherit (src) name;` entry — its
+    /// outermost `.attr_path` must stay intact for `let.zig`/`attrs.zig`.
+    in_inherit_expr: bool = false,
     cur_branch: u32 = invalid_branch,
     /// Innermost enclosing lambda (index into `tables.lambdas`), tracked
     /// only under the full-lazy gate.
@@ -119,7 +139,7 @@ pub const Walker = struct {
     }
 
     fn pushBinder(self: *Walker, name_id: InternId, cluster: u32, active_index: u32, binding: BindingId) !void {
-        return self.pushBinderAt(name_id, cluster, active_index, binding, @intCast(self.many_depth));
+        return self.pushBinderAt(name_id, cluster, active_index, binding, @intCast(self.levy_depth));
     }
 
     fn pushBinderAt(self: *Walker, name_id: InternId, cluster: u32, active_index: u32, binding: BindingId, level: u16) !void {
@@ -208,7 +228,7 @@ pub const Walker = struct {
     /// classify `.builtin` instead of `.dynamic`, staying movable while the
     /// shadow check still guards against crossing a binder that introduces
     /// the hook.
-    fn refName(self: *Walker, name_id: InternId, site: ?*const Node, pinned: bool, static_fallback: bool) !void {
+    fn refName(self: *Walker, name_id: InternId, site: ?*const Node, attr_path_site: ?*const Node, pinned: bool, static_fallback: bool) !void {
         if (self.c.let_float.full_lazy) try self.ua.tables.logMention(name_id);
         var found: ?usize = self.by_name.get(name_id);
         // `inherit`-outer skip-slot: resolution skips the binding's own
@@ -249,6 +269,7 @@ pub const Walker = struct {
                     .shadow_mark = self.ua.tables.log_len,
                     .in_rhs_of = ctx.cur_rhs,
                     .branch = self.cur_branch,
+                    .attr_path_site = if (pinned) null else attr_path_site,
                     .pinned = pinned,
                 });
             }
@@ -265,11 +286,11 @@ pub const Walker = struct {
     }
 
     fn refWord(self: *Walker, word: []const u8) !void {
-        try self.refName(try self.c.intern.intern(word), null, true, false);
+        try self.refName(try self.c.intern.intern(word), null, null, true, false);
     }
 
     fn refSpecialWord(self: *Walker, word: []const u8) !void {
-        try self.refName(try self.c.intern.intern(word), null, true, true);
+        try self.refName(try self.c.intern.intern(word), null, null, true, true);
     }
 
     /// Mirror of `refs.zig walkIdentifiersInSpan`: mentions inside `${…}`
@@ -342,7 +363,7 @@ pub const Walker = struct {
     fn sealMfe(self: *Walker, node: *const Node, facts: Facts, cand_start: usize) !void {
         if (facts.opaq) return;
         if (self.cur_lambda == model.invalid_lambda) return;
-        if (facts.level >= self.many_depth) return;
+        if (facts.level >= self.levy_depth) return;
         if (self.cur_rhs_root == node) return; // whole named RHS: pass B0 owns it
         // Work gate: a tiny apply's shared work is smaller than the thunk
         // creation every closure of the dest lambda now pays up front.
@@ -377,6 +398,12 @@ pub const Walker = struct {
     fn walk(self: *Walker, node: *const Node) anyerror!void {
         const spine_prefix = self.in_apply_func;
         self.in_apply_func = false;
+        const pending_args = self.pending_apply_args;
+        self.pending_apply_args = 0;
+        const attr_site = self.enclosing_attr_path;
+        self.enclosing_attr_path = null;
+        const is_inherit_expr = self.in_inherit_expr;
+        self.in_inherit_expr = false;
         switch (node.tag) {
             .integer, .float_val, .uri => {},
             // `<name>` desugars through the `__nixPath` identifier.
@@ -404,7 +431,7 @@ pub const Walker = struct {
             .identifier => {
                 const atom = node.data.atom;
                 if (atom.len == 0) { // synthetic (full-laziness float name)
-                    try self.refName(@intCast(atom.offset), node, false, false);
+                    try self.refName(@intCast(atom.offset), node, attr_site, false, false);
                     return;
                 }
                 // `__curPos` is intercepted by `compileIdent` BEFORE local
@@ -412,7 +439,7 @@ pub const Walker = struct {
                 // `__curPos` (matching Nix, where it is a parse-time form).
                 const text = self.c.source[atom.offset .. atom.offset + atom.len];
                 if (std.mem.eql(u8, text, "__curPos")) return;
-                try self.refName(try self.c.intern.intern(text), node, false, false);
+                try self.refName(try self.c.intern.intern(text), node, attr_site, false, false);
             },
             .unary_op => {
                 // `-e` lowers to `__sub 0 e` when a lexical `__sub` exists.
@@ -431,7 +458,9 @@ pub const Walker = struct {
                 self.sub = .{};
                 const cand_start = self.ua.mfes.items.len;
                 self.in_apply_func = true;
+                self.pending_apply_args = pending_args + 1;
                 try self.walk(node.data.apply.func);
+                self.pending_apply_args = 0;
                 // Argument positions are runtime-adaptive/lazy thunks.
                 self.once_depth += 1;
                 try self.walk(node.data.apply.arg);
@@ -448,7 +477,8 @@ pub const Walker = struct {
             .lambda => {
                 const start = self.stack.items.len;
                 const lam = node.data.lambda;
-                const introduced: u16 = @intCast(self.many_depth + 1);
+                const is_one_shot = pending_args > 0;
+                const introduced: u16 = @intCast(self.levy_depth + 1);
                 const saved_lambda = self.cur_lambda;
                 if (self.c.let_float.full_lazy) {
                     try self.ua.walked.put(self.ua.allocator, node, {});
@@ -477,9 +507,13 @@ pub const Walker = struct {
                 ), invalid_cluster, 0, invalid_binding, introduced);
                 const saved_sub = self.sub;
                 self.sub = .{};
-                self.many_depth += 1;
+                self.levy_depth += 1;
+                if (!is_one_shot) self.many_depth += 1;
+                self.pending_apply_args = if (is_one_shot) pending_args - 1 else 0;
                 try self.walk(lam.body);
-                self.many_depth -= 1;
+                self.pending_apply_args = 0;
+                if (!is_one_shot) self.many_depth -= 1;
+                self.levy_depth -= 1;
                 // Binders inside this lambda all sit at level >= introduced;
                 // outer binders were pushed at <= introduced - 1. Clamping
                 // the body's facts is therefore the EXACT free level of the
@@ -495,7 +529,8 @@ pub const Walker = struct {
             .lambda_attrs => {
                 const start = self.stack.items.len;
                 const la = node.data.lambda_attrs;
-                const introduced: u16 = @intCast(self.many_depth + 1);
+                const is_one_shot = pending_args > 0;
+                const introduced: u16 = @intCast(self.levy_depth + 1);
                 const saved_lambda = self.cur_lambda;
                 if (self.c.let_float.full_lazy) {
                     try self.ua.walked.put(self.ua.allocator, node, {});
@@ -514,12 +549,16 @@ pub const Walker = struct {
                 for (la.params) |param| try self.pushBinderAt(try self.internSpan(param.name), invalid_cluster, 0, invalid_binding, introduced);
                 const saved_sub = self.sub;
                 self.sub = .{};
-                self.many_depth += 1;
+                self.levy_depth += 1;
+                if (!is_one_shot) self.many_depth += 1;
                 for (la.params) |param| {
                     if (param.default) |d| try self.walk(d);
                 }
+                self.pending_apply_args = if (is_one_shot) pending_args - 1 else 0;
                 try self.walk(la.body);
-                self.many_depth -= 1;
+                self.pending_apply_args = 0;
+                if (!is_one_shot) self.many_depth -= 1;
+                self.levy_depth -= 1;
                 // Exact free-level clamp; see `.lambda`.
                 self.sub = .{
                     .level = @max(saved_sub.level, @min(self.sub.level, introduced - 1)),
@@ -598,28 +637,56 @@ pub const Walker = struct {
                         }
                     }
                     self.once_depth += 1;
+                    self.in_inherit_expr = entry.inherit_group != 0;
                     try self.walk(entry.expr);
+                    self.in_inherit_expr = false;
                     self.once_depth -= 1;
                 }
                 self.popBinders(start);
             },
             .attr_path => {
-                try self.walk(node.data.attr_path.root);
-                for (node.data.attr_path.segments) |seg| try self.wordsInSpan(seg);
+                const ap = node.data.attr_path;
+                const saved_or = self.in_attr_or_path;
+                if (!saved_or and !is_inherit_expr and try self.tryWalkStaticAttrPath(ap.root, ap.segments)) {
+                    return;
+                }
+                const can_project = !saved_or and !is_inherit_expr and ap.segments.len >= 1 and !attr_names.hasInterpolation(self.c, ap.segments[0]);
+                // Keep `in_attr_or_path` active ONLY across the direct path chain.
+                const unwrapped_root = ast.unwrapParens(ap.root);
+                if (unwrapped_root.tag != .attr_path and unwrapped_root.tag != .attr_dynamic) {
+                    self.in_attr_or_path = false;
+                }
+                self.enclosing_attr_path = if (can_project) node else null;
+                try self.walk(ap.root);
+                self.enclosing_attr_path = null;
+                self.in_attr_or_path = saved_or;
+                for (ap.segments) |seg| try self.wordsInSpan(seg);
             },
             .attr_dynamic => {
+                const saved_or = self.in_attr_or_path;
+                const unwrapped_root = ast.unwrapParens(node.data.attr_dynamic.root);
+                if (unwrapped_root.tag != .attr_path and unwrapped_root.tag != .attr_dynamic) {
+                    self.in_attr_or_path = false;
+                }
                 try self.walk(node.data.attr_dynamic.root);
+                self.in_attr_or_path = false;
                 try self.walk(node.data.attr_dynamic.name);
+                self.in_attr_or_path = saved_or;
             },
             .attr_or => {
+                const saved_or = self.in_attr_or_path;
+                self.in_attr_or_path = true;
                 try self.walk(node.data.attr_or.attr_path);
+                self.in_attr_or_path = saved_or;
                 self.once_depth += 1;
                 try self.walk(node.data.attr_or.default);
                 self.once_depth -= 1;
             },
             .has_attr => {
-                try self.walk(node.data.has_attr.root);
-                for (node.data.has_attr.segments) |seg| try self.wordsInSpan(seg);
+                const ha = node.data.has_attr;
+                if (try self.tryWalkStaticHasAttr(ha.root, ha.segments)) return;
+                try self.walk(ha.root);
+                for (ha.segments) |seg| try self.wordsInSpan(seg);
             },
             .has_attr_mixed => {
                 const ham = node.data.has_attr_mixed;
@@ -640,6 +707,9 @@ pub const Walker = struct {
             },
             .parens => {
                 self.in_apply_func = spine_prefix; // transparent for the spine
+                self.pending_apply_args = pending_args;
+                self.enclosing_attr_path = attr_site;
+                self.in_inherit_expr = is_inherit_expr;
                 try self.walk(node.data.parens);
             },
         }
@@ -648,6 +718,96 @@ pub const Walker = struct {
     /// Open a cluster at let node `head`, merging directly-nested let levels
     /// when safe, walking every binding RHS and the final body, then closing
     /// (SCCs) and registering the cluster for each covered let node.
+    /// Mirror `access.compileLiteralAttrSelection`: when a plain static
+    /// `.attr_path` projects directly out of a simple non-recursive attrset
+    /// literal or `(left // literal)`, walk only the live expression(s) that
+    /// `access.zig` will actually compile so unreachable keys neither pin
+    /// dead `let` bindings nor seed dead anonymous MFEs.
+    fn tryWalkStaticAttrPath(self: *Walker, root_raw: *const Node, segments: []const Node.Atom) anyerror!bool {
+        if (segments.len == 0) return false;
+        for (segments) |seg| {
+            if (attr_names.hasInterpolation(self.c, seg)) return false;
+        }
+        const wanted = try attr_names.intern(self.c, segments[0]);
+        const root = ast.unwrapParens(root_raw);
+        switch (root.tag) {
+            .attr_set => {
+                if (!try access.literalSetHasSimpleStaticShape(self.c, root.data.attr_set)) return false;
+                var selected: ?*const Node = null;
+                for (root.data.attr_set.entries) |entry| {
+                    if (try attr_names.intern(self.c, entry.path[0]) == wanted) {
+                        selected = entry.expr;
+                        break;
+                    }
+                }
+                const expr = selected orelse return false;
+                if (segments.len > 1 and try self.tryWalkStaticAttrPath(expr, segments[1..])) return true;
+                try self.walk(expr);
+                return true;
+            },
+            .binary_op => {
+                const bin = root.data.binary;
+                if (bin.op != .update) return false;
+                const right = ast.unwrapParens(bin.right);
+                if (right.tag != .attr_set or !try access.literalSetHasSimpleStaticShape(self.c, right.data.attr_set)) return false;
+                var selected: ?*const Node = null;
+                for (right.data.attr_set.entries) |entry| {
+                    if (try attr_names.intern(self.c, entry.path[0]) == wanted) {
+                        selected = entry.expr;
+                        break;
+                    }
+                }
+                if (selected) |expr| {
+                    if (!try access.isPureStaticAttrSetExpr(self.c, bin.left)) {
+                        try self.walk(bin.left);
+                    }
+                    if (segments.len > 1 and try self.tryWalkStaticAttrPath(expr, segments[1..])) return true;
+                    try self.walk(expr);
+                    return true;
+                }
+                if (try self.tryWalkStaticAttrPath(bin.left, segments)) return true;
+                try self.walk(bin.left);
+                return true;
+            },
+            else => return false,
+        }
+    }
+
+    /// Mirror `access.compileHasAttr` / `compileStaticHasAttrById`: static
+    /// membership tests on simple attrset literals or `(left // literal)`
+    /// never evaluate right-hand member bodies.
+    fn tryWalkStaticHasAttr(self: *Walker, root_raw: *const Node, segments: []const Node.Atom) anyerror!bool {
+        if (segments.len == 0) return false;
+        for (segments) |seg| {
+            if (attr_names.hasInterpolation(self.c, seg)) return false;
+        }
+        const root = ast.unwrapParens(root_raw);
+        if (segments.len == 1) {
+            const wanted = try attr_names.intern(self.c, segments[0]);
+            switch (root.tag) {
+                .attr_set => return access.literalSetHasSimpleStaticShape(self.c, root.data.attr_set),
+                .binary_op => {
+                    const bin = root.data.binary;
+                    if (bin.op != .update) return false;
+                    const right = ast.unwrapParens(bin.right);
+                    if (right.tag != .attr_set or !try access.literalSetHasSimpleStaticShape(self.c, right.data.attr_set)) return false;
+                    for (right.data.attr_set.entries) |entry| {
+                        if (try attr_names.intern(self.c, entry.path[0]) == wanted) {
+                            if (!try access.isPureStaticAttrSetExpr(self.c, bin.left)) {
+                                try self.walk(bin.left);
+                            }
+                            return true;
+                        }
+                    }
+                    if (try access.isPureStaticAttrSetExpr(self.c, bin.left)) return true;
+                    return false;
+                },
+                else => return false,
+            }
+        }
+        return false;
+    }
+
     fn walkCluster(self: *Walker, head: *const Node) anyerror!void {
         const allocator = self.c.allocator;
         const stack_start = self.stack.items.len;
@@ -702,7 +862,7 @@ pub const Walker = struct {
             try collectBindings(self.c, &bindings, let_in.bindings, level_first);
             // Every spine level sits at the cluster's own Lévy level
             // (spine merge never crosses a lambda).
-            for (bindings.items[level_bindings_first..]) |*b| b.home_level = @intCast(self.many_depth);
+            for (bindings.items[level_bindings_first..]) |*b| b.home_level = @intCast(self.levy_depth);
 
             // Push this level's binders (recursive scope: RHSes see all
             // siblings of their level and every outer level). Logged with
@@ -832,7 +992,11 @@ pub const Walker = struct {
                     // One shared source expression per clause.
                     const ctx = &self.active.items[ctx_index];
                     const gop = try ctx.inherit_walked.getOrPut(allocator, entry.inherit_group);
-                    if (!gop.found_existing) try self.walk(entry.expr);
+                    if (!gop.found_existing) {
+                        self.in_inherit_expr = true;
+                        try self.walk(entry.expr);
+                        self.in_inherit_expr = false;
+                    }
                 },
                 .dotted => {
                     // Every entry of the group visits here in entry order;

@@ -43,6 +43,7 @@ const intern_mod = @import("runtime").intern;
 const chunk_mod = @import("../bytecode.zig").chunk;
 const prof = @import("../probe.zig").prof;
 const diagnostics = @import("diagnostics.zig");
+const builtin_strictness = @import("builtin_strictness.zig");
 
 const Node = ast.Node;
 const InternId = types.InternId;
@@ -107,7 +108,22 @@ const Strictness = struct {
         var it2 = other.deep.iterator();
         while (it2.next()) |e| try self.deep.put(allocator, e.key_ptr.*, {});
     }
+
+    /// Union `other`'s deep names into both our `shallow` (may) and `deep`
+    /// sets — used when a deep-forcing builtin (`deepSeq`, `toJSON`, `toXML`)
+    /// forces its argument recursively during WHNF reduction.
+    fn unionDeepIntoMayShallow(self: *Strictness, allocator: std.mem.Allocator, other: *const Strictness) !void {
+        var it = other.deep.iterator();
+        while (it.next()) |e| {
+            try self.shallow.put(allocator, e.key_ptr.*, {});
+            try self.deep.put(allocator, e.key_ptr.*, {});
+        }
+    }
 };
+
+const max_call_depth = 4;
+
+const HiddenRange = struct { lo: usize, hi: usize };
 
 const BoundFrame = struct {
     name: InternId,
@@ -115,6 +131,11 @@ const BoundFrame = struct {
     /// expand to this. `null` for lambda params where the RHS is the
     /// caller's arg (cross-chunk).
     rhs: ?Strictness,
+    /// Original RHS AST node for `let` bindings so saturated calls to a
+    /// local value or pattern lambda can propagate strictness cross-chunk.
+    rhs_node: ?*const Node = null,
+    /// Lexical `bound_stack` length at this binding's definition header.
+    def_bound_len: usize = 0,
 };
 
 const Analyzer = struct {
@@ -122,6 +143,23 @@ const Analyzer = struct {
     intern: *InternTable,
     source: []const u8,
     bound_stack: std.ArrayListUnmanaged(BoundFrame),
+    /// Enclosing compiler chain for lexical-shadowing & `scoped_base` checks
+    /// on static builtin recognition (null in standalone AST unit tests).
+    outer: ?*const Compiler = null,
+    /// Free names that belong to the immediate enclosing scope being analyzed
+    /// (e.g. `let` binding names or lambda params) so a local binding named
+    /// `builtins` or `map` is never mistaken for the global builtin.
+    shadowed_free: []const InternId = &.{},
+    /// Lexical hiding intervals for cross-chunk descent into `let`-bound
+    /// lambdas: hides call-site inner binders that aren't in the callee's
+    /// defining scope.
+    hidden: [max_call_depth]HiddenRange = undefined,
+    hidden_len: usize = 0,
+    /// `bound_stack` indices of currently-descending local lambda bindings,
+    /// preventing cycles on mutually/self-recursive local lambdas.
+    active_callees: [max_call_depth]usize = undefined,
+    active_callees_len: usize = 0,
+    call_depth: usize = 0,
     /// Self-recursion fixpoint context — null/empty unless `strictParamsMask`
     /// is analyzing a named recursive function. `self_name` is its binding
     /// name; `self_params[i]` the name of param `i`; `self_strict` the current
@@ -140,13 +178,36 @@ const Analyzer = struct {
         self.bound_stack.deinit(self.allocator);
     }
 
+    fn isHidden(self: *const Analyzer, idx: usize) bool {
+        for (self.hidden[0..self.hidden_len]) |h| {
+            if (idx >= h.lo and idx < h.hi) return true;
+        }
+        return false;
+    }
+
     fn findBound(self: *const Analyzer, name_id: InternId) ?usize {
         var i = self.bound_stack.items.len;
         while (i > 0) {
             i -= 1;
+            if (self.isHidden(i)) continue;
             if (self.bound_stack.items[i].name == name_id) return i;
         }
         return null;
+    }
+
+    pub fn isShadowed(self: *const Analyzer, name_id: InternId) bool {
+        if (self.findBound(name_id) != null) return true;
+        for (self.shadowed_free) |id| {
+            if (id == name_id) return true;
+        }
+        return false;
+    }
+
+    fn isActiveCallee(self: *const Analyzer, idx: usize) bool {
+        for (self.active_callees[0..self.active_callees_len]) |active| {
+            if (active == idx) return true;
+        }
+        return false;
     }
 
     /// If `node` is a SATURATED direct call to the self-recursive function
@@ -191,6 +252,256 @@ const Analyzer = struct {
             }
         }
         return true;
+    }
+
+    /// Cross-chunk strictness for saturated calls to statically-known local/
+    /// inline lambdas and known strict builtins. Returns true when handled.
+    fn tryCrossChunkApply(self: *Analyzer, node: *const Node, out: *Strictness, deep_only: bool) anyerror!bool {
+        var args_rev: [types.max_uncurry_arity]*const Node = undefined;
+        var n_args: usize = 0;
+        var head: *const Node = node;
+        while (head.tag == .apply) {
+            if (n_args >= args_rev.len) return false;
+            args_rev[n_args] = head.data.apply.arg;
+            n_args += 1;
+            head = ast.unwrapParens(head.data.apply.func);
+        }
+        if (n_args == 0) return false;
+
+        var args: [types.max_uncurry_arity]*const Node = undefined;
+        for (0..n_args) |i| args[i] = args_rev[n_args - 1 - i];
+
+        // 1. Statically known inline or `let`-bound lambda.
+        if (self.call_depth < max_call_depth) {
+            const ResolvedLambda = struct {
+                callee: *const Node,
+                def_bound_len: ?usize,
+                bound_idx: ?usize,
+            };
+            const resolved_lam: ?ResolvedLambda = switch (head.tag) {
+                .lambda, .lambda_attrs => .{ .callee = head, .def_bound_len = null, .bound_idx = null },
+                .identifier => blk: {
+                    const id = try self.identifierNameId(head);
+                    const idx = self.findBound(id) orelse break :blk null;
+                    if (self.isActiveCallee(idx)) break :blk null;
+                    const frame = self.bound_stack.items[idx];
+                    const rhs_node = frame.rhs_node orelse break :blk null;
+                    const unwrapped = ast.unwrapParens(rhs_node);
+                    if (unwrapped.tag != .lambda and unwrapped.tag != .lambda_attrs) break :blk null;
+                    break :blk .{ .callee = unwrapped, .def_bound_len = frame.def_bound_len, .bound_idx = idx };
+                },
+                else => null,
+            };
+
+            if (resolved_lam) |rl| {
+                if (rl.callee.tag == .lambda_attrs) {
+                    // Pattern lambda `{ ... }: body` unconditionally forces its
+                    // first argument to WHNF in `attr_bind` before formal checks.
+                    if (deep_only) {
+                        try self.analyzeIntoDeepOnly(args[0], out);
+                    } else {
+                        try self.analyzeInto(args[0], out);
+                    }
+                    return true;
+                }
+
+                // Value lambda chain `p0: p1: ...: body`.
+                var param_ids: [types.max_uncurry_arity]InternId = undefined;
+                var arity: usize = 0;
+                var cur = rl.callee;
+                while (cur.tag == .lambda and arity < param_ids.len) {
+                    const lam = cur.data.lambda;
+                    const pid = try self.intern.intern(self.source[lam.param_offset .. lam.param_offset + lam.param_len]);
+                    var dup = false;
+                    for (param_ids[0..arity]) |prev| {
+                        if (prev == pid) {
+                            dup = true;
+                            break;
+                        }
+                    }
+                    if (dup) break;
+                    param_ids[arity] = pid;
+                    arity += 1;
+                    cur = ast.unwrapParens(lam.body);
+                }
+                if (arity > 0 and n_args >= arity) {
+                    // Evaluate call-site arguments in the CALLER's scope first.
+                    var arg_stricts: [types.max_uncurry_arity]Strictness = undefined;
+                    var analyzed_count: usize = 0;
+                    errdefer for (arg_stricts[0..analyzed_count]) |*s| s.deinit(self.allocator);
+                    while (analyzed_count < arity) : (analyzed_count += 1) {
+                        arg_stricts[analyzed_count] = try self.analyze(args[analyzed_count]);
+                    }
+
+                    const param_start = self.bound_stack.items.len;
+                    for (0..arity) |i| {
+                        try self.bound_stack.append(self.allocator, .{
+                            .name = param_ids[i],
+                            .rhs = arg_stricts[i],
+                            .rhs_node = null,
+                            .def_bound_len = 0,
+                        });
+                    }
+                    // Ownership of `arg_stricts` transferred to `bound_stack`.
+                    analyzed_count = 0;
+                    defer {
+                        while (self.bound_stack.items.len > param_start) {
+                            var frame = self.bound_stack.pop().?;
+                            if (frame.rhs) |*r| r.deinit(self.allocator);
+                        }
+                    }
+
+                    const pushed_hidden = rl.def_bound_len != null and rl.def_bound_len.? < param_start;
+                    if (pushed_hidden) {
+                        self.hidden[self.hidden_len] = .{ .lo = rl.def_bound_len.?, .hi = param_start };
+                        self.hidden_len += 1;
+                    }
+                    defer if (pushed_hidden) {
+                        self.hidden_len -= 1;
+                    };
+
+                    const pushed_active = rl.bound_idx != null;
+                    if (pushed_active) {
+                        self.active_callees[self.active_callees_len] = rl.bound_idx.?;
+                        self.active_callees_len += 1;
+                    }
+                    defer if (pushed_active) {
+                        self.active_callees_len -= 1;
+                    };
+
+                    self.call_depth += 1;
+                    defer self.call_depth -= 1;
+                    if (deep_only) {
+                        try self.analyzeIntoDeepOnly(cur, out);
+                    } else {
+                        try self.analyzeInto(cur, out);
+                    }
+                    return true;
+                }
+            }
+        }
+
+        // 2. Statically known saturated strict builtin.
+        const resolved_builtin = (try builtin_strictness.resolveStaticHead(self.source, self.intern, head, self.outer, self)) orelse return false;
+        const bs = resolved_builtin.strictness;
+        if (n_args < bs.arity) return false;
+
+        var ordered_buf: [3]u8 = undefined;
+        const ordered = builtin_strictness.effectiveOrderedStrict(resolved_builtin.id, bs, args[0..bs.arity], self.source, &ordered_buf);
+        var handled_mask: u8 = 0;
+        for (ordered) |idx| {
+            const bit = @as(u8, 1) << @as(u3, @intCast(idx));
+            handled_mask |= bit;
+            if (deep_only) {
+                try self.analyzeIntoDeepOnly(args[idx], out);
+            } else if ((bs.deep_mask & bit) != 0) {
+                var arg_s = try self.analyze(args[idx]);
+                defer arg_s.deinit(self.allocator);
+                try out.unionInto(self.allocator, &arg_s);
+                try out.unionDeepIntoMayShallow(self.allocator, &arg_s);
+            } else {
+                try self.analyzeInto(args[idx], out);
+            }
+        }
+        var may_mask = bs.may_strict_mask & ~handled_mask;
+        while (may_mask != 0) {
+            const idx: usize = @ctz(may_mask);
+            may_mask &= may_mask - 1;
+            if (idx >= bs.arity) break;
+            if (deep_only) {
+                try self.analyzeIntoDeepOnly(args[idx], out);
+            } else {
+                var arg_s = try self.analyze(args[idx]);
+                defer arg_s.deinit(self.allocator);
+                try out.unionMayOnly(self.allocator, &arg_s);
+            }
+        }
+        return true;
+    }
+
+    /// Analyze a static projection `root.s0.s1...` when `root` is a simple
+    /// non-recursive static attrset literal or a `//` update whose right side
+    /// is such a literal. Returns true when handled.
+    fn tryAnalyzeStaticAttrPath(
+        self: *Analyzer,
+        root_raw: *const Node,
+        segments: []const Node.Atom,
+        out: *Strictness,
+        deep_only: bool,
+    ) anyerror!bool {
+        if (segments.len == 0) return false;
+        const wanted_name = builtin_strictness.decodeSimpleStaticSegment(self.source, segments[0]) orelse return false;
+        const wanted_id = try self.intern.intern(wanted_name);
+        const root = ast.unwrapParens(root_raw);
+        switch (root.tag) {
+            .attr_set => {
+                const selected = (try self.lookupSimpleStaticAttr(root.data.attr_set, wanted_id)) orelse return false;
+                if (segments.len > 1) {
+                    if (try self.tryAnalyzeStaticAttrPath(selected, segments[1..], out, deep_only)) return true;
+                }
+                if (deep_only) {
+                    try self.analyzeIntoDeepOnly(selected, out);
+                } else {
+                    try self.analyzeInto(selected, out);
+                }
+                return true;
+            },
+            .binary_op => {
+                const bin = root.data.binary;
+                if (bin.op != .update) return false;
+                const right = ast.unwrapParens(bin.right);
+                if (right.tag != .attr_set) return false;
+                if (!try self.isSimpleStaticAttrSet(right.data.attr_set)) return false;
+                if (try self.lookupSimpleStaticAttr(right.data.attr_set, wanted_id)) |selected| {
+                    // `(left // { k = v; }).k` forces `left` (type-checked as attrs) AND `v`.
+                    if (deep_only) {
+                        try self.analyzeIntoDeepOnly(bin.left, out);
+                    } else {
+                        try self.analyzeInto(bin.left, out);
+                    }
+                    if (segments.len > 1) {
+                        if (try self.tryAnalyzeStaticAttrPath(selected, segments[1..], out, deep_only)) return true;
+                    }
+                    if (deep_only) {
+                        try self.analyzeIntoDeepOnly(selected, out);
+                    } else {
+                        try self.analyzeInto(selected, out);
+                    }
+                    return true;
+                }
+                // `k` is absent from static `right`, so `(left // right).k` selects from `left`.
+                if (try self.tryAnalyzeStaticAttrPath(bin.left, segments, out, deep_only)) return true;
+                if (deep_only) {
+                    try self.analyzeIntoDeepOnly(bin.left, out);
+                } else {
+                    try self.analyzeInto(bin.left, out);
+                }
+                return true;
+            },
+            else => return false,
+        }
+    }
+
+    fn isSimpleStaticAttrSet(self: *Analyzer, set: Node.AttrSet) !bool {
+        if (set.recursive) return false;
+        var seen: NameSet = .empty;
+        defer seen.deinit(self.allocator);
+        for (set.entries) |entry| {
+            if (entry.dynamic_name != null or entry.path.len != 1) return false;
+            const name = builtin_strictness.decodeSimpleStaticSegment(self.source, entry.path[0]) orelse return false;
+            const id = try self.intern.intern(name);
+            if ((try seen.getOrPut(self.allocator, id)).found_existing) return false;
+        }
+        return true;
+    }
+
+    fn lookupSimpleStaticAttr(self: *Analyzer, set: Node.AttrSet, wanted_id: InternId) !?*const Node {
+        if (!try self.isSimpleStaticAttrSet(set)) return null;
+        for (set.entries) |entry| {
+            const name = builtin_strictness.decodeSimpleStaticSegment(self.source, entry.path[0]) orelse return null;
+            if (try self.intern.intern(name) == wanted_id) return entry.expr;
+        }
+        return null;
     }
 
     fn identifierNameId(self: *Analyzer, node: *const Node) !InternId {
@@ -250,8 +561,25 @@ const Analyzer = struct {
 
             .attr_set => {
                 // Building an attr-set forces nothing. Deep-forcing the
-                // result forces each value's may-force names.
-                for (node.data.attr_set.entries) |entry| {
+                // result forces each value's may-force names. Push static
+                // `rec` binders so recursive self-names don't shadow builtins
+                // or read as free outer names.
+                const aset = node.data.attr_set;
+                const start_len = self.bound_stack.items.len;
+                if (aset.recursive) {
+                    for (aset.entries) |entry| {
+                        if (entry.path.len == 0) continue;
+                        if (builtin_strictness.decodeSimpleStaticSegment(self.source, entry.path[0])) |seg| {
+                            const id = try self.intern.intern(seg);
+                            try self.bound_stack.append(self.allocator, .{ .name = id, .rhs = null });
+                        }
+                    }
+                }
+                defer while (self.bound_stack.items.len > start_len) {
+                    var frame = self.bound_stack.pop().?;
+                    if (frame.rhs) |*r| r.deinit(self.allocator);
+                };
+                for (aset.entries) |entry| {
                     try self.analyzeIntoDeepOnly(entry.expr, out);
                 }
             },
@@ -280,22 +608,33 @@ const Analyzer = struct {
             .apply => {
                 // A saturated direct call to the self-recursive function forces
                 // its callee plus each hypothesized-strict argument (the
-                // fixpoint seam — see `trySelfCall`). Every other application
-                // forces only the callee; argument strictness across an
-                // unknown callee is not modeled (sound: it stays lazy).
+                // fixpoint seam — see `trySelfCall`). Next try cross-chunk
+                // strictness through known local/inline lambdas and strict
+                // builtins. Any remaining unknown callee stays conservative.
                 if (self.self_name) |sname| {
                     if (try self.trySelfCall(node, sname, out)) return;
                 }
+                if (try self.tryCrossChunkApply(node, out, false)) return;
                 try self.analyzeInto(node.data.apply.func, out);
             },
 
             .let_in => {
                 const let = node.data.let_in;
                 const start_len = self.bound_stack.items.len;
+                const def_len = start_len + let.bindings.len;
 
                 for (let.bindings) |binding| {
                     const name_id = try self.bindingNameId(binding);
-                    try self.bound_stack.append(self.allocator, .{ .name = name_id, .rhs = null });
+                    const rhs_node: ?*const Node = if (binding.path.len == 1 and !binding.inherit_outer and binding.inherit_group == 0)
+                        binding.expr
+                    else
+                        null;
+                    try self.bound_stack.append(self.allocator, .{
+                        .name = name_id,
+                        .rhs = null,
+                        .rhs_node = rhs_node,
+                        .def_bound_len = def_len,
+                    });
                 }
                 for (let.bindings, 0..) |binding, i| {
                     var rhs = try self.analyze(binding.expr);
@@ -361,7 +700,11 @@ const Analyzer = struct {
                 try self.analyzeInto(w.body, out);
             },
 
-            .attr_path => try self.analyzeInto(node.data.attr_path.root, out),
+            .attr_path => {
+                const ap = node.data.attr_path;
+                if (try self.tryAnalyzeStaticAttrPath(ap.root, ap.segments, out, false)) return;
+                try self.analyzeInto(ap.root, out);
+            },
 
             .attr_dynamic => {
                 try self.analyzeInto(node.data.attr_dynamic.root, out);
@@ -411,7 +754,22 @@ const Analyzer = struct {
             },
 
             .attr_set => {
-                for (node.data.attr_set.entries) |entry| {
+                const aset = node.data.attr_set;
+                const start_len = self.bound_stack.items.len;
+                if (aset.recursive) {
+                    for (aset.entries) |entry| {
+                        if (entry.path.len == 0) continue;
+                        if (builtin_strictness.decodeSimpleStaticSegment(self.source, entry.path[0])) |seg| {
+                            const id = try self.intern.intern(seg);
+                            try self.bound_stack.append(self.allocator, .{ .name = id, .rhs = null });
+                        }
+                    }
+                }
+                defer while (self.bound_stack.items.len > start_len) {
+                    var frame = self.bound_stack.pop().?;
+                    if (frame.rhs) |*r| r.deinit(self.allocator);
+                };
+                for (aset.entries) |entry| {
                     try self.analyzeIntoDeepOnly(entry.expr, out);
                 }
             },
@@ -437,15 +795,28 @@ const Analyzer = struct {
                 }
             },
 
-            .apply => try self.analyzeIntoDeepOnly(node.data.apply.func, out),
+            .apply => {
+                if (try self.tryCrossChunkApply(node, out, true)) return;
+                try self.analyzeIntoDeepOnly(node.data.apply.func, out);
+            },
 
             .let_in => {
                 const let = node.data.let_in;
                 const start_len = self.bound_stack.items.len;
+                const def_len = start_len + let.bindings.len;
 
                 for (let.bindings) |binding| {
                     const name_id = try self.bindingNameId(binding);
-                    try self.bound_stack.append(self.allocator, .{ .name = name_id, .rhs = null });
+                    const rhs_node: ?*const Node = if (binding.path.len == 1 and !binding.inherit_outer and binding.inherit_group == 0)
+                        binding.expr
+                    else
+                        null;
+                    try self.bound_stack.append(self.allocator, .{
+                        .name = name_id,
+                        .rhs = null,
+                        .rhs_node = rhs_node,
+                        .def_bound_len = def_len,
+                    });
                 }
                 for (let.bindings, 0..) |binding, i| {
                     var rhs = try self.analyze(binding.expr);
@@ -496,7 +867,11 @@ const Analyzer = struct {
                 try self.analyzeIntoDeepOnly(w.body, out);
             },
 
-            .attr_path => try self.analyzeIntoDeepOnly(node.data.attr_path.root, out),
+            .attr_path => {
+                const ap = node.data.attr_path;
+                if (try self.tryAnalyzeStaticAttrPath(ap.root, ap.segments, out, true)) return;
+                try self.analyzeIntoDeepOnly(ap.root, out);
+            },
 
             .attr_dynamic => {
                 try self.analyzeIntoDeepOnly(node.data.attr_dynamic.root, out);
@@ -515,7 +890,11 @@ const Analyzer = struct {
     /// Deep-only counterpart of `analyzeAttrOrChain`.
     fn analyzeAttrOrChainDeepOnly(self: *Analyzer, node: *const Node, out: *Strictness) anyerror!void {
         switch (node.tag) {
-            .attr_path => try self.analyzeIntoDeepOnly(node.data.attr_path.root, out),
+            .attr_path => {
+                const ap = node.data.attr_path;
+                if (try self.tryAnalyzeStaticAttrPath(ap.root, ap.segments, out, true)) return;
+                try self.analyzeIntoDeepOnly(ap.root, out);
+            },
             .attr_dynamic => try self.analyzeAttrOrChainDeepOnly(node.data.attr_dynamic.root, out),
             .has_attr => try self.analyzeIntoDeepOnly(node.data.has_attr.root, out),
             .has_attr_mixed => try self.analyzeIntoDeepOnly(node.data.has_attr_mixed.root, out),
@@ -532,7 +911,11 @@ const Analyzer = struct {
     /// an earlier segment in the chain misses.
     fn analyzeAttrOrChain(self: *Analyzer, node: *const Node, out: *Strictness) anyerror!void {
         switch (node.tag) {
-            .attr_path => try self.analyzeInto(node.data.attr_path.root, out),
+            .attr_path => {
+                const ap = node.data.attr_path;
+                if (try self.tryAnalyzeStaticAttrPath(ap.root, ap.segments, out, false)) return;
+                try self.analyzeInto(ap.root, out);
+            },
             .attr_dynamic => try self.analyzeAttrOrChain(node.data.attr_dynamic.root, out),
             .has_attr => try self.analyzeInto(node.data.has_attr.root, out),
             .has_attr_mixed => try self.analyzeInto(node.data.has_attr_mixed.root, out),
@@ -557,12 +940,14 @@ pub fn analyzeChunkBody(
     source: []const u8,
     body: *const Node,
     params: []const InternId,
+    outer: ?*const Compiler,
 ) !StrictnessResult {
     var an: Analyzer = .{
         .allocator = allocator,
         .intern = intern,
         .source = source,
         .bound_stack = .empty,
+        .outer = outer,
     };
     defer an.deinit();
 
@@ -607,6 +992,7 @@ pub fn analyzeLetBindings(
     binding_names: []const InternId,
     out_eager: []bool,
     out_must_force: []bool,
+    outer: ?*const Compiler,
 ) !void {
     std.debug.assert(binding_names.len == out_eager.len);
     std.debug.assert(binding_names.len == out_must_force.len);
@@ -615,6 +1001,8 @@ pub fn analyzeLetBindings(
         .intern = intern,
         .source = source,
         .bound_stack = .empty,
+        .outer = outer,
+        .shadowed_free = binding_names,
     };
     defer an.deinit();
 
@@ -639,12 +1027,16 @@ pub fn bodyMustForceName(
     source: []const u8,
     body: *const Node,
     name_id: InternId,
+    outer: ?*const Compiler,
 ) !bool {
+    const shadowed = [_]InternId{name_id};
     var an: Analyzer = .{
         .allocator = allocator,
         .intern = intern,
         .source = source,
         .bound_stack = .empty,
+        .outer = outer,
+        .shadowed_free = &shadowed,
     };
     defer an.deinit();
     var strict = try an.analyze(body);
@@ -676,6 +1068,7 @@ pub fn strictParamsMask(
     body: *const Node,
     param_ids: []const InternId,
     self_name: ?InternId,
+    outer: ?*const Compiler,
 ) !u8 {
     std.debug.assert(param_ids.len <= 8);
     // A param that shadows the self name rebinds it inside the body, so a
@@ -699,6 +1092,8 @@ pub fn strictParamsMask(
             .intern = intern,
             .source = source,
             .bound_stack = .empty,
+            .outer = outer,
+            .shadowed_free = param_ids,
             .self_name = sname,
             .self_params = param_ids,
             .self_strict = hyp,
@@ -745,7 +1140,7 @@ pub fn stampOnBuilder(c: *Compiler, body: *const Node) !void {
     try params.ensureTotalCapacity(c.allocator, c.locals.items.len);
     for (c.locals.items) |local| params.appendAssumeCapacity(local.name_id);
 
-    var result = try analyzeChunkBody(c.allocator, c.intern, c.source, body, params.items);
+    var result = try analyzeChunkBody(c.allocator, c.intern, c.source, body, params.items, c);
     defer result.deinit();
 
     var capture_ids: std.ArrayListUnmanaged(InternId) = .empty;
@@ -846,7 +1241,7 @@ test "analyzeLetEagerness flags a binding the body forces directly" {
     defer allocator.free(eager);
     const mf_unused = try allocator.alloc(bool, names.len);
     defer allocator.free(mf_unused);
-    try analyzeLetBindings(allocator, &parsed.intern, source, parsed.body(), names, eager, mf_unused);
+    try analyzeLetBindings(allocator, &parsed.intern, source, parsed.body(), names, eager, mf_unused, null);
 
     // Body is `a + 0`: forces `a` shallowly, never mentions `b`.
     try std.testing.expect(eager[0]);
@@ -869,7 +1264,7 @@ test "analyzeLetEagerness does not flag names only referenced in binding right-h
     defer allocator.free(eager);
     const mf_unused = try allocator.alloc(bool, names.len);
     defer allocator.free(mf_unused);
-    try analyzeLetBindings(allocator, &parsed.intern, source, parsed.body(), names, eager, mf_unused);
+    try analyzeLetBindings(allocator, &parsed.intern, source, parsed.body(), names, eager, mf_unused, null);
 
     try std.testing.expect(!eager[0]); // a: not a free name in the body
     try std.testing.expect(eager[1]); // b: forced directly by the body
@@ -891,7 +1286,7 @@ test "analyzeLetEagerness treats attrset/list construction as non-forcing (deep 
     defer allocator.free(eager);
     const mf_unused = try allocator.alloc(bool, names.len);
     defer allocator.free(mf_unused);
-    try analyzeLetBindings(allocator, &parsed.intern, source, parsed.body(), names, eager, mf_unused);
+    try analyzeLetBindings(allocator, &parsed.intern, source, parsed.body(), names, eager, mf_unused, null);
 
     try std.testing.expect(!eager[0]);
 }
@@ -912,7 +1307,7 @@ test "analyzeLetEagerness unions if-branch strictness only over names common to 
     defer allocator.free(eager);
     const mf_unused = try allocator.alloc(bool, names.len);
     defer allocator.free(mf_unused);
-    try analyzeLetBindings(allocator, &parsed.intern, source, parsed.body(), names, eager, mf_unused);
+    try analyzeLetBindings(allocator, &parsed.intern, source, parsed.body(), names, eager, mf_unused, null);
 
     // `a` is forced unconditionally as the `if` condition regardless of
     // branch outcome.
@@ -936,7 +1331,7 @@ test "analyzeLetMustForce excludes names only forced inside an assert body" {
     defer allocator.free(eager_unused);
     const must_force = try allocator.alloc(bool, names.len);
     defer allocator.free(must_force);
-    try analyzeLetBindings(allocator, &parsed.intern, source, parsed.body(), names, eager_unused, must_force);
+    try analyzeLetBindings(allocator, &parsed.intern, source, parsed.body(), names, eager_unused, must_force, null);
 
     try std.testing.expect(!must_force[0]);
 }
@@ -956,7 +1351,7 @@ test "analyzeLetMustForce excludes names only forced inside a with scope express
     defer allocator.free(eager_unused);
     const must_force = try allocator.alloc(bool, names.len);
     defer allocator.free(must_force);
-    try analyzeLetBindings(allocator, &parsed.intern, source, parsed.body(), names, eager_unused, must_force);
+    try analyzeLetBindings(allocator, &parsed.intern, source, parsed.body(), names, eager_unused, must_force, null);
 
     try std.testing.expect(!must_force[0]);
 }
@@ -974,7 +1369,7 @@ test "analyzeLetMustForce flags a name forced on every path of an if-else" {
     defer allocator.free(eager_unused);
     const must_force = try allocator.alloc(bool, names.len);
     defer allocator.free(must_force);
-    try analyzeLetBindings(allocator, &parsed.intern, source, parsed.body(), names, eager_unused, must_force);
+    try analyzeLetBindings(allocator, &parsed.intern, source, parsed.body(), names, eager_unused, must_force, null);
 
     try std.testing.expect(must_force[0]);
 }
@@ -992,7 +1387,7 @@ test "bodyMustForceName detects a name unconditionally forced by arithmetic" {
     defer intern.deinit();
     const x_id = try intern.intern("x");
 
-    const forces = try bodyMustForceName(allocator, &intern, source, body, x_id);
+    const forces = try bodyMustForceName(allocator, &intern, source, body, x_id, null);
     try std.testing.expect(forces);
 }
 
@@ -1011,7 +1406,7 @@ test "bodyMustForceName is false when the name is shadowed by a nested lambda" {
     defer intern.deinit();
     const x_id = try intern.intern("x");
 
-    const forces = try bodyMustForceName(allocator, &intern, source, body, x_id);
+    const forces = try bodyMustForceName(allocator, &intern, source, body, x_id, null);
     try std.testing.expect(!forces);
 }
 
@@ -1033,12 +1428,12 @@ test "strictParamsMask: self-recursion proves a let accumulator strict" {
 
     // Without a self name the recursive call's arguments are not credited, so
     // only `i`, the `if` condition, is must-forced.
-    const base = try strictParamsMask(allocator, &parsed.intern, source, body, &params, null);
+    const base = try strictParamsMask(allocator, &parsed.intern, source, body, &params, null, null);
     try std.testing.expectEqual(@as(u8, 0b10), base);
 
     // With the self name, the greatest fixpoint additionally proves `acc`
     // strict (the recursive call forces `acc + i`, hence `acc`).
-    const rec = try strictParamsMask(allocator, &parsed.intern, source, body, &params, go);
+    const rec = try strictParamsMask(allocator, &parsed.intern, source, body, &params, go, null);
     try std.testing.expectEqual(@as(u8, 0b11), rec);
 }
 
@@ -1059,6 +1454,127 @@ test "strictParamsMask: a constant base case keeps the accumulator lazy" {
     const go = try parsed.intern.intern("go");
     const params = [_]InternId{ acc, i };
 
-    const mask = try strictParamsMask(allocator, &parsed.intern, source, body, &params, go);
+    const mask = try strictParamsMask(allocator, &parsed.intern, source, body, &params, go, null);
     try std.testing.expectEqual(@as(u8, 0b10), mask); // `i` only; `acc` stays lazy
+}
+
+test "strictness propagates across known strict builtins while keeping lazy/opaque args lazy" {
+    const allocator = std.testing.allocator;
+    const Case = struct {
+        source: []const u8,
+        expected_eager: []const bool,
+        expected_must: []const bool,
+    };
+    const cases = [_]Case{
+        .{
+            .source = "let a = [1]; in builtins.length a",
+            .expected_eager = &.{true},
+            .expected_must = &.{true},
+        },
+        .{
+            .source = "let f = x: x; xs = [1]; in builtins.filter f xs",
+            .expected_eager = &.{ true, true },
+            .expected_must = &.{ true, true },
+        },
+        .{
+            // `mapAttrs` only forces `s`, never `f` up front.
+            .source = "let f = n: v: v; s = {}; in builtins.mapAttrs f s",
+            .expected_eager = &.{ false, true },
+            .expected_must = &.{ false, true },
+        },
+        .{
+            // `foldl'` forces `op` and `xs`, never the seed `z`.
+            .source = "let op = a: b: a; z = 0; xs = []; in builtins.foldl' op z xs",
+            .expected_eager = &.{ true, false, true },
+            .expected_must = &.{ true, false, true },
+        },
+        .{
+            // `map` with a lambda literal unconditionally forces `xs`; with an unknown
+            // `f`, `xs` is may-force only (notCallable on `f` could abort first).
+            .source = "let xs = []; in builtins.map (x: x) xs",
+            .expected_eager = &.{true},
+            .expected_must = &.{true},
+        },
+        .{
+            .source = "let f = x: x; xs = []; in builtins.map f xs",
+            .expected_eager = &.{ true, true },
+            .expected_must = &.{ true, false },
+        },
+        .{
+            // `substring` with valid literal bounds forces `s`; with unknown bounds, may-only.
+            .source = "let s = \"abc\"; in builtins.substring 0 2 s",
+            .expected_eager = &.{true},
+            .expected_must = &.{true},
+        },
+        .{
+            .source = "let i = 0; n = 2; s = \"abc\"; in builtins.substring i n s",
+            .expected_eager = &.{ true, true, true },
+            .expected_must = &.{ true, true, false },
+        },
+        .{
+            // `trace` forces msg before effect, val only after (may-only).
+            .source = "let m = \"hi\"; v = 1; in builtins.trace m v",
+            .expected_eager = &.{ true, true },
+            .expected_must = &.{ true, false },
+        },
+        .{
+            // `tryEval` is opaque: must not mark its arg eager or must-force.
+            .source = "let a = 1; in builtins.tryEval a",
+            .expected_eager = &.{false},
+            .expected_must = &.{false},
+        },
+        .{
+            // Shadowed `builtins` disables static builtin strictness.
+            .source = "let builtins = { length = _: 0; }; a = 1; in builtins.length a",
+            .expected_eager = &.{ true, false },
+            .expected_must = &.{ true, false },
+        },
+        .{
+            // Cross-chunk local lambda and pattern lambda propagation.
+            .source = "let a = 1; in let f = x: x + 1; in f a",
+            .expected_eager = &.{true},
+            .expected_must = &.{true},
+        },
+        .{
+            .source = "let a = 1; in (x: x + 1) a",
+            .expected_eager = &.{true},
+            .expected_must = &.{true},
+        },
+        .{
+            .source = "let a = { x = 1; }; in ({ x }: x) a",
+            .expected_eager = &.{true},
+            .expected_must = &.{true},
+        },
+        .{
+            // Lexical scope fidelity: calling `f` inside inner `let x = b;`
+            // forces `f`'s captured outer `a`, NOT inner `b`.
+            .source = "let a = 1; b = 2; c = 3; in let x = a; f = y: x + y; in let x = b; in f c",
+            .expected_eager = &.{ true, false, true },
+            .expected_must = &.{ true, false, true },
+        },
+        .{
+            // Static attrset & `//` projection strictness.
+            .source = "let a = {}; b = 1; c = 2; in (a // { k = b; other = c; }).k",
+            .expected_eager = &.{ true, true, false },
+            .expected_must = &.{ true, true, false },
+        },
+        .{
+            .source = "let a = { k = 1; }; b = 2; in (a // { other = b; }).k",
+            .expected_eager = &.{ true, false },
+            .expected_must = &.{ true, false },
+        },
+    };
+    for (cases) |case| {
+        var parsed = try parseLet(allocator, case.source);
+        defer parsed.deinit();
+        const names = try bindingNameIds(allocator, &parsed.intern, case.source, parsed.bindings());
+        defer allocator.free(names);
+        const eager = try allocator.alloc(bool, names.len);
+        defer allocator.free(eager);
+        const must_force = try allocator.alloc(bool, names.len);
+        defer allocator.free(must_force);
+        try analyzeLetBindings(allocator, &parsed.intern, case.source, parsed.body(), names, eager, must_force, null);
+        try std.testing.expectEqualSlices(bool, case.expected_eager, eager);
+        try std.testing.expectEqualSlices(bool, case.expected_must, must_force);
+    }
 }

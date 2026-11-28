@@ -155,28 +155,48 @@ const Rewriter = struct {
         for (let_in.bindings, 0..) |_, i| {
             if (plan.keep[entry_group[i]]) surviving += 1;
         }
+        const total_surviving = surviving + plan.extra_bindings.len;
 
         const body_was = self.changed;
         self.changed = false;
         const new_body = try self.rewrite(let_in.body);
 
         const result: *const Node = blk: {
-            if (surviving == 0) {
+            if (total_surviving == 0) {
                 self.changed = true;
                 break :blk new_body;
             }
 
-            const new_bindings = try self.arena.allocSlice(Node.Binding, surviving);
+            const new_bindings = try self.arena.allocSlice(Node.Binding, total_surviving);
             var out: usize = 0;
+            const emitted_extra_for_group: []bool = if (plan.extra_bindings.len != 0)
+                try self.c.allocator.alloc(bool, plan.keep.len)
+            else
+                &.{};
+            if (emitted_extra_for_group.len != 0) @memset(emitted_extra_for_group, false);
             for (let_in.bindings, 0..) |entry, i| {
-                if (!plan.keep[entry_group[i]]) continue;
+                const g = entry_group[i];
+                if (!plan.keep[g]) {
+                    if (plan.extra_bindings.len != 0 and !emitted_extra_for_group[g]) {
+                        emitted_extra_for_group[g] = true;
+                        for (plan.extra_bindings) |eb| {
+                            if (eb.origin_group != g) continue;
+                            var copy = eb.binding;
+                            copy.expr = @constCast(try self.rewrite(eb.binding.expr));
+                            new_bindings[out] = copy;
+                            out += 1;
+                        }
+                    }
+                    continue;
+                }
                 var copy = entry;
                 copy.expr = @constCast(try self.rewrite(entry.expr));
                 new_bindings[out] = copy;
                 out += 1;
             }
+            std.debug.assert(out == total_surviving);
 
-            if (!self.changed and surviving == let_in.bindings.len) {
+            if (!self.changed and surviving == let_in.bindings.len and plan.extra_bindings.len == 0) {
                 if (cluster.levels == 1) break :blk cluster.head;
                 // Merged spine with no other changes: compile the cached
                 // flat node; its (identity) plan counts as applied.

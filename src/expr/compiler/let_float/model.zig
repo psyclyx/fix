@@ -65,6 +65,14 @@ pub const Context = struct {
 
 pub const analysis = @import("../let_analysis/model.zig");
 
+pub const ExtraBinding = struct {
+    /// Original cluster binding group this synthetic binding replaces, so the
+    /// rebuilt `let` places it at that group's slot position (preserving
+    /// forward/backward reference order for cell classification).
+    origin_group: u32,
+    binding: Node.Binding,
+};
+
 pub const Plan = struct {
     /// Per-binding: emit this group in the residual let?
     keep: []bool,
@@ -82,6 +90,9 @@ pub const Plan = struct {
     /// full-lazy gate is off or the binding is immobile). Inner clusters'
     /// fixpoints read these for cross-cluster free refs.
     assigned_levels: []const u16,
+    /// Synthetic scalar bindings synthesized at this cluster's header by
+    /// non-escaping attrset projection (scalar replacement).
+    extra_bindings: []const ExtraBinding = &.{},
     any_change: bool,
 };
 

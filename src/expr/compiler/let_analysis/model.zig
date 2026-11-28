@@ -131,6 +131,11 @@ pub const Use = struct {
     /// `invalid_branch`. Chains via `Branch.parent`, cut at the cluster's
     /// header branch, drive branch-local floating.
     branch: u32 = invalid_branch,
+    /// When this identifier use is directly the root of a plain static
+    /// `.attr_path` (not inside `attr_or` and not an `inherit (src)` entry),
+    /// points to that enclosing `.attr_path` node so a non-escaping static
+    /// attrset binding can be scalar-replaced into its projected fields.
+    attr_path_site: ?*const Node = null,
     pinned: bool,
 };
 

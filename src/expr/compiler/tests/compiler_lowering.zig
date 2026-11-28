@@ -796,3 +796,388 @@ test "let-float does not sink a binding whose use sits inside a shadowing inner 
     const result = try ev.evaluate("let y = 1; x = y + 1; in (y: x + y) 5");
     try testing.expectEqual(@as(i64, 7), result.asInt());
 }
+
+// ---- cross-chunk strictness, cardinality & projection elision ----------
+
+test "saturated strict builtins fold head constants and lower strict arguments eagerly" {
+    var ev = try Engine.init(testing.allocator, .{ .worker_count = 0 });
+    defer ev.deinit();
+
+    // 1-arg strict builtins stay on `thunk_arg` so compound arguments do not
+    // bloat enclosing chunks past `speculation_min_code_bytes`; verify exact
+    // evaluation parity on the same expressions.
+    try testing.expectEqual(@as(i64, 3), (try ev.evaluate("(x: builtins.length (x ++ [1])) [ 10 20 ]")).asInt());
+    try testing.expect((try ev.evaluate("(x: builtins.isAttrs (x // { a = 1; })) {}")).asBool());
+    try testing.expectEqual(@as(i64, 10), (try ev.evaluate("(x: builtins.head (x ++ [1])) [ 10 ]")).asInt());
+    try testing.expect((try ev.evaluate("(x: toString (x + 1)) 2 == \"3\"")).asBool());
+    try testing.expect(!(try ev.evaluate("(x: isNull (x + 1)) 2")).asBool());
+
+    // Multi-arg strict builtins: compact ordered strict args evaluate eagerly,
+    // while lazy args (`mapAttrs` fn, `foldl'` seed) remain thunked when non-immediate.
+    {
+        var d = try disassemble(&ev, "xs: builtins.filter (x: x > 0) (xs ++ [1])");
+        defer d.deinit(testing.allocator);
+        try testing.expect(!d.contains("push_builtins"));
+    }
+    {
+        var d = try disassemble(&ev, "xs: builtins.map (x: x + 1) (xs ++ [1])");
+        defer d.deinit(testing.allocator);
+        try testing.expect(!d.contains("push_builtins"));
+    }
+    {
+        var d = try disassemble(&ev, "s: builtins.substring 0 3 (s + \"x\")");
+        defer d.deinit(testing.allocator);
+        try testing.expect(!anyThunkOp(&d));
+        try testing.expect(!d.contains("push_builtins"));
+    }
+    {
+        // `mapAttrs` must keep arg 0 lazy (`throw "fn"` must not run on `{}`),
+        // while eagerly evaluating arg 1 (`s`).
+        const v = try ev.evaluate("builtins.mapAttrs (builtins.throw \"fn\") {}");
+        try testing.expect(v.isAttrs());
+    }
+    {
+        // `foldl'` must keep its seed lazy (`throw "seed"` stays unforced when
+        // list is empty, and `seq` forces that returned thunk before `1 / 0`).
+        const ok = try ev.evaluate("(builtins.tryEval (builtins.seq (builtins.foldl' (_: x: x) (builtins.throw \"seed\") []) (1 / 0))).success");
+        try testing.expect(!ok.asBool());
+    }
+    {
+        // `elem` must not force `needle` on an empty list.
+        const v = try ev.evaluate("builtins.elem (builtins.throw \"needle\") []");
+        try testing.expect(v.isBool());
+        try testing.expect(!v.asBool());
+    }
+    {
+        // `map` must check callability of arg 0 before forcing arg 1.
+        const ok = try ev.evaluate("(builtins.tryEval (builtins.map (builtins.throw \"fn\") (1 / 0))).success");
+        try testing.expect(!ok.asBool());
+    }
+    {
+        // `substring` must check negative start before forcing string arg 2.
+        try testing.expectError(error.TypeError, ev.evaluate("builtins.substring (-1) 2 (1 / 0)"));
+    }
+}
+
+test "strict builtin lowering respects lexical shadowing, tryEval, abort, and trace ordering" {
+    var capture: EffectCapture = .{};
+    var ev = try Engine.init(testing.allocator, .{ .worker_count = 0 });
+    defer ev.deinit();
+    ev.setEffectSink(.{ .context = &capture, .emit_fn = EffectCapture.emit });
+
+    // Shadowed `builtins` and shadowed ambient `map` must keep args lazy.
+    const shadowed_b = try ev.evaluate("let builtins = { length = _: 99; }; in builtins.length (builtins.throw \"never\")");
+    try testing.expectEqual(@as(i64, 99), shadowed_b.asInt());
+
+    const shadowed_map = try ev.evaluate("let map = _: _: 7; in map (x: x) (builtins.throw \"never\")");
+    try testing.expectEqual(@as(i64, 7), shadowed_map.asInt());
+
+    // `builtins.trace` emits its message strictly BEFORE evaluating its value arg.
+    const traced = try ev.evaluate("builtins.trace \"first\" (builtins.trace \"second\" 42)");
+    try testing.expectEqual(@as(i64, 42), traced.asInt());
+    try testing.expectEqual(@as(usize, 2), capture.count);
+    try testing.expectEqualStrings("first", capture.message(0));
+    try testing.expectEqualStrings("second", capture.message(1));
+
+    // `builtins.trace` throwing on msg must fire before forcing value arg `1 / 0`.
+    const trace_err = try ev.evaluate("(builtins.tryEval (builtins.trace (builtins.throw \"msg\") (1 / 0))).success");
+    try testing.expect(!trace_err.asBool());
+
+    // `builtins.tryEval` stays opaque (catches throw without eagerizing past it).
+    const te = try ev.evaluate("let x = builtins.throw \"boom\"; in (builtins.tryEval x).success");
+    try testing.expect(!te.asBool());
+
+    // `builtins.abort` remains uncatchable by `tryEval`.
+    try testing.expectError(error.NixAbort, ev.evaluate("builtins.tryEval (builtins.abort \"fatal\")"));
+}
+
+test "demand_prefix continues through infallible builtins and pattern lambdas without reordering errors" {
+    var ev = try Engine.init(testing.allocator, .{ .worker_count = 0 });
+    defer ev.deinit();
+
+    // `isInt` is infallible after forcing `a`, so `demand_prefix` eagerizes
+    // both `a` and `b` across `builtins.seq (builtins.isInt a) b` (only the
+    // non-compact `builtins.isInt a` arg to `seq` may use a spine thunk; both
+    // `let` bindings `a` and `b` are evaluated directly with zero `let` thunks).
+    {
+        var d = try disassemble(&ev, "x: let a = x + 1; b = a * 2; in builtins.seq (builtins.isInt a) (a + b)");
+        defer d.deinit(testing.allocator);
+        try testing.expect(!d.contains("thunk_attr"));
+        try testing.expect(!d.contains("cell_init"));
+        try testing.expectEqual(@as(i64, 15), (try ev.evaluate("(x: let a = x + 1; b = a * 2; in builtins.seq (builtins.isInt a) (a + b)) 4")).asInt());
+    }
+
+    // Directly-applied pattern lambda forces its argument unconditionally.
+    {
+        var d = try disassemble(&ev, "x: ({ a }: a) (x // { a = 1; })");
+        defer d.deinit(testing.allocator);
+        try testing.expect(!anyThunkOp(&d));
+    }
+
+    // Directly-applied multi-arg strict lambda lowers strict args eagerly.
+    {
+        var d = try disassemble(&ev, "x: (a: b: a + b) (x + 1) (x + 2)");
+        defer d.deinit(testing.allocator);
+        try testing.expect(!anyThunkOp(&d));
+    }
+
+    // Demand-order soundness: `b` (thrown) is demanded before `a` (`1 / 0`),
+    // so `tryEval` catches `"b"` rather than aborting with DivisionByZero.
+    const ok = try ev.evaluate("let a = 1 / 0; b = builtins.throw \"b\"; in (builtins.tryEval (builtins.seq b a)).success");
+    try testing.expect(!ok.asBool());
+
+    // Fallible `builtins.head` stops prefix continuation: `b = 1 / 0` must NOT
+    // run before `builtins.head []` raises IndexOutOfBounds.
+    try testing.expectError(error.IndexOutOfBounds, ev.evaluate("let a = []; b = 1 / 0; in builtins.seq (builtins.head a) b"));
+}
+
+test "one-shot directly-applied lambda sinks single-use let, while under-applied curried lambda preserves sharing" {
+    var capture: EffectCapture = .{};
+    var ev = try Engine.init(testing.allocator, .{ .worker_count = 0 });
+    defer ev.deinit();
+    ev.setEffectSink(.{ .context = &capture, .emit_fn = EffectCapture.emit });
+
+    // Directly-applied `(y: x + y) 5` is provably one-shot, so `x` sinks into
+    // it with zero binding thunks.
+    {
+        var d = try disassemble(&ev, "a: let x = a * 2; in (y: x + y) 5");
+        defer d.deinit(testing.allocator);
+        try testing.expect(!anyThunkOp(&d));
+    }
+    const v1 = try ev.evaluate("(a: let x = a * 2; in (y: x + y) 5) 10");
+    try testing.expectEqual(@as(i64, 25), v1.asInt());
+
+    // Under-applied `(y: z: x + y + z) 1` escapes its inner `z:` lambda: `x`
+    // MUST stay at the `let` header so calling `f` twice forces `x` only once.
+    const v2 = try ev.evaluate("let x = builtins.trace \"once\" 5; f = (y: z: x + y + z) 1; in f 2 + f 3");
+    try testing.expectEqual(@as(i64, 17), v2.asInt());
+    try testing.expectEqual(@as(usize, 1), capture.count);
+    try testing.expectEqualStrings("once", capture.message(0));
+}
+
+test "inherit (builtins) inlines directly and sole-live inherit (cfg) sinks without thunk_attr" {
+    var capture: EffectCapture = .{};
+    var ev = try Engine.init(testing.allocator, .{ .worker_count = 0 });
+    defer ev.deinit();
+    ev.setEffectSink(.{ .context = &capture, .emit_fn = EffectCapture.emit });
+
+    // `inherit (builtins) length isAttrs;` inlines directly to `builtins.<name>`,
+    // dropping the hidden source thunk and every `thunk_attr`.
+    {
+        var d = try disassemble(&ev, "xs: let inherit (builtins) length isAttrs; in if isAttrs xs then 0 else length xs");
+        defer d.deinit(testing.allocator);
+        try testing.expect(!anyThunkOp(&d));
+    }
+    const bi_val = try ev.evaluate("(xs: let inherit (builtins) length isAttrs; in if isAttrs xs then 0 else length xs) [ 1 2 3 ]");
+    try testing.expectEqual(@as(i64, 3), bi_val.asInt());
+
+    // Shadowing `builtins` inside the body blocks inlining at the shadowed site.
+    const bi_shadow = try ev.evaluate("let inherit (builtins) length; in let builtins = { length = _: 99; }; in length [ 1 2 ]");
+    try testing.expectEqual(@as(i64, 2), bi_shadow.asInt());
+
+    // Shadowing `builtins` at the outer scope prevents treating it as global builtins.
+    const bi_outer = try ev.evaluate("let builtins = { length = _: 77; }; in let inherit (builtins) length; in length [ 1 ]");
+    try testing.expectEqual(@as(i64, 77), bi_outer.asInt());
+
+    // Sole-live single-use `inherit (cfg) enable unused;` drops `unused` and
+    // sinks `cfg.enable` directly without a hidden inherit slot or `thunk_attr`.
+    {
+        var d = try disassemble(&ev, "cfg: let inherit (cfg) enable unused; in if enable then 1 else 2");
+        defer d.deinit(testing.allocator);
+        try testing.expect(!anyThunkOp(&d));
+    }
+    const inh_val = try ev.evaluate("(cfg: let inherit (cfg) enable unused; in if enable then 1 else 2) { enable = true; }");
+    try testing.expectEqual(@as(i64, 1), inh_val.asInt());
+
+    // Sole-live non-owner (`dead` first, `live` second) also sinks safely.
+    {
+        var d = try disassemble(&ev, "cfg: let inherit (cfg) dead live; in live + 1");
+        defer d.deinit(testing.allocator);
+        try testing.expect(!anyThunkOp(&d));
+    }
+    const non_owner = try ev.evaluate("(cfg: let inherit (cfg) dead live; in live + 1) { live = 41; }");
+    try testing.expectEqual(@as(i64, 42), non_owner.asInt());
+
+    // Multi-live `inherit (src) a b;` MUST keep one shared source thunk.
+    const multi = try ev.evaluate("let inherit (builtins.trace \"shared\" { a = 1; b = 2; }) a b; in a + b");
+    try testing.expectEqual(@as(i64, 3), multi.asInt());
+    try testing.expectEqual(@as(usize, 1), capture.count);
+}
+
+test "non-escaping static attrset bindings scalar-replace without allocating an attrset" {
+    var capture: EffectCapture = .{};
+    var ev = try Engine.init(testing.allocator, .{ .worker_count = 0 });
+    defer ev.deinit();
+    ev.setEffectSink(.{ .context = &capture, .emit_fn = EffectCapture.emit });
+
+    // Multi-use non-escaping attrset: drops unused `c`, emits no attrset or `attr_get`.
+    {
+        var d = try disassemble(&ev, "x: let s = { a = x + 1; b = x + 2; c = builtins.throw \"unused\"; }; in s.a + s.a + s.b");
+        defer d.deinit(testing.allocator);
+        try testing.expect(!d.contains("attrs_new"));
+        try testing.expect(!d.contains("attrs_new_srt"));
+        try testing.expect(!d.contains("attrs_new_named_srt"));
+        try testing.expect(!d.contains("attr_get"));
+        try testing.expect(!d.contains("push_builtins"));
+    }
+    const r1 = try ev.evaluate("let s = { a = builtins.trace \"a\" 10; b = 5; c = builtins.throw \"unused\"; }; in s.a + s.a + s.b");
+    try testing.expectEqual(@as(i64, 25), r1.asInt());
+    try testing.expectEqual(@as(usize, 1), capture.count);
+    try testing.expectEqualStrings("a", capture.message(0));
+
+    // `many`-region projection: scalar-replaces at header so `s.a` is shared
+    // across all mapped elements and never constructs the attrset.
+    capture.count = 0;
+    {
+        var d = try disassemble(&ev, "xs: let s = { a = 1 + 2; b = builtins.throw \"unused\"; }; in map (i: s.a + i) xs");
+        defer d.deinit(testing.allocator);
+        try testing.expect(!d.contains("attrs_new"));
+        try testing.expect(!d.contains("attrs_new_srt"));
+        try testing.expect(!d.contains("attr_get"));
+    }
+    const r2 = try ev.evaluate("let s = { a = builtins.trace \"m\" 10; b = builtins.throw \"unused\"; }; in map (i: s.a + i) [ 1 2 3 ]");
+    try ev.forceDeep(r2);
+    try testing.expectEqual(@as(usize, 1), capture.count);
+
+    // Alias chain + nested let reading scalar-replaced attrset.
+    const r3 = try ev.evaluate("let s = { a = 3; b = 4; }; t = s; in let y = t.a; in y + y + t.b");
+    try testing.expectEqual(@as(i64, 10), r3.asInt());
+
+    // Soundness guardrails: missing key still raises MissingAttribute;
+    // `attr_or`, `?`, `inherit (s)`, and `{ inherit (src) a b; }` preserve exact semantics.
+    try testing.expectError(error.MissingAttribute, ev.evaluate("let s = { a = 1; }; in s.a + s.missing"));
+    const or_val = try ev.evaluate("let s = { a = 1; }; in (s.a + (s.b or 9))");
+    try testing.expectEqual(@as(i64, 10), or_val.asInt());
+    const has_val = try ev.evaluate("let s = { a = 1; }; in (if s ? a then s.a else 0)");
+    try testing.expectEqual(@as(i64, 1), has_val.asInt());
+    const inh_val = try ev.evaluate("let s = { a = 1; b = 2; }; in ({ inherit (s) a; }.a + s.b)");
+    try testing.expectEqual(@as(i64, 3), inh_val.asInt());
+
+    // `inherit (src) a b;` inside an attrset literal must evaluate `src` once.
+    capture.count = 0;
+    const inner_inh = try ev.evaluate("let s = { inherit (builtins.trace \"once\" { a = 1; b = 2; }) a b; }; in s.a + s.b");
+    try testing.expectEqual(@as(i64, 3), inner_inh.asInt());
+    try testing.expectEqual(@as(usize, 1), capture.count);
+}
+
+test "static update (//) projection, attr_or, and has_attr simplify while preserving left type-check and error order" {
+    var capture: EffectCapture = .{};
+    var ev = try Engine.init(testing.allocator, .{ .worker_count = 0 });
+    defer ev.deinit();
+    ev.setEffectSink(.{ .context = &capture, .emit_fn = EffectCapture.emit });
+
+    // Key present in static right: no attrs_merge, no attrs_new*, no attr_get;
+    // enforces left attrs type-check via attr_has_strict + pop.
+    {
+        var d = try disassemble(&ev, "a: (a // { k = 42; unused = builtins.throw \"u\"; }).k");
+        defer d.deinit(testing.allocator);
+        try testing.expect(!d.contains("attrs_merge"));
+        try testing.expect(!d.contains("attrs_new"));
+        try testing.expect(!d.contains("attrs_new_srt"));
+        try testing.expect(!d.contains("attrs_new_named_srt"));
+        try testing.expect(!d.contains("attr_get"));
+        try testing.expect(!d.contains("push_builtins"));
+        try testing.expect(d.contains("attr_has_strict"));
+    }
+
+    // Key absent from static right: reduces directly to `a.k`.
+    {
+        var d = try disassemble(&ev, "a: (a // { other = builtins.throw \"u\"; }).k");
+        defer d.deinit(testing.allocator);
+        try testing.expect(!d.contains("attrs_merge"));
+        try testing.expect(!d.contains("attrs_new"));
+        try testing.expect(!d.contains("attrs_new_srt"));
+        try testing.expect(!d.contains("attrs_new_named_srt"));
+        try testing.expect(!d.contains("push_builtins"));
+    }
+
+    // Pure static chain `({ a = 1; } // { b = 2; }).a` drops everything.
+    {
+        var d = try disassemble(&ev, "({ a = 1; b = builtins.throw \"b\"; } // { b = 2; }).a");
+        defer d.deinit(testing.allocator);
+        try testing.expect(!d.contains("attrs_merge"));
+        try testing.expect(!d.contains("attrs_new"));
+        try testing.expect(!d.contains("attr_get"));
+        try testing.expect(!d.contains("attr_has_strict"));
+    }
+
+    // `builtins.getAttr` / `builtins.hasAttr` on static updates also simplify.
+    {
+        var d = try disassemble(&ev, "a: builtins.getAttr \"k\" (a // { k = 7; })");
+        defer d.deinit(testing.allocator);
+        try testing.expect(!d.contains("attrs_merge"));
+        try testing.expect(!d.contains("attr_get"));
+    }
+    {
+        var d = try disassemble(&ev, "a: (a // { k = builtins.throw \"u\"; }) ? k");
+        defer d.deinit(testing.allocator);
+        try testing.expect(!d.contains("attrs_merge"));
+        try testing.expect(!d.contains("push_builtins"));
+        try testing.expect(d.contains("push_true"));
+    }
+
+    // Exact values for simplified forms.
+    try testing.expectEqual(@as(i64, 42), (try ev.evaluate("({ x = 1; } // { k = 42; }).k")).asInt());
+    try testing.expectEqual(@as(i64, 1), (try ev.evaluate("({ k = 1; } // { other = 2; }).k")).asInt());
+    try testing.expectEqual(@as(i64, 99), (try ev.evaluate("({ a = 1; } // { b = 2; }).c or 99")).asInt());
+    try testing.expectEqual(@as(i64, 42), (try ev.evaluate("({ a = 1; } // { k = 42; }).k or 99")).asInt());
+    try testing.expect((try ev.evaluate("({ a = 1; } // { k = builtins.throw \"u\"; }) ? k")).asBool());
+    try testing.expect(!(try ev.evaluate("({ a = 1; } // { b = 2; }) ? c")).asBool());
+
+    // CRITICAL SOUNDNESS: non-attrset left operand of `//` MUST still raise TypeError
+    // across `.k`, `.k or d`, and `? k` (both when key is in right and when absent)!
+    try testing.expectError(error.TypeError, ev.evaluate("(1 // { k = 2; }).k"));
+    try testing.expectError(error.TypeError, ev.evaluate("(1 // { other = 2; }).k"));
+    try testing.expectError(error.TypeError, ev.evaluate("(1 // { k = 2; }).k or 99"));
+    try testing.expectError(error.TypeError, ev.evaluate("(1 // { other = 2; }).k or 99"));
+    try testing.expectError(error.TypeError, ev.evaluate("(1 // { k = 2; }) ? k"));
+    try testing.expectError(error.TypeError, ev.evaluate("(1 // { other = 2; }) ? k"));
+    try testing.expectError(error.TypeError, ev.evaluate("builtins.hasAttr \"k\" (1 // { k = 2; })"));
+    try testing.expectError(error.TypeError, ev.evaluate("builtins.hasAttr \"k\" (1 // { other = 2; })"));
+    try testing.expectError(error.TypeError, ev.evaluate("builtins.getAttr \"k\" (1 // { k = 2; })"));
+
+    // Error & trace ordering: left operand forces BEFORE right's value!
+    const left_throw = try ev.evaluate("(builtins.tryEval (((builtins.throw \"left\") // { k = 1 / 0; }).k)).success");
+    try testing.expect(!left_throw.asBool());
+    const mid_throw = try ev.evaluate("(builtins.tryEval (((1 // builtins.throw \"mid\") // { k = 2; }).k)).success");
+    try testing.expect(!mid_throw.asBool());
+
+    const traced = try ev.evaluate("(builtins.trace \"l\" {} // { k = builtins.trace \"r\" 7; }).k");
+    try testing.expectEqual(@as(i64, 7), traced.asInt());
+    try testing.expectEqual(@as(usize, 2), capture.count);
+    try testing.expectEqualStrings("l", capture.message(0));
+    try testing.expectEqualStrings("r", capture.message(1));
+}
+
+test "soundness guardrails: rec, mutual recursion, assert, with, and short-circuit operators" {
+    var ev = try Engine.init(testing.allocator, .{ .worker_count = 0 });
+    defer ev.deinit();
+
+    // `rec` attrset with self-reference and builtin shadowing.
+    const rec_val = try ev.evaluate("(rec { a = 1; b = a + 2; }).b");
+    try testing.expectEqual(@as(i64, 3), rec_val.asInt());
+    const rec_shadow = try ev.evaluate("(rec { builtins = { length = _: 55; }; r = builtins.length (1 / 0); }).r");
+    try testing.expectEqual(@as(i64, 55), rec_shadow.asInt());
+
+    // Mutual recursion in `let`.
+    const mut_rec = try ev.evaluate("let even = n: if n == 0 then true else odd (n - 1); odd = n: if n == 0 then false else even (n - 1); in even 6");
+    try testing.expect(mut_rec.asBool());
+
+    // `assert` failure caught by `tryEval` before forcing body binding `1 / 0`.
+    const assert_err = try ev.evaluate("let x = 1 / 0; in (builtins.tryEval (assert false; x)).success");
+    try testing.expect(!assert_err.asBool());
+
+    // Short-circuit `&&`, `||`, `->` keep right-hand bindings unforced.
+    const impl_ok = try ev.evaluate("let x = builtins.throw \"rhs\"; in false -> x");
+    try testing.expect(impl_ok.asBool());
+    const and_ok = try ev.evaluate("let x = builtins.throw \"rhs\"; in false && x");
+    try testing.expect(!and_ok.asBool());
+    const or_ok = try ev.evaluate("let x = builtins.throw \"rhs\"; in true || x");
+    try testing.expect(or_ok.asBool());
+
+    // `with` never shadows lexical `let` or `builtins`, and `with` scope stays lazy when unused.
+    const with_lazy = try ev.evaluate("let w = builtins.throw \"w\"; in with w; 42");
+    try testing.expectEqual(@as(i64, 42), with_lazy.asInt());
+    const with_builtins = try ev.evaluate("with { builtins = { length = _: 99; }; }; builtins.length [ 1 2 ]");
+    try testing.expectEqual(@as(i64, 2), with_builtins.asInt());
+}

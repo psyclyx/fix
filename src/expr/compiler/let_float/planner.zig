@@ -7,6 +7,8 @@ const types = @import("runtime").types;
 const analysis = @import("../let_analysis/model.zig");
 const model = @import("model.zig");
 const access = @import("../access.zig");
+const attr_names = @import("../attr_names.zig");
+const builtin_strictness = @import("../builtin_strictness.zig");
 
 const Compiler = compiler_mod.Compiler;
 const Node = compiler_mod.Node;
@@ -65,7 +67,9 @@ pub fn decide(
     const wraps = &unit.state.wraps;
     const state_lambda_wraps = &unit.state.lambda_wraps;
     const state_lambda_outer_wraps = &unit.state.lambda_outer_wraps;
+    var extra_bindings: std.ArrayListUnmanaged(model.ExtraBinding) = .empty;
     var any_change = false;
+    const builtins_id = try self.intern.intern("builtins");
 
     // Alias collapse appends transferred target uses to planner-local state;
     // the analysis graph remains an immutable snapshot.
@@ -118,15 +122,30 @@ pub fn decide(
         keep[i] = true;
         if (!alive[i]) {
             switch (binding.kind) {
-                .plain, .inherit_member, .inherit_outer => {
+                .plain, .inherit_outer => {
                     keep[i] = false;
                     rhs_gone[i] = true;
+                    any_change = true;
+                    bump(census, "dropped_dead");
+                },
+                .inherit_member => {
+                    keep[i] = false;
                     any_change = true;
                     bump(census, "dropped_dead");
                 },
                 // Dotted groups always compile (their merge/duplicate
                 // diagnostics are load-bearing), matching today's behavior.
                 .dotted => {},
+            }
+        }
+    }
+    // An `inherit (src) a b;` group's shared source expression disappears only
+    // when EVERY member of the group has been dropped (its uses were walked
+    // under the group's owner binding).
+    for (graph.bindings, 0..) |*binding, i| {
+        if (binding.kind == .inherit_member and i == graph.ownerFor(@intCast(i))) {
+            if (inheritGroupKeptCount(graph, keep, binding.inherit_group) == 0) {
+                rhs_gone[i] = true;
             }
         }
     }
@@ -251,7 +270,44 @@ pub fn decide(
             const dest_map = if (body_position) state_lambda_wraps else state_lambda_outer_wraps;
             const gop = try dest_map.getOrPut(allocator, dest.node);
             if (!gop.found_existing) gop.value_ptr.* = .empty;
-            try gop.value_ptr.append(allocator, let_bindings[b.first_index]);
+
+            // If this floating binding is a non-escaping static attrset literal,
+            // scalar-replace it BEFORE floating so only its referenced keys
+            // float out (no attrset allocation, no `attr_get`, no dead keys).
+            var floated_scalar = false;
+            if (b.leaf) |leaf| {
+                const shape = ast.unwrapParens(effectiveNode(replacements, leaf));
+                if (shape.tag == .attr_set) {
+                    var live_fl: std.ArrayListUnmanaged(analysis.Use) = .empty;
+                    defer live_fl.deinit(allocator);
+                    for (use_lists[i].items) |ui| {
+                        const use = uses.items[ui];
+                        if (consumed.items[ui]) continue;
+                        if (use.in_rhs_of != invalid_binding and rhs_gone[use.in_rhs_of]) continue;
+                        try live_fl.append(allocator, use);
+                    }
+                    if (live_fl.items.len > 0) {
+                        var synth: std.ArrayListUnmanaged(model.ExtraBinding) = .empty;
+                        defer synth.deinit(allocator);
+                        if (try tryScalarReplaceAttrSet(
+                            self,
+                            allocator,
+                            i,
+                            shape.data.attr_set,
+                            live_fl.items,
+                            unit.state,
+                            replacements,
+                            &synth,
+                        )) {
+                            for (synth.items) |eb| try gop.value_ptr.append(allocator, eb.binding);
+                            floated_scalar = true;
+                        }
+                    }
+                }
+            }
+            if (!floated_scalar) {
+                try gop.value_ptr.append(allocator, let_bindings[b.first_index]);
+            }
             keep[i] = false;
             any_change = true;
             const landed: u16 = if (body_position) dest.level else dest.level - 1;
@@ -262,7 +318,8 @@ pub fn decide(
         for (graph.bindings, 0..) |*b, i| b.assigned_level = assigned[i];
     }
 
-    // ---- Pass A: duplicable inlines (literals and aliases). -------------
+    // ---- Pass A: duplicable inlines (literals, aliases, and unshadowed
+    // `builtins.<name>` bindings / `inherit (builtins) …`). --------------
     // These replace every rewritable use with a FRESH copy of the RHS; an
     // alias collapse transfers the redirected sites to its target as
     // synthetic use records so pass B decides the target over its true,
@@ -270,24 +327,35 @@ pub fn decide(
     for (order) |i| {
         const binding = &graph.bindings[i];
         if (!keep[i] or !alive[i]) continue;
-        if (binding.kind != .plain) continue;
+        if (binding.kind != .plain and binding.kind != .inherit_member) continue;
         if (binding.scc_recursive) {
             bump(census, "blocked_recursive");
             continue;
         }
-        const leaf = binding.leaf.?;
+        const owner = graph.ownerFor(i);
+        const owner_binding = &graph.bindings[owner];
+        const expr = if (binding.kind == .plain) binding.leaf.? else let_bindings[binding.first_index].expr;
         // A leaf that already received a replacement (an earlier inline into
         // it — possibly by an ENCLOSING cluster, since the map is unit-wide)
         // is examined through its rewritten shape.
-        const shape = ast.unwrapParens(effectiveNode(replacements, leaf));
+        const shape = ast.unwrapParens(effectiveNode(replacements, expr));
 
-        const is_literal = access.isLiteralContainerValue(self, shape);
-        const is_alias = !is_literal and shape.tag == .identifier and
+        const is_literal = binding.kind == .plain and access.isLiteralContainerValue(self, shape);
+        const is_alias = binding.kind == .plain and !is_literal and shape.tag == .identifier and
             !hasOpaque(binding, facts[i]);
-        if (!is_literal and !is_alias) continue;
+        const is_builtins_attr = !is_literal and !is_alias and !self.scoped_base and
+            !hasOpaque(owner_binding, facts[owner]) and
+            builtin_strictness.resolveBuiltinsAttrId(self.source, shape) != null and
+            isUnshadowedBuiltinFree(owner_binding, facts[owner], builtins_id);
+        if (!is_literal and !is_alias and !is_builtins_attr) continue;
 
         const target_id: InternId = if (is_alias)
-            try self.intern.intern(self.source[shape.data.atom.offset .. shape.data.atom.offset + shape.data.atom.len])
+            if (shape.data.atom.len == 0)
+                @intCast(shape.data.atom.offset)
+            else
+                try self.intern.intern(self.source[shape.data.atom.offset .. shape.data.atom.offset + shape.data.atom.len])
+        else if (is_builtins_attr)
+            builtins_id
         else
             0;
         const target_binding: ?BindingId = if (is_alias) graph.findBinding(target_id) else null;
@@ -302,7 +370,7 @@ pub fn decide(
             if (use.in_rhs_of != invalid_binding and rhs_gone[use.in_rhs_of]) continue;
             total += 1;
             if (use.pinned or use.site == null) continue;
-            if (is_alias and graph.shadowedAt(target_id, use.shadow_mark)) {
+            if ((is_alias or is_builtins_attr) and graph.shadowedAt(target_id, use.shadow_mark)) {
                 bump(census, "blocked_shadow");
                 continue;
             }
@@ -313,18 +381,21 @@ pub fn decide(
                 bump(census, "blocked_dynamic");
                 continue;
             }
-            const fresh = try freshCopy(self, use.site.?, shape);
+            const fresh = if (is_builtins_attr)
+                try freshBuiltinsAttrCopy(self, use.site.?, shape)
+            else
+                try freshCopy(self, use.site.?, shape);
             try replacements.put(allocator, use.site.?, fresh);
             consumed.items[ui] = true;
             replaced += 1;
-            // The inlined identifier becomes part of the containing RHS: its
-            // TARGET name joins that binding's free set, so a later sink or
+            // The inlined identifier/builtin becomes part of the containing RHS:
+            // its TARGET name joins that binding's free set, so a later sink or
             // float of that sibling shadow-checks the effective (rewritten)
             // expression, not just the names it was originally written with.
-            if (is_alias and use.in_rhs_of != invalid_binding) {
+            if ((is_alias or is_builtins_attr) and use.in_rhs_of != invalid_binding) {
                 try addPlannerFree(allocator, &facts[use.in_rhs_of], &graph.bindings[use.in_rhs_of], .{
                     .id = target_id,
-                    .class = if (target_binding != null) .cluster else .lexical,
+                    .class = if (is_builtins_attr) .builtin else if (target_binding != null) .cluster else .lexical,
                     .binding = target_binding orelse invalid_binding,
                 });
             }
@@ -349,10 +420,20 @@ pub fn decide(
         if (replaced != 0) {
             any_change = true;
             replaced_any[i] = true;
+            if (is_builtins_attr) {
+                try addPlannerFree(allocator, &facts[i], binding, .{
+                    .id = builtins_id,
+                    .class = .builtin,
+                });
+            }
         }
         if (replaced == total and total != 0) {
             keep[i] = false;
-            rhs_gone[i] = true;
+            if (binding.kind == .plain) {
+                rhs_gone[i] = true;
+            } else if (inheritGroupKeptCount(graph, keep, binding.inherit_group) == 0) {
+                rhs_gone[owner] = true;
+            }
             bump(census, "inlined_bindings");
             // The alias's own RHS (a bare identifier read) disappears with
             // it; its use record of the target is inside this RHS and is
@@ -360,10 +441,74 @@ pub fn decide(
         }
     }
 
-    // ---- Pass B: single-use sinking, then branch-local floating. --------
+    // ---- Pass B: single-use sinking, branch-local floating, and
+    // non-escaping static attrset scalar replacement. --------------------
     for (order) |i| {
         const binding = &graph.bindings[i];
         if (!keep[i] or !alive[i]) continue;
+        if (binding.kind == .inherit_member) {
+            // Sole-live `inherit (src) name;` single-use sinking: when only one
+            // member of the inherit clause survives and it has a single
+            // at-most-once use, sinking `src.name` eliminates both the hidden
+            // source thunk and the `thunk_attr` projection thunk.
+            const owner = graph.ownerFor(i);
+            const owner_b = &graph.bindings[owner];
+            if (binding.scc_recursive or owner_b.scc_recursive) continue;
+            if (hasOpaque(owner_b, facts[owner])) {
+                bump(census, "blocked_dynamic");
+                continue;
+            }
+            if (inheritGroupKeptCount(graph, keep, binding.inherit_group) != 1) continue;
+            var live: std.ArrayListUnmanaged(analysis.Use) = .empty;
+            defer live.deinit(allocator);
+            for (use_lists[i].items) |ui| {
+                const use = uses.items[ui];
+                if (consumed.items[ui]) continue;
+                if (use.in_rhs_of != invalid_binding and rhs_gone[use.in_rhs_of]) continue;
+                try live.append(allocator, use);
+            }
+            if (live.items.len != 1) continue;
+            const use = live.items[0];
+            // Non-owner members had their dependencies attributed to `owner`,
+            // so restrict them to body uses where sinking cannot introduce a
+            // new sibling-RHS cycle.
+            if (i != owner and use.in_rhs_of != invalid_binding) continue;
+            if (use.pinned or use.site == null) {
+                bump(census, "blocked_pinned");
+                continue;
+            }
+            if (use.mult == .many) {
+                bump(census, "blocked_many");
+                continue;
+            }
+            if (anyFreeShadowedAt(graph, owner_b, facts[owner], use.shadow_mark)) {
+                bump(census, "blocked_shadow");
+                continue;
+            }
+            if (hasDynamicFree(owner_b, facts[owner]) and graph.withCrossedAt(use.shadow_mark)) {
+                bump(census, "blocked_dynamic");
+                continue;
+            }
+            const inherit_expr = let_bindings[binding.first_index].expr;
+            try replacements.put(allocator, use.site.?, inherit_expr);
+            keep[i] = false;
+            any_change = true;
+            replaced_any[i] = true;
+            bump(census, "sunk_single_use");
+            if (i != owner) {
+                for (owner_b.free.items) |f| try addPlannerFree(allocator, &facts[i], binding, f);
+                for (facts[owner].extra_free.items) |f| try addPlannerFree(allocator, &facts[i], binding, f);
+                facts[i].has_opaque = facts[i].has_opaque or hasOpaque(owner_b, facts[owner]);
+            }
+            if (use.in_rhs_of != invalid_binding) {
+                const target_facts = &facts[use.in_rhs_of];
+                const target_b = &graph.bindings[use.in_rhs_of];
+                for (owner_b.free.items) |f| try addPlannerFree(allocator, target_facts, target_b, f);
+                for (facts[owner].extra_free.items) |f| try addPlannerFree(allocator, target_facts, target_b, f);
+                target_facts.has_opaque = target_facts.has_opaque or hasOpaque(owner_b, facts[owner]);
+            }
+            continue;
+        }
         if (binding.kind != .plain) continue;
         if (binding.scc_recursive) continue;
         // Elided (never-parsed) spans stay put; dynamic free names gate
@@ -433,43 +578,69 @@ pub fn decide(
         // exclusive, so evaluation is never duplicated; code is, hence the
         // size gate). Lambda RHSes are fine here: the wrap is a real named
         // binding, so qualified chunk names survive.
-        const targets = try floatTargets(allocator, graph, live.items) orelse continue;
-        var ok = true;
-        for (targets.branches) |branch_id| {
-            const branch = graph.tables.branches.items[branch_id];
-            if (graph.branchMult(branch) == .many) {
-                bump(census, "blocked_many");
-                ok = false;
-                break;
+        if (try floatTargets(allocator, graph, live.items)) |targets| float_blk: {
+            var ok = true;
+            for (targets.branches) |branch_id| {
+                const branch = graph.tables.branches.items[branch_id];
+                if (graph.branchMult(branch) == .many) {
+                    bump(census, "blocked_many");
+                    ok = false;
+                    break;
+                }
+                if (anyFreeShadowedAt(graph, binding, facts[i], branch.shadow_mark)) {
+                    bump(census, "blocked_shadow");
+                    ok = false;
+                    break;
+                }
+                if (hasDynamicFree(binding, facts[i]) and graph.withCrossedAt(branch.shadow_mark)) {
+                    bump(census, "blocked_dynamic");
+                    ok = false;
+                    break;
+                }
             }
-            if (anyFreeShadowedAt(graph, binding, facts[i], branch.shadow_mark)) {
-                bump(census, "blocked_shadow");
-                ok = false;
-                break;
+            if (!ok) break :float_blk;
+            if (targets.branches.len > 1) {
+                const span_len = if (leaf.span) |s| s.len else clone_max_bytes + 1;
+                if (span_len > clone_max_bytes) break :float_blk;
             }
-            if (hasDynamicFree(binding, facts[i]) and graph.withCrossedAt(branch.shadow_mark)) {
-                bump(census, "blocked_dynamic");
-                ok = false;
-                break;
+            for (targets.branches) |branch_id| {
+                const branch = graph.tables.branches.items[branch_id];
+                const gop = try wraps.getOrPut(allocator, branch.node);
+                if (!gop.found_existing) gop.value_ptr.* = .empty;
+                try gop.value_ptr.append(allocator, let_bindings[binding.first_index]);
+            }
+            keep[i] = false;
+            any_change = true;
+            if (targets.branches.len > 1)
+                bump(census, "floated_cloned")
+            else
+                bump(census, "floated_branch");
+            continue;
+        }
+
+        // Non-escaping static attrset scalar replacement (projection elision):
+        // when every live use of `s = { a = e1; b = e2; ... }` is a plain
+        // static projection `s.k...` on a key present in the literal, replace
+        // `s` with one unspellable synthetic binding per referenced key at
+        // `s`'s slot position. Eliminates the attrset allocation, unused key
+        // thunks, and every `attr_get` while preserving exact call-by-need
+        // sharing (including inside `many` regions) and lexical scope.
+        if (shape.tag == .attr_set) {
+            if (try tryScalarReplaceAttrSet(
+                self,
+                allocator,
+                i,
+                shape.data.attr_set,
+                live.items,
+                unit.state,
+                replacements,
+                &extra_bindings,
+            )) {
+                keep[i] = false;
+                any_change = true;
+                continue;
             }
         }
-        if (!ok) continue;
-        if (targets.branches.len > 1) {
-            const span_len = if (leaf.span) |s| s.len else clone_max_bytes + 1;
-            if (span_len > clone_max_bytes) continue;
-        }
-        for (targets.branches) |branch_id| {
-            const branch = graph.tables.branches.items[branch_id];
-            const gop = try wraps.getOrPut(allocator, branch.node);
-            if (!gop.found_existing) gop.value_ptr.* = .empty;
-            try gop.value_ptr.append(allocator, let_bindings[binding.first_index]);
-        }
-        keep[i] = false;
-        any_change = true;
-        if (targets.branches.len > 1)
-            bump(census, "floated_cloned")
-        else
-            bump(census, "floated_branch");
     }
 
     // Freeze the planner facts as the binding's exported effective-free
@@ -483,6 +654,7 @@ pub fn decide(
         .replaced_any = replaced_any,
         .extra_free = extra_out,
         .assigned_levels = assigned,
+        .extra_bindings = try extra_bindings.toOwnedSlice(allocator),
         .any_change = any_change,
     };
 }
@@ -690,4 +862,139 @@ fn freshCopy(self: *Compiler, site: *const Node, template: *const Node) !*const 
     const node = try arena.createNode(template.tag, template.data);
     node.span = site.span;
     return node;
+}
+
+/// Fresh pointer-unique copy of `builtins.<name>` (both the `.attr_path` and
+/// its `.identifier` root), preserving `site.span` for diagnostics.
+fn freshBuiltinsAttrCopy(self: *Compiler, site: *const Node, template: *const Node) !*const Node {
+    const arena = rootAstArena(self).?;
+    const ap = template.data.attr_path;
+    const root_src = ast.unwrapParens(ap.root);
+    const root = try arena.createNode(.identifier, root_src.data);
+    root.span = site.span;
+    const node = try arena.createNode(.attr_path, .{
+        .attr_path = .{
+            .root = root,
+            .segments = ap.segments,
+        },
+    });
+    node.span = site.span;
+    return node;
+}
+
+/// True iff `builtins_id` resolves strictly as `.builtin` (never lexically
+/// shadowed by an enclosing cluster/lambda/compiler scope or `scopedImport`)
+/// in `binding`'s effective free set.
+fn isUnshadowedBuiltinFree(binding: *const analysis.Binding, facts: PlannerFacts, builtins_id: InternId) bool {
+    var saw_builtin = false;
+    for (binding.free.items) |f| {
+        if (f.id == builtins_id) {
+            if (f.class != .builtin) return false;
+            saw_builtin = true;
+        }
+    }
+    for (facts.extra_free.items) |f| {
+        if (f.id == builtins_id) {
+            if (f.class != .builtin) return false;
+            saw_builtin = true;
+        }
+    }
+    return saw_builtin;
+}
+
+fn inheritGroupKeptCount(graph: *const analysis.Graph, keep: []const bool, group: u32) u32 {
+    var count: u32 = 0;
+    for (graph.bindings, keep) |b, k| {
+        if (k and b.kind == .inherit_member and b.inherit_group == group) count += 1;
+    }
+    return count;
+}
+
+/// Scalar-replace a non-escaping simple static attrset binding `s = { k = e; ... }`
+/// when every live use of `s` is a plain static projection `s.k...` targeting a
+/// key present in the literal. Emits one synthetic `\x00pr.<n>` binding per
+/// distinct referenced key at `origin_group` and rewrites every projection site.
+fn tryScalarReplaceAttrSet(
+    self: *Compiler,
+    allocator: std.mem.Allocator,
+    origin_group: u32,
+    set: Node.AttrSet,
+    live: []const analysis.Use,
+    state: *model.UnitState,
+    replacements: *std.AutoHashMapUnmanaged(*const Node, *const Node),
+    extra_bindings: *std.ArrayListUnmanaged(model.ExtraBinding),
+) !bool {
+    if (!try access.literalSetHasSimpleStaticShape(self, set)) return false;
+    for (set.entries) |entry| {
+        // `inherit (src) a b;` entries inside an attrset share one lazy
+        // evaluation of `src`; splitting keys into independent let bindings
+        // would evaluate `src` once per referenced key.
+        if (entry.inherit_group != 0) return false;
+    }
+
+    var key_exprs: std.AutoHashMapUnmanaged(InternId, *const Node) = .empty;
+    defer key_exprs.deinit(allocator);
+    try key_exprs.ensureTotalCapacity(allocator, @intCast(set.entries.len));
+    for (set.entries) |entry| {
+        const key_id = try attr_names.intern(self, entry.path[0]);
+        key_exprs.putAssumeCapacity(key_id, entry.expr);
+    }
+
+    // Validate EVERY live use before mutating `replacements` or `extra_bindings`.
+    for (live) |use| {
+        if (use.pinned or use.site == null) return false;
+        const ap_node = use.attr_path_site orelse return false;
+        if (replacements.contains(ap_node)) return false;
+        if (ap_node.tag != .attr_path or ap_node.data.attr_path.segments.len == 0) return false;
+        const seg0 = ap_node.data.attr_path.segments[0];
+        if (attr_names.hasInterpolation(self, seg0)) return false;
+        if (effectiveNode(replacements, ast.unwrapParens(ap_node.data.attr_path.root)) != use.site.?) return false;
+        const key_id = try attr_names.intern(self, seg0);
+        if (!key_exprs.contains(key_id)) return false;
+    }
+
+    const arena = rootAstArena(self) orelse return false;
+    var key_to_atom: std.AutoHashMapUnmanaged(InternId, Node.Atom) = .empty;
+    defer key_to_atom.deinit(allocator);
+
+    for (live) |use| {
+        const ap_node = use.attr_path_site.?;
+        const ap = ap_node.data.attr_path;
+        const key_id = try attr_names.intern(self, ap.segments[0]);
+        const gop = try key_to_atom.getOrPut(allocator, key_id);
+        if (!gop.found_existing) {
+            var buf: [24]u8 = undefined;
+            const synth_name = std.fmt.bufPrint(&buf, "\x00pr.{d}", .{state.synth_counter}) catch unreachable;
+            state.synth_counter += 1;
+            const synth_id = try self.intern.intern(synth_name);
+            const atom = Node.Atom{ .offset = @intCast(synth_id), .len = 0 };
+            const path = try arena.allocSlice(Node.Atom, 1);
+            path[0] = atom;
+            try extra_bindings.append(allocator, .{
+                .origin_group = origin_group,
+                .binding = .{
+                    .name_offset = atom.offset,
+                    .name_len = 0,
+                    .path = path,
+                    .expr = @constCast(key_exprs.get(key_id).?),
+                },
+            });
+            gop.value_ptr.* = atom;
+        }
+        const ident = try arena.createNode(.identifier, .{ .atom = gop.value_ptr.* });
+        ident.span = ap_node.span;
+        if (ap.segments.len == 1) {
+            try replacements.put(allocator, ap_node, ident);
+        } else {
+            const new_ap = try arena.createNode(.attr_path, .{
+                .attr_path = .{
+                    .root = ident,
+                    .segments = ap.segments[1..],
+                },
+            });
+            new_ap.span = ap_node.span;
+            try replacements.put(allocator, ap_node, new_ap);
+        }
+    }
+    return true;
 }

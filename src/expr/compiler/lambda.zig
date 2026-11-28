@@ -22,6 +22,7 @@ const attr_names = @import("attr_names.zig");
 const access = @import("access.zig");
 const control = @import("control.zig");
 const strictness = @import("strictness.zig");
+const builtin_strictness = @import("builtin_strictness.zig");
 const let = @import("let.zig");
 const refs_mod = @import("refs.zig");
 const fold = @import("fold.zig");
@@ -103,6 +104,10 @@ fn compileApplyWithOp(self: *Compiler, node: *const Node, op: OpCode) !void {
         }
         if (k == 2 and head.tag != .apply and try compileFullyAppliedBuiltin(self, head, args[1], args[0])) return;
         if (k >= 2 and head.tag != .apply) {
+            if (!self.registry.preserve_bindings) {
+                if (try compileSaturatedStrictBuiltin(self, head, args[0..k], op)) return;
+                if (try compileDirectlyAppliedMultiLambda(self, head, args[0..k], op)) return;
+            }
             // `args` is in reverse (last-applied first); emit head then
             // a1..aK in application order.
             try self.compileNode(head);
@@ -119,11 +124,10 @@ fn compileApplyWithOp(self: *Compiler, node: *const Node, op: OpCode) !void {
 
     const ap = node.data.apply;
     try self.compileNode(ap.func);
-    // Directly-applied lambda `(x: body) arg` whose body unconditionally
-    // forces `x`: evaluate `arg` straight onto the stack instead of
-    // thunking it. The lambda forces it regardless, so this is sound
-    // (same success/failure; only error ordering in a failing eval can
-    // differ). Structural-builder args stay lazy (isEagerEvalShape).
+    // Directly-applied lambda `(x: body) arg` (whose body must-forces `x`) or
+    // `({ ... }: body) arg` (whose `attr_bind` unconditionally forces `arg`):
+    // evaluate `arg` straight onto the stack instead of thunking it.
+    // Structural-builder args stay lazy (isEagerEvalShape).
     if (let.isEagerEvalShape(ap.arg) and try directlyAppliedStrictLambda(self, ap.func)) {
         // Statically-known strict callee: eager arg, no runtime check.
         try self.compileNode(ap.arg);
@@ -137,6 +141,142 @@ fn compileApplyWithOp(self: *Compiler, node: *const Node, op: OpCode) !void {
         try thunks.compileApplyArgThunk(self, ap.arg);
     }
     try emit.emitOp(self, op);
+}
+
+/// True when `expr` is a compact non-branching expression that is safe to
+/// inline directly onto the caller's stack for a known strict builtin without
+/// inflating the enclosing chunk past `speculation_min_code_bytes` (which
+/// would flip `body_is_substantial` on tiny wrapper chunks and trigger
+/// speculative cascades) or eagerly evaluating arbitrary calls (`apply`).
+fn isCompactEagerArg(source: []const u8, expr_in: *const Node) bool {
+    const expr = unwrapParens(expr_in);
+    return switch (expr.tag) {
+        .integer, .float_val, .string, .path, .uri, .identifier => true,
+        .unary_op => isCompactEagerArg(source, expr.data.unary.expr),
+        .binary_op => isCompactEagerArg(source, expr.data.binary.left) and isCompactEagerArg(source, expr.data.binary.right),
+        .attr_path => blk: {
+            const ap = expr.data.attr_path;
+            for (ap.segments) |seg| {
+                if (builtin_strictness.decodeSimpleStaticSegment(source, seg) == null) break :blk false;
+            }
+            break :blk isCompactEagerArg(source, ap.root);
+        },
+        .has_attr => blk: {
+            const ha = expr.data.has_attr;
+            for (ha.segments) |seg| {
+                if (builtin_strictness.decodeSimpleStaticSegment(source, seg) == null) break :blk false;
+            }
+            break :blk isCompactEagerArg(source, ha.root);
+        },
+        else => false,
+    };
+}
+
+/// Lower a saturated multi-arg call (`k >= 2`) to a known strict builtin by
+/// eagerly evaluating its compact `ordered_strict` prefix arguments in exact
+/// VM force order and folding non-effectful `builtins.<name>` heads to a
+/// direct `Value.builtin` constant.
+fn compileSaturatedStrictBuiltin(
+    self: *Compiler,
+    head: *const Node,
+    args_rev: []const *const Node,
+    op: OpCode,
+) !bool {
+    const resolved = (try builtin_strictness.resolveStaticHead(
+        self.source,
+        self.intern,
+        head,
+        self,
+        builtin_strictness.NoInnerShadow{},
+    )) orelse return false;
+    const bs = resolved.strictness;
+    if (args_rev.len != bs.arity) return false;
+
+    var args_in_order: [3]*const Node = undefined;
+    for (0..bs.arity) |i| {
+        args_in_order[i] = args_rev[bs.arity - 1 - i];
+    }
+    var ordered_buf: [3]u8 = undefined;
+    const ordered = builtin_strictness.effectiveOrderedStrict(resolved.id, bs, args_in_order[0..bs.arity], self.source, &ordered_buf);
+    var eager_mask: u8 = 0;
+    for (ordered) |idx| {
+        if (!isCompactEagerArg(self.source, args_in_order[idx])) break;
+        eager_mask |= @as(u8, 1) << @as(u3, @intCast(idx));
+        // Stop marking later args eager if this arg might return an unforced
+        // thunk (e.g. `foldl' op (throw "x") []`), so we never reorder a later
+        // arg's evaluation ahead of forcing that returned thunk.
+        if (!builtin_strictness.exprProducesWhnf(self.source, self.intern, args_in_order[idx], self)) break;
+    }
+
+    if (!builtin_strictness.keepExplicitBuiltinsHead(resolved.id)) {
+        try self.builder.emitConstant(self.allocator, Value.builtin(@intFromEnum(resolved.id)));
+    } else {
+        try self.compileNode(head);
+    }
+    for (0..bs.arity) |idx| {
+        if ((eager_mask & (@as(u8, 1) << @as(u3, @intCast(idx)))) != 0) {
+            try self.compileNode(args_in_order[idx]);
+        } else {
+            try compileSpineArg(self, args_in_order[idx]);
+        }
+    }
+    const call_op: OpCode = if (op == .call_tail) .call_tail_n else .call_n;
+    try emit.emitOpByte(self, call_op, @intCast(bs.arity));
+    return true;
+}
+
+/// Lower a directly-applied saturated multi-arg value lambda
+/// `(p0: p1: ...: body) a0 a1 ...` by evaluating its strict parameter
+/// arguments directly onto the stack instead of wrapping them in thunks that
+/// `doCallN`'s `forceStrictArgs` would immediately force.
+fn compileDirectlyAppliedMultiLambda(
+    self: *Compiler,
+    head: *const Node,
+    args_rev: []const *const Node,
+    op: OpCode,
+) !bool {
+    if (head.tag != .lambda or args_rev.len > types.max_uncurry_arity) return false;
+    var param_ids: [types.max_uncurry_arity]InternId = undefined;
+    var n: usize = 0;
+    var cur: *const Node = head;
+    while (n < types.max_uncurry_arity and cur.tag == .lambda) {
+        const lam = cur.data.lambda;
+        const id = try self.intern.intern(self.source[lam.param_offset .. lam.param_offset + lam.param_len]);
+        for (param_ids[0..n]) |prev| {
+            if (prev == id) return false;
+        }
+        param_ids[n] = id;
+        n += 1;
+        cur = unwrapParens(lam.body);
+    }
+    if (n != args_rev.len) return false;
+
+    const strict_mask = try strictness.strictParamsMask(self.allocator, self.intern, self.source, cur, param_ids[0..n], null, self);
+    if (strict_mask == 0) return false;
+
+    var eager_mask: u8 = 0;
+    for (0..n) |idx| {
+        const bit = @as(u8, 1) << @as(u3, @intCast(idx));
+        if ((strict_mask & bit) == 0) continue;
+        const arg = args_rev[n - 1 - idx];
+        if (!let.isEagerEvalShape(arg)) break;
+        eager_mask |= bit;
+        if (!builtin_strictness.exprProducesWhnf(self.source, self.intern, arg, self)) break;
+    }
+    if (eager_mask == 0) return false;
+
+    try self.compileNode(head);
+    for (0..n) |idx| {
+        const arg = args_rev[n - 1 - idx];
+        if ((eager_mask & (@as(u8, 1) << @as(u3, @intCast(idx)))) != 0) {
+            try self.compileNode(arg);
+        } else {
+            try compileSpineArg(self, arg);
+        }
+    }
+    const call_op: OpCode = if (op == .call_tail) .call_tail_n else .call_n;
+    try emit.emitOpByte(self, call_op, @intCast(n));
+    return true;
 }
 
 const InlineBuiltin = enum { sub, mul, div, less_than, get_attr, has_attr };
@@ -194,10 +334,13 @@ fn compileFullyAppliedBuiltin(self: *Compiler, head: *const Node, first: *const 
             const name = (try fold.tryFoldConstant(self, first)) orelse return false;
             if (!name.isString()) return false;
             const name_id = name.asInternId();
-            try self.compileNode(second);
             if (builtin == .get_attr) {
+                if (try access.compileStaticAttrSelectionById(self, second, name_id)) return true;
+                try self.compileNode(second);
                 try emit.emitGetAttr(self, name_id);
             } else {
+                if (try access.compileStaticHasAttrById(self, second, name_id)) return true;
+                try self.compileNode(second);
                 try emit.emitInternOp(self, .attr_has_strict, .attr_has_strict_w, name_id);
             }
         },
@@ -237,11 +380,12 @@ fn forwardingUpvalue(self: *Compiler, child: *Compiler, body: *const Node, param
 /// → false) and only beta-inlining eagerized such args.
 fn directlyAppliedStrictLambda(self: *Compiler, func_raw: *const Node) !bool {
     const func = unwrapParens(func_raw);
+    if (func.tag == .lambda_attrs) return true;
     if (func.tag != .lambda) return false;
     const lambda = func.data.lambda;
     const param_name = self.source[lambda.param_offset .. lambda.param_offset + lambda.param_len];
     const param_id = try self.intern.intern(param_name);
-    return strictness.bodyMustForceName(self.allocator, self.intern, self.source, lambda.body, param_id);
+    return strictness.bodyMustForceName(self.allocator, self.intern, self.source, lambda.body, param_id, self);
 }
 
 pub fn compileLambda(self: *Compiler, node: *const Node) !void {
@@ -318,7 +462,7 @@ pub fn compileLambda(self: *Compiler, node: *const Node) !void {
     // lambda's own binding name (`self_name_id`), so a tail-recursive
     // accumulator is seen as strict in its accumulator — evaluated eagerly
     // rather than left to build a lazy `+`-thunk chain.
-    const strict_mask = try strictness.strictParamsMask(self.allocator, self.intern, self.source, body, param_ids[0..n], self_name_id);
+    const strict_mask = try strictness.strictParamsMask(self.allocator, self.intern, self.source, body, param_ids[0..n], self_name_id, self);
     if (n == 1) {
         child_builder.strict_param = (strict_mask & 1) != 0;
         // Forwarding `x: f x` forces x iff `f` does — record `f`'s upvalue

@@ -74,10 +74,12 @@ pub fn compileAttrOr(self: *Compiler, node: *const Node) !void {
     }
 
     if (dynamic_count == 0) {
-        // All-static path: the fast encoding.
+        // All-static path: try compile-time literal / `//` simplification
+        // before emitting the general packed-path opcode.
         var atoms: std.ArrayListUnmanaged(Node.Atom) = .empty;
         defer atoms.deinit(self.allocator);
         for (segments.items) |segment| try atoms.append(self.allocator, segment.static);
+        if (try compileStaticAttrOr(self, base, atoms.items, attr_or.default)) return;
         try self.compileNode(base);
         try thunks.compileThunk(self, attr_or.default);
         const wide = try attr_path_operand.isWide(self, atoms.items);
@@ -158,6 +160,10 @@ pub fn compileHasAttr(self: *Compiler, node: *const Node) !void {
             try emit.emitOp(self, if (present) .push_true else .push_false);
             return;
         }
+        if (has_attr.segments.len == 1) {
+            const wanted = try attr_names.intern(self, has_attr.segments[0]);
+            if (try compileStaticHasAttrById(self, has_attr.root, wanted)) return;
+        }
     }
     try self.compileNode(has_attr.root);
     if (hasInterpolatedAttrSegment(self, has_attr.segments)) {
@@ -208,54 +214,256 @@ fn hasInterpolatedAttrSegment(self: *Compiler, segments: []const Node.Atom) bool
     return false;
 }
 
-/// Select directly from a safe static attr literal instead of materializing
-/// the set and all of its lazy members. Restricting the shape to non-recursive,
-/// single-segment static entries means no dynamic collision, nested merge, or
-/// recursive environment can affect the selected member. Nested literal paths
-/// recurse, so `{ a = { b = e; }; }.a.b` compiles just `e`.
-fn compileLiteralAttrSelection(self: *Compiler, root_raw: *const Node, segments: []const Node.Atom) !bool {
+/// Select directly from a safe static attr literal or `left // literal`
+/// update instead of materializing the set, unused sibling thunks, and
+/// intermediate merge layer. Restricting literals to non-recursive,
+/// single-segment static unique entries ensures no dynamic collision, nested
+/// merge, or recursive environment can affect the selected member.
+///
+/// Soundness on `(left // { k = v; ... }).k`:
+///   - `left` MUST still be forced to WHNF and verified to be an attrset
+///     before `v` is evaluated (so `(1 // { k = 2; }).k` raises `TypeError`
+///     and `((throw "x") // { k = 2; }).k` throws `"x"`). Unless `left` is
+///     itself a pure static attrset expression, emit `left; attr_has_strict k;
+///     pop;` to enforce the exact check without allocating the right set or
+///     a merge node.
+///   - When `k` is absent from static `right`, `(left // right).k` reduces
+///     directly to `left.k` (which already forces and type-checks `left`).
+fn compileLiteralAttrSelection(self: *Compiler, root_raw: *const Node, segments: []const Node.Atom) anyerror!bool {
     if (segments.len == 0 or hasInterpolatedAttrSegment(self, segments)) return false;
-    const root = unwrapParens(root_raw);
-    if (root.tag != .attr_set) return false;
-    const entries = root.data.attr_set.entries;
-    if (!try literalSetHasSimpleStaticShape(self, root.data.attr_set)) return false;
-
     const wanted = try attr_names.intern(self, segments[0]);
-    var selected: ?*const Node = null;
-    for (entries) |entry| {
-        if (try attr_names.intern(self, entry.path[0]) == wanted) {
-            selected = entry.expr;
-            break;
-        }
+    const root = unwrapParens(root_raw);
+    switch (root.tag) {
+        .attr_set => {
+            const expr = (try lookupSimpleStaticAttr(self, root.data.attr_set, wanted)) orelse return false;
+            if (segments.len > 1 and try compileLiteralAttrSelection(self, expr, segments[1..])) return true;
+            try self.compileNode(expr);
+            for (segments[1..]) |segment| {
+                const name_id = try attr_names.intern(self, segment);
+                try emit.emitGetAttr(self, name_id);
+            }
+            return true;
+        },
+        .binary_op => {
+            const bin = root.data.binary;
+            if (bin.op != .update) return false;
+            const right = unwrapParens(bin.right);
+            if (right.tag != .attr_set or !try literalSetHasSimpleStaticShape(self, right.data.attr_set)) return false;
+            if (try lookupSimpleStaticAttr(self, right.data.attr_set, wanted)) |expr| {
+                if (!try isPureStaticAttrSetExpr(self, bin.left)) {
+                    try self.compileNode(bin.left);
+                    try emit.emitInternOp(self, .attr_has_strict, .attr_has_strict_w, wanted);
+                    try emit.emitOp(self, .pop);
+                }
+                if (segments.len > 1 and try compileLiteralAttrSelection(self, expr, segments[1..])) return true;
+                try self.compileNode(expr);
+                for (segments[1..]) |segment| {
+                    const name_id = try attr_names.intern(self, segment);
+                    try emit.emitGetAttr(self, name_id);
+                }
+                return true;
+            }
+            // Key is absent from static `right`: `(left // right).k.rest` == `left.k.rest`.
+            if (try compileLiteralAttrSelection(self, bin.left, segments)) return true;
+            try self.compileNode(bin.left);
+            for (segments) |segment| {
+                const name_id = try attr_names.intern(self, segment);
+                try emit.emitGetAttr(self, name_id);
+            }
+            return true;
+        },
+        else => return false,
     }
-    const expr = selected orelse return false; // preserve normal missing-attr diagnostics
-    if (segments.len > 1 and try compileLiteralAttrSelection(self, expr, segments[1..])) return true;
+}
 
-    try self.compileNode(expr);
-    for (segments[1..]) |segment| {
-        const name_id = try attr_names.intern(self, segment);
-        try emit.emitGetAttr(self, name_id);
+/// Single-key static projection by interned name id — used by `lambda.zig`
+/// when lowering `builtins.getAttr "k" expr`.
+pub fn compileStaticAttrSelectionById(self: *Compiler, root_raw: *const Node, wanted: InternId) anyerror!bool {
+    const root = unwrapParens(root_raw);
+    switch (root.tag) {
+        .attr_set => {
+            const expr = (try lookupSimpleStaticAttr(self, root.data.attr_set, wanted)) orelse return false;
+            try self.compileNode(expr);
+            return true;
+        },
+        .binary_op => {
+            const bin = root.data.binary;
+            if (bin.op != .update) return false;
+            const right = unwrapParens(bin.right);
+            if (right.tag != .attr_set or !try literalSetHasSimpleStaticShape(self, right.data.attr_set)) return false;
+            if (try lookupSimpleStaticAttr(self, right.data.attr_set, wanted)) |expr| {
+                if (!try isPureStaticAttrSetExpr(self, bin.left)) {
+                    try self.compileNode(bin.left);
+                    try emit.emitInternOp(self, .attr_has_strict, .attr_has_strict_w, wanted);
+                    try emit.emitOp(self, .pop);
+                }
+                try self.compileNode(expr);
+                return true;
+            }
+            if (try compileStaticAttrSelectionById(self, bin.left, wanted)) return true;
+            try self.compileNode(bin.left);
+            try emit.emitGetAttr(self, wanted);
+            return true;
+        },
+        else => return false,
     }
-    return true;
+}
+
+/// Single-key static membership by interned name id — handles both
+/// `builtins.hasAttr "k" expr` and `(left // { k = v; }) ? k`.
+/// Note: `(unknown // { other = v; }) ? k` is NOT reduced to `unknown ? k`
+/// because `(1 // { other = 2; }) ? k` raises `TypeError` whereas `1 ? k`
+/// evaluates to `false`.
+pub fn compileStaticHasAttrById(self: *Compiler, root_raw: *const Node, wanted: InternId) anyerror!bool {
+    const root = unwrapParens(root_raw);
+    switch (root.tag) {
+        .attr_set => {
+            if (!try literalSetHasSimpleStaticShape(self, root.data.attr_set)) return false;
+            const present = (try lookupSimpleStaticAttr(self, root.data.attr_set, wanted)) != null;
+            try emit.emitOp(self, if (present) .push_true else .push_false);
+            return true;
+        },
+        .binary_op => {
+            const bin = root.data.binary;
+            if (bin.op != .update) return false;
+            const right = unwrapParens(bin.right);
+            if (right.tag != .attr_set or !try literalSetHasSimpleStaticShape(self, right.data.attr_set)) return false;
+            if ((try lookupSimpleStaticAttr(self, right.data.attr_set, wanted)) != null) {
+                if (!try isPureStaticAttrSetExpr(self, bin.left)) {
+                    try self.compileNode(bin.left);
+                    try emit.emitInternOp(self, .attr_has_strict, .attr_has_strict_w, wanted);
+                    try emit.emitOp(self, .pop);
+                }
+                try emit.emitOp(self, .push_true);
+                return true;
+            }
+            if (try isPureStaticAttrSetExpr(self, bin.left)) {
+                return compileStaticHasAttrById(self, bin.left, wanted);
+            }
+            return false;
+        },
+        else => return false,
+    }
+}
+
+/// Static simplification of `root.s0.s1... or default` when `root` is a
+/// simple non-recursive static attrset literal or a `//` update whose right
+/// side is such a literal. Preserves exact `TypeError` semantics when `left`
+/// in `left // right` is not proven to be an attrset.
+fn compileStaticAttrOr(
+    self: *Compiler,
+    root_raw: *const Node,
+    segments: []const Node.Atom,
+    default_expr: *const Node,
+) anyerror!bool {
+    if (segments.len == 0) return false;
+    const wanted = try attr_names.intern(self, segments[0]);
+    const root = unwrapParens(root_raw);
+    switch (root.tag) {
+        .attr_set => {
+            if (!try literalSetHasSimpleStaticShape(self, root.data.attr_set)) return false;
+            const expr = (try lookupSimpleStaticAttr(self, root.data.attr_set, wanted)) orelse {
+                try self.compileNode(default_expr);
+                return true;
+            };
+            if (segments.len == 1) {
+                try self.compileNode(expr);
+                return true;
+            }
+            if (try compileStaticAttrOr(self, expr, segments[1..], default_expr)) return true;
+            try self.compileNode(expr);
+            try thunks.compileThunk(self, default_expr);
+            const wide = try attr_path_operand.isWide(self, segments[1..]);
+            try emit.emitOp(self, if (wide) .attr_get_path_or_w else .attr_get_path_or);
+            try attr_path_operand.writeStatic(self, segments[1..], segments[1], wide);
+            return true;
+        },
+        .binary_op => {
+            const bin = root.data.binary;
+            if (bin.op != .update) return false;
+            const right = unwrapParens(bin.right);
+            if (right.tag != .attr_set or !try literalSetHasSimpleStaticShape(self, right.data.attr_set)) return false;
+            if (try lookupSimpleStaticAttr(self, right.data.attr_set, wanted)) |expr| {
+                if (!try isPureStaticAttrSetExpr(self, bin.left)) {
+                    try self.compileNode(bin.left);
+                    try emit.emitInternOp(self, .attr_has_strict, .attr_has_strict_w, wanted);
+                    try emit.emitOp(self, .pop);
+                }
+                if (segments.len == 1) {
+                    try self.compileNode(expr);
+                    return true;
+                }
+                if (try compileStaticAttrOr(self, expr, segments[1..], default_expr)) return true;
+                try self.compileNode(expr);
+                try thunks.compileThunk(self, default_expr);
+                const wide = try attr_path_operand.isWide(self, segments[1..]);
+                try emit.emitOp(self, if (wide) .attr_get_path_or_w else .attr_get_path_or);
+                try attr_path_operand.writeStatic(self, segments[1..], segments[1], wide);
+                return true;
+            }
+            // Key absent from static `right`: safe to peel ONLY when `left` is
+            // provably an attrset (otherwise `(1 // { b = 2; }).a or d` would
+            // wrongly return `d` instead of raising `TypeError`).
+            if (try isPureStaticAttrSetExpr(self, bin.left)) {
+                return compileStaticAttrOr(self, bin.left, segments, default_expr);
+            }
+            return false;
+        },
+        else => return false,
+    }
 }
 
 /// Resolve `literal ? static.path` at compile time when every traversed set is
-/// a simple literal. The final member is never compiled or forced; membership
-/// alone determines the result, matching `?` laziness.
-fn literalHasAttrPath(self: *Compiler, root_raw: *const Node, segments: []const Node.Atom) !?bool {
+/// a simple literal (or a `//` chain of simple literals). The final member is
+/// never compiled or forced; membership alone determines the result, matching
+/// `?` laziness.
+fn literalHasAttrPath(self: *Compiler, root_raw: *const Node, segments: []const Node.Atom) anyerror!?bool {
     if (segments.len == 0) return null;
-    const root = unwrapParens(root_raw);
-    if (root.tag != .attr_set or !try literalSetHasSimpleStaticShape(self, root.data.attr_set)) return null;
     const wanted = try attr_names.intern(self, segments[0]);
-    for (root.data.attr_set.entries) |entry| {
-        if (try attr_names.intern(self, entry.path[0]) != wanted) continue;
-        if (segments.len == 1) return true;
-        return literalHasAttrPath(self, entry.expr, segments[1..]);
+    const root = unwrapParens(root_raw);
+    switch (root.tag) {
+        .attr_set => {
+            if (!try literalSetHasSimpleStaticShape(self, root.data.attr_set)) return null;
+            const expr = (try lookupSimpleStaticAttr(self, root.data.attr_set, wanted)) orelse return false;
+            if (segments.len == 1) return true;
+            return literalHasAttrPath(self, expr, segments[1..]);
+        },
+        .binary_op => {
+            const bin = root.data.binary;
+            if (bin.op != .update) return null;
+            const right = unwrapParens(bin.right);
+            if (right.tag != .attr_set or !try literalSetHasSimpleStaticShape(self, right.data.attr_set)) return null;
+            if (!try isPureStaticAttrSetExpr(self, bin.left)) return null;
+            if (try lookupSimpleStaticAttr(self, right.data.attr_set, wanted)) |expr| {
+                if (segments.len == 1) return true;
+                return literalHasAttrPath(self, expr, segments[1..]);
+            }
+            return literalHasAttrPath(self, bin.left, segments);
+        },
+        else => return null,
     }
-    return false;
 }
 
-fn literalSetHasSimpleStaticShape(self: *Compiler, set: Node.AttrSet) !bool {
+fn lookupSimpleStaticAttr(self: *Compiler, set: Node.AttrSet, wanted: InternId) !?*const Node {
+    if (!try literalSetHasSimpleStaticShape(self, set)) return null;
+    for (set.entries) |entry| {
+        if (try attr_names.intern(self, entry.path[0]) == wanted) return entry.expr;
+    }
+    return null;
+}
+
+pub fn isPureStaticAttrSetExpr(self: *Compiler, node_raw: *const Node) anyerror!bool {
+    const node = unwrapParens(node_raw);
+    return switch (node.tag) {
+        .attr_set => literalSetHasSimpleStaticShape(self, node.data.attr_set),
+        .binary_op => node.data.binary.op == .update and
+            try isPureStaticAttrSetExpr(self, node.data.binary.left) and
+            try isPureStaticAttrSetExpr(self, node.data.binary.right),
+        else => false,
+    };
+}
+
+pub fn literalSetHasSimpleStaticShape(self: *Compiler, set: Node.AttrSet) !bool {
     if (set.recursive) return false;
     var names: std.AutoHashMapUnmanaged(InternId, void) = .empty;
     defer names.deinit(self.allocator);

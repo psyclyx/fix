@@ -177,6 +177,7 @@ const LetPlan = struct {
             name_ids,
             eager,
             must_force,
+            self,
         );
 
         // Strict-prefix eligibility per binding: a single plain leaf of a
@@ -206,11 +207,12 @@ const LetPlan = struct {
                     try demand_prefix.lambdaShape(self.allocator, self.intern, self.source, leaf.?.expr)
                 else
                     null,
+                .is_pattern_lambda = if (leaf) |l| ast.unwrapParens(l.expr).tag == .lambda_attrs else false,
             };
         }
         var prefix: std.ArrayListUnmanaged(u32) = .empty;
         errdefer prefix.deinit(self.allocator);
-        try demand_prefix.analyze(self.allocator, self.intern, self.source, body, prefix_bindings, &prefix);
+        try demand_prefix.analyze(self.allocator, self.intern, self.source, body, prefix_bindings, &prefix, self);
 
         const in_prefix = try self.allocator.alloc(bool, bindings.len);
         errdefer self.allocator.free(in_prefix);

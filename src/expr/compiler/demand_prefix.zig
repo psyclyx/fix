@@ -9,7 +9,10 @@ const std = @import("std");
 const ast = @import("syntax").ast;
 const types = @import("runtime").types;
 const InternTable = @import("runtime").intern.InternTable;
+const compiler_mod = @import("context.zig");
+const builtin_strictness = @import("builtin_strictness.zig");
 
+const Compiler = compiler_mod.Compiler;
 const Node = ast.Node;
 const InternId = types.InternId;
 
@@ -23,6 +26,10 @@ pub const Binding = struct {
     /// A value-lambda literal chain. Forcing one reads a pre-resolved closure
     /// shell, so a saturated call can continue demand analysis in its body.
     lambda: ?LambdaShape = null,
+    /// An attrset-pattern lambda (`{ ... }: body`). Forcing the binding is
+    /// effect-free, and calling it unconditionally forces its first argument
+    /// to WHNF in `attr_bind` before formal validation.
+    is_pattern_lambda: bool = false,
 };
 
 /// The uncurried parameter chain of a value-lambda literal (`a: b: body`).
@@ -64,12 +71,14 @@ pub fn analyze(
     body: *const Node,
     bindings: []const Binding,
     out: *std.ArrayListUnmanaged(u32),
+    outer: ?*const Compiler,
 ) !void {
     if (bindings.len == 0) return;
     var ctx: Context = .{
         .allocator = allocator,
         .intern = intern,
         .source = source,
+        .outer = outer,
         .bindings = bindings,
         .emitted = try allocator.alloc(bool, bindings.len),
         .expanding = try allocator.alloc(bool, bindings.len),
@@ -107,12 +116,24 @@ const Context = struct {
     allocator: std.mem.Allocator,
     intern: *InternTable,
     source: []const u8,
+    outer: ?*const Compiler,
     bindings: []const Binding,
     emitted: []bool,
     expanding: []bool,
     out: *std.ArrayListUnmanaged(u32),
     by_name: std.AutoHashMapUnmanaged(InternId, u32) = .empty,
     frames: std.ArrayListUnmanaged(Frame) = .empty,
+
+    const WindowShadow = struct {
+        ctx: *Context,
+        window: Window,
+
+        pub fn isShadowed(self: WindowShadow, name_id: InternId) bool {
+            if (self.ctx.findParam(name_id, self.window) != null) return true;
+            if (self.ctx.findBinding(name_id) != null) return true;
+            return false;
+        }
+    };
 
     fn findBinding(self: *Context, name_id: InternId) ?u32 {
         return self.by_name.get(name_id);
@@ -133,10 +154,13 @@ const Context = struct {
         return null;
     }
 
-    const Callee = struct { shape: LambdaShape, sibling: bool };
+    const Callee = union(enum) {
+        value_lambda: struct { shape: LambdaShape, sibling: bool },
+        pattern_lambda,
+    };
 
-    /// Resolve a statically-known value lambda through sibling bindings,
-    /// parameters bound to known callees, or a direct lambda literal.
+    /// Resolve a statically-known value or pattern lambda through sibling
+    /// bindings, parameters bound to known callees, or a direct lambda literal.
     fn resolveCallee(self: *Context, callee_in: *const Node, window_in: Window) ?Callee {
         var callee = ast.unwrapParens(callee_in);
         var window = window_in;
@@ -152,17 +176,121 @@ const Context = struct {
                         continue;
                     }
                     const index = self.findBinding(name_id) orelse return null;
-                    const shape = self.bindings[index].lambda orelse return null;
-                    return .{ .shape = shape, .sibling = true };
+                    if (self.bindings[index].lambda) |shape| {
+                        return .{ .value_lambda = .{ .shape = shape, .sibling = true } };
+                    }
+                    if (self.bindings[index].is_pattern_lambda) return .pattern_lambda;
+                    return null;
                 },
                 .lambda => {
                     const shape = (lambdaShape(self.allocator, self.intern, self.source, callee) catch null) orelse return null;
-                    return .{ .shape = shape, .sibling = hops != 0 };
+                    return .{ .value_lambda = .{ .shape = shape, .sibling = hops != 0 } };
                 },
+                .lambda_attrs => return .pattern_lambda,
                 else => return null,
             }
         }
         return null;
+    }
+
+    fn isBaseConstant(self: *Context, text: []const u8, name_id: InternId) bool {
+        if (!std.mem.eql(u8, text, "true") and !std.mem.eql(u8, text, "false") and !std.mem.eql(u8, text, "null"))
+            return false;
+        if (self.outer) |c| {
+            if (c.scoped_base) return false;
+        }
+        return !builtin_strictness.isBoundInCompilerChain(self.outer, name_id);
+    }
+
+    fn isStaticEffectFreeAttrSet(self: *Context, set: Node.AttrSet) bool {
+        if (set.recursive) return false;
+        for (set.entries) |entry| {
+            if (entry.dynamic_name != null) return false;
+            for (entry.path) |seg| {
+                if (seg.len == 0) continue;
+                const text = self.source[seg.offset .. seg.offset + seg.len];
+                if (std.mem.indexOf(u8, text, "${") != null) return false;
+            }
+        }
+        return true;
+    }
+
+    fn isSimpleStaticAttrSet(self: *Context, set: Node.AttrSet) !bool {
+        if (set.recursive) return false;
+        var seen: std.AutoHashMapUnmanaged(InternId, void) = .empty;
+        defer seen.deinit(self.allocator);
+        for (set.entries) |entry| {
+            if (entry.dynamic_name != null or entry.path.len != 1) return false;
+            const name = builtin_strictness.decodeSimpleStaticSegment(self.source, entry.path[0]) orelse return false;
+            const id = try self.intern.intern(name);
+            if ((try seen.getOrPut(self.allocator, id)).found_existing) return false;
+        }
+        return true;
+    }
+
+    fn isPureStaticAttrSetExpr(self: *Context, node_raw: *const Node) anyerror!bool {
+        const node = ast.unwrapParens(node_raw);
+        return switch (node.tag) {
+            .attr_set => self.isSimpleStaticAttrSet(node.data.attr_set),
+            .binary_op => node.data.binary.op == .update and
+                try self.isPureStaticAttrSetExpr(node.data.binary.left) and
+                try self.isPureStaticAttrSetExpr(node.data.binary.right),
+            else => false,
+        };
+    }
+
+    fn lookupSimpleStaticAttr(self: *Context, set: Node.AttrSet, wanted_id: InternId) !?*const Node {
+        if (!try self.isSimpleStaticAttrSet(set)) return null;
+        for (set.entries) |entry| {
+            const name = builtin_strictness.decodeSimpleStaticSegment(self.source, entry.path[0]) orelse return null;
+            if (try self.intern.intern(name) == wanted_id) return entry.expr;
+        }
+        return null;
+    }
+
+    fn walkAttrPath(self: *Context, root_raw: *const Node, segments: []const Node.Atom, window: Window) anyerror!bool {
+        if (segments.len == 0) return false;
+        const wanted_name = builtin_strictness.decodeSimpleStaticSegment(self.source, segments[0]) orelse {
+            _ = try self.walk(root_raw, window);
+            return false;
+        };
+        const wanted_id = try self.intern.intern(wanted_name);
+        const root = ast.unwrapParens(root_raw);
+        switch (root.tag) {
+            .attr_set => {
+                if (try self.lookupSimpleStaticAttr(root.data.attr_set, wanted_id)) |selected| {
+                    if (segments.len == 1) return self.walk(selected, window);
+                    return self.walkAttrPath(selected, segments[1..], window);
+                }
+                return false;
+            },
+            .binary_op => {
+                const bin = root.data.binary;
+                if (bin.op == .update) {
+                    const right = ast.unwrapParens(bin.right);
+                    if (right.tag == .attr_set and try self.isSimpleStaticAttrSet(right.data.attr_set)) {
+                        if (try self.lookupSimpleStaticAttr(right.data.attr_set, wanted_id)) |selected| {
+                            // `(left // { k = v; }).k`: only continue into `v` if `left` is
+                            // provably a static attrset; otherwise `left`'s attrs type-check
+                            // could fail before `v` runs.
+                            if (try self.isPureStaticAttrSetExpr(bin.left)) {
+                                if (segments.len == 1) return self.walk(selected, window);
+                                return self.walkAttrPath(selected, segments[1..], window);
+                            }
+                            _ = try self.walk(bin.left, window);
+                            return false;
+                        }
+                        return self.walkAttrPath(bin.left, segments, window);
+                    }
+                }
+                _ = try self.walk(root_raw, window);
+                return false;
+            },
+            else => {
+                _ = try self.walk(root_raw, window);
+                return false;
+            },
+        }
     }
 
     /// Walk in demand order. True means reducing `node` to WHNF performs no
@@ -170,7 +298,8 @@ const Context = struct {
     /// caller may continue demanding the next expression.
     fn walk(self: *Context, node: *const Node, window: Window) anyerror!bool {
         switch (node.tag) {
-            .integer, .float_val, .uri, .lambda, .lambda_attrs => return true,
+            .integer, .float_val, .uri, .lambda, .lambda_attrs, .list => return true,
+            .attr_set => return self.isStaticEffectFreeAttrSet(node.data.attr_set),
             .string, .path => {
                 const atom = node.data.atom;
                 return std.mem.indexOf(u8, self.source[atom.offset .. atom.offset + atom.len], "${") == null;
@@ -178,19 +307,22 @@ const Context = struct {
             .identifier => {
                 const atom = node.data.atom;
                 // Synthetic (full-laziness) atoms carry an interned id, len 0.
+                const text: ?[]const u8 = if (atom.len == 0) null else self.source[atom.offset .. atom.offset + atom.len];
                 const name_id = if (atom.len == 0) @as(InternId, @intCast(atom.offset)) else blk: {
-                    const text = self.source[atom.offset .. atom.offset + atom.len];
-                    if (std.mem.eql(u8, text, "__curPos")) return true;
-                    break :blk try self.intern.intern(text);
+                    if (std.mem.eql(u8, text.?, "__curPos")) return true;
+                    break :blk try self.intern.intern(text.?);
                 };
                 if (self.findParam(name_id, window)) |hit| {
                     return self.walk(hit.arg, hit.window);
                 }
-                const index = self.findBinding(name_id) orelse return false;
+                const index = self.findBinding(name_id) orelse {
+                    if (text) |t| return self.isBaseConstant(t, name_id);
+                    return false;
+                };
                 if (self.emitted[index]) return true;
                 if (self.expanding[index]) return false;
                 const binding = self.bindings[index];
-                if (binding.lambda != null) return true;
+                if (binding.lambda != null or binding.is_pattern_lambda) return true;
                 if (!binding.eligible) return false;
                 if (self.out.items.len >= max_prefix_len) return false;
                 self.expanding[index] = true;
@@ -228,27 +360,64 @@ const Context = struct {
                     arg_count += 1;
                     head = ast.unwrapParens(head.data.apply.func);
                 }
-                if (head.tag != .apply and self.frames.items.len < max_call_depth) {
-                    if (self.resolveCallee(head, window)) |callee| {
-                        const shape = callee.shape;
-                        if (arg_count >= shape.params.len and shape.params.len > 0) {
-                            var args_buf: [types.max_uncurry_arity]*const Node = undefined;
-                            for (shape.params, 0..) |_, i| {
+                if (head.tag != .apply) {
+                    if (self.frames.items.len < max_call_depth) {
+                        if (self.resolveCallee(head, window)) |callee| {
+                            switch (callee) {
+                                .value_lambda => |vl| {
+                                    const shape = vl.shape;
+                                    if (arg_count >= shape.params.len and shape.params.len > 0) {
+                                        var args_buf: [types.max_uncurry_arity]*const Node = undefined;
+                                        for (shape.params, 0..) |_, i| {
+                                            args_buf[i] = args_rev[arg_count - 1 - i];
+                                        }
+                                        const frame_index = self.frames.items.len;
+                                        try self.frames.append(self.allocator, .{
+                                            .params = shape.params,
+                                            .args = args_buf[0..shape.params.len],
+                                            .caller_lo = window.lo,
+                                        });
+                                        defer _ = self.frames.pop();
+                                        const body_window: Window = if (vl.sibling)
+                                            .{ .lo = frame_index, .hi = frame_index + 1 }
+                                        else
+                                            .{ .lo = window.lo, .hi = frame_index + 1 };
+                                        const clean = try self.walk(shape.body, body_window);
+                                        return clean and arg_count == shape.params.len;
+                                    }
+                                },
+                                .pattern_lambda => {
+                                    if (arg_count >= 1) {
+                                        // `attr_bind` unconditionally forces the argument to WHNF
+                                        // before validating formal keys.
+                                        _ = try self.walk(args_rev[arg_count - 1], window);
+                                        return false;
+                                    }
+                                },
+                            }
+                        }
+                    }
+
+                    // Statically known saturated strict builtin: walk its
+                    // ordered-strict arguments in exact VM force order.
+                    const shadow: WindowShadow = .{ .ctx = self, .window = window };
+                    if (try builtin_strictness.resolveStaticHead(self.source, self.intern, head, self.outer, shadow)) |resolved| {
+                        const bs = resolved.strictness;
+                        if (arg_count >= bs.arity) {
+                            var args_buf: [3]*const Node = undefined;
+                            for (0..bs.arity) |i| {
                                 args_buf[i] = args_rev[arg_count - 1 - i];
                             }
-                            const frame_index = self.frames.items.len;
-                            try self.frames.append(self.allocator, .{
-                                .params = shape.params,
-                                .args = args_buf[0..shape.params.len],
-                                .caller_lo = window.lo,
-                            });
-                            defer _ = self.frames.pop();
-                            const body_window: Window = if (callee.sibling)
-                                .{ .lo = frame_index, .hi = frame_index + 1 }
-                            else
-                                .{ .lo = window.lo, .hi = frame_index + 1 };
-                            _ = try self.walk(shape.body, body_window);
-                            return false;
+                            var ordered_buf: [3]u8 = undefined;
+                            const ordered = builtin_strictness.effectiveOrderedStrict(resolved.id, bs, args_buf[0..bs.arity], self.source, &ordered_buf);
+                            var all_clean = true;
+                            for (ordered) |idx| {
+                                if (!try self.walk(args_buf[idx], window)) {
+                                    all_clean = false;
+                                    break;
+                                }
+                            }
+                            return all_clean and arg_count == bs.arity and bs.infallible_after_strict;
                         }
                     }
                 }
@@ -263,10 +432,8 @@ const Context = struct {
                 _ = try self.walk(node.data.assert.cond, window);
                 return false;
             },
-            .attr_path => {
-                _ = try self.walk(node.data.attr_path.root, window);
-                return false;
-            },
+            .with_expr => return self.walk(node.data.with_expr.body, window),
+            .attr_path => return self.walkAttrPath(node.data.attr_path.root, node.data.attr_path.segments, window),
             .attr_dynamic => {
                 if (try self.walk(node.data.attr_dynamic.root, window))
                     _ = try self.walk(node.data.attr_dynamic.name, window);
@@ -295,7 +462,7 @@ const Context = struct {
                 _ = try self.walk(base, window);
                 return false;
             },
-            .let_in, .with_expr, .attr_set, .list, .search_path, .elided => return false,
+            .let_in, .search_path, .elided => return false,
         }
     }
 };
