@@ -91,6 +91,37 @@ test "parallel top-level failures retain isolated Nix error traces" {
     try std.testing.expectEqualStrings("second input failed", capture.messages[1][0..capture.lengths[1]]);
 }
 
+test "parallel top-level strict mode deep-forces independent inputs and isolates nested errors" {
+    const Capture = struct {
+        ok_sum: i64 = 0,
+        err_msg: [32]u8 = undefined,
+        err_len: usize = 0,
+        got_ok: bool = false,
+
+        fn complete(raw: *anyopaque, index: usize, value: ?Value, failure: ?Engine.ParallelFailure) void {
+            const self: *@This() = @ptrCast(@alignCast(raw));
+            if (index == 0) {
+                if (value != null and failure == null) self.got_ok = true;
+            } else if (failure) |failed| {
+                const msg = failed.trace.message orelse return;
+                self.err_len = @min(msg.len, self.err_msg.len);
+                @memcpy(self.err_msg[0..self.err_len], msg[0..self.err_len]);
+            }
+        }
+    };
+
+    var ev = try Engine.init(std.testing.allocator, .{ .worker_count = 4 });
+    defer ev.deinit();
+    var capture: Capture = .{};
+    ev.evaluatePathsParallel(&.{
+        .{ .source = "{ a = 1 + 2; b = [ (3 + 4) ]; }", .strict = true },
+        .{ .source = "{ ok = 1; boom = builtins.throw \"nested strict boom\"; }", .strict = true },
+    }, .{ .context = &capture, .complete_fn = Capture.complete });
+
+    try std.testing.expect(capture.got_ok);
+    try std.testing.expectEqualStrings("nested strict boom", capture.err_msg[0..capture.err_len]);
+}
+
 test "external scope construction and rooting is evaluator-owned" {
     var ev = try Engine.init(std.testing.allocator, .{ .worker_count = 0 });
     defer ev.deinit();

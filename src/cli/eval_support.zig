@@ -52,7 +52,7 @@ pub fn evaluateAndWrite(
     return true;
 }
 
-fn writeResult(io: std.Io, mode: EvaluationMode, ev: *Engine, result: Value) !void {
+pub fn writeResult(io: std.Io, mode: EvaluationMode, ev: *Engine, result: Value) !void {
     if (mode.strict) try ev.forceDeep(result);
 
     var stdout_buffer: [1024]u8 = undefined;

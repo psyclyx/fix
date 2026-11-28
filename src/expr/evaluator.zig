@@ -2333,6 +2333,7 @@ pub const Engine = struct {
         source: []const u8,
         base_path: ?[]const u8 = null,
         source_path: ?[]const u8 = null,
+        strict: bool = false,
     };
 
     pub const ParallelSink = struct {
@@ -2371,6 +2372,7 @@ pub const Engine = struct {
             sink: ParallelSink,
             index: usize,
             chunk_id: ChunkId,
+            strict: bool,
             details: observ.Details,
             trace: *EvalTrace,
 
@@ -2395,6 +2397,15 @@ pub const Engine = struct {
                     ctx.sink.complete(ctx.index, null, .{ .err = err, .trace = ctx.trace });
                     return;
                 };
+                if (ctx.strict) {
+                    const gc_roots = vm_force.rootsBegin(&vm);
+                    defer vm_force.rootsEnd(&vm, gc_roots);
+                    vm_force.rootKeep(&vm, value);
+                    vm_force.forceDeep(&vm, value) catch |err| {
+                        ctx.sink.complete(ctx.index, null, .{ .err = err, .trace = ctx.trace });
+                        return;
+                    };
+                }
                 observation.finish(.{});
                 // The sink is native storage and this fiber unwinds now; pin
                 // the result before it becomes sweepable (see
@@ -2433,6 +2444,7 @@ pub const Engine = struct {
                 .sink = sink,
                 .index = index,
                 .chunk_id = chunk_id,
+                .strict = input.strict,
                 .details = observationDetails(input.source_path orelse "expression"),
                 .trace = &traces[index],
             };
