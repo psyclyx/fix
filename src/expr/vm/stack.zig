@@ -31,14 +31,15 @@ pub inline fn pushFrame(self: *VM, ch: *const Chunk, chunk_id: ChunkId, arg_coun
     if (is_call and new_depth > self.policy.max_call_depth) return trace.callDepthExceeded(self);
     const frame_base = self.sp - arg_count;
     const reserved = @as(u32, ch.local_count) - arg_count;
-
-    const stack_cap: u32 = @intCast(types.vm_stack_capacity);
-    if (reserved > stack_cap - self.sp) return error.StackOverflow;
-    const start = self.sp;
-    const new_sp = start + reserved;
-    @memset(self.stack[start..new_sp], Value.null_val);
-    self.sp = new_sp;
-    if (new_sp > self.sp_high_water) self.sp_high_water = new_sp;
+    if (reserved != 0) {
+        const stack_cap: u32 = @intCast(types.vm_stack_capacity);
+        if (reserved > stack_cap - self.sp) return error.StackOverflow;
+        const start = self.sp;
+        const new_sp = start + reserved;
+        @memset(self.stack[start..new_sp], Value.null_val);
+        self.sp = new_sp;
+        if (new_sp > self.sp_high_water) self.sp_high_water = new_sp;
+    }
 
     self.frames[self.frames_len] = .{
         .chunk_ptr = ch,
@@ -54,25 +55,25 @@ pub inline fn pushFrame(self: *VM, ch: *const Chunk, chunk_id: ChunkId, arg_coun
     trace_log.framePush(self.vm_trace, self.workerId(), self.frames_len, chunk_id, frame_base);
 }
 
-pub fn popFrame(self: *VM) Frame {
+pub inline fn popFrame(self: *VM) Frame {
     self.frames_len -= 1;
     return self.frames[self.frames_len];
 }
 
-pub fn currentFrame(self: *VM) *Frame {
+pub inline fn currentFrame(self: *VM) *Frame {
     return &self.frames[self.frames_len - 1];
 }
 
 // ---- stack ops ----
 
-pub fn push(self: *VM, val: Value) !void {
+pub inline fn push(self: *VM, val: Value) !void {
     if (@as(usize, self.sp) >= types.vm_stack_capacity) return error.StackOverflow;
     self.stack[self.sp] = val;
     self.sp += 1;
     if (self.sp > self.sp_high_water) self.sp_high_water = self.sp;
 }
 
-pub fn pop(self: *VM) Value {
+pub inline fn pop(self: *VM) Value {
     self.sp -= 1;
     return self.stack[self.sp];
 }

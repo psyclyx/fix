@@ -35,7 +35,7 @@ const readU16 = vm_mod.readU16;
 
 // ---- closures ----
 
-pub fn getClosureById(self: *VM, closure_id: ObjectId) !Closure {
+pub inline fn getClosureById(self: *VM, closure_id: ObjectId) !Closure {
     return self.heap.getClosure(closure_id);
 }
 
@@ -382,12 +382,12 @@ pub inline fn forceStrictArgs(self: *VM, ch: *const Chunk, args_base: u32, n: u1
     }
 }
 
-pub fn doCall(self: *VM, callee: Value, arg: Value) !void {
+pub inline fn doCall(self: *VM, callee: Value, arg: Value) !void {
     const t = prof.start(.do_call);
     defer prof.end(.do_call, t);
     // Fast path: 1-arg Nix closure pushes the argument and frame directly with
-    // no forcing and no heap allocation (cannot trigger GC), so skip GC root
-    // scoping on the overwhelmingly common call path.
+    // no forcing and no heap allocation (cannot trigger GC), inlined right into
+    // `opCall`. All other callees stay out-of-line in `doCallSlow`.
     if (callee.isNixClosure()) {
         const closure = try closureRef(self, callee);
         const ch = self.registry.get(closure.chunk_id) orelse return error.InvalidChunk;
@@ -395,10 +395,13 @@ pub fn doCall(self: *VM, callee: Value, arg: Value) !void {
             try stack.push(self, arg); // arg is first local
             return stack.pushFrame(self, ch, closure.chunk_id, 1, closure.upvalues, closure.owner, true);
         }
-        // Uncurried closure, one arg supplied → under-applied PAP.
         const id = try self.heap.addPartialApp(callee, &.{arg});
         return stack.push(self, Value.partialApp(id));
     }
+    return doCallSlow(self, callee, arg);
+}
+
+noinline fn doCallSlow(self: *VM, callee: Value, arg: Value) anyerror!void {
     // GC: root callee+arg for the call — they were popped off the
     // operand stack into Zig locals, so a force inside the call must not sweep
     // them. See callValue / force.RootScope. Compiles away w/o GC.
@@ -443,7 +446,7 @@ fn applyToPartial(self: *VM, pap: Value, arg: Value) !void {
     try stack.pushFrame(self, ch, closure.chunk_id, ch.arity, closure.upvalues, closure.owner, true);
 }
 
-pub fn doTailCall(self: *VM, callee: Value, arg: Value) !void {
+pub inline fn doTailCall(self: *VM, callee: Value, arg: Value) !void {
     const t = prof.start(.do_tail_call);
     defer prof.end(.do_tail_call, t);
     // Fast path: 1-arg Nix closure replaces the current frame with no forcing
@@ -457,6 +460,10 @@ pub fn doTailCall(self: *VM, callee: Value, arg: Value) !void {
         const id = try self.heap.addPartialApp(callee, &.{arg});
         return stack.push(self, Value.partialApp(id));
     }
+    return doTailCallSlow(self, callee, arg);
+}
+
+noinline fn doTailCallSlow(self: *VM, callee: Value, arg: Value) anyerror!void {
     // GC: `arg` and the walked `current` are held in Zig locals across
     // forcing calls (applyToPartial/applyBuiltin*/callAttrFunctor) — none are on
     // the operand stack here — so root them. `current` is re-rooted after each
@@ -499,7 +506,7 @@ pub fn doTailCall(self: *VM, callee: Value, arg: Value) !void {
     }
 }
 
-pub fn replaceCurrentFrame(self: *VM, ch: *const Chunk, chunk_id: types.ChunkId, arg: Value, upvalues: []const Value, upvalue_owner: ?ObjectId) !void {
+pub inline fn replaceCurrentFrame(self: *VM, ch: *const Chunk, chunk_id: types.ChunkId, arg: Value, upvalues: []const Value, upvalue_owner: ?ObjectId) !void {
     if (ch.local_count == 0) return error.InvalidCallFrame;
 
     const stack_cap: u32 = @intCast(types.vm_stack_capacity);
@@ -517,12 +524,14 @@ pub fn replaceCurrentFrame(self: *VM, ch: *const Chunk, chunk_id: types.ChunkId,
     self.stack[frame_base] = arg;
 
     const reserved = @as(u32, ch.local_count) - 1;
-    if (reserved > stack_cap - arg_end) return error.StackOverflow;
-    const new_sp = arg_end + reserved;
-    const arg_end_idx: usize = @intCast(arg_end);
-    const new_sp_idx: usize = @intCast(new_sp);
-    @memset(self.stack[arg_end_idx..new_sp_idx], Value.null_val);
-    self.sp = new_sp;
+    if (reserved != 0) {
+        if (reserved > stack_cap - arg_end) return error.StackOverflow;
+        const new_sp = arg_end + reserved;
+        @memset(self.stack[@intCast(arg_end)..@intCast(new_sp)], Value.null_val);
+        self.sp = new_sp;
+    } else {
+        self.sp = arg_end;
+    }
 
     frame.* = .{
         .chunk_ptr = ch,

@@ -1441,7 +1441,7 @@ pub const ChunkRegistry = struct {
         );
     }
 
-    pub fn get(self: *const ChunkRegistry, id: ChunkId) ?*const Chunk {
+    pub inline fn get(self: *const ChunkRegistry, id: ChunkId) ?*const Chunk {
         if (id < self.image_chunk_count) return self.getImageSlotMut(id).ptr;
         const local_id = id - self.image_chunk_count;
         if (local_id >= self.chunks.count()) return null;

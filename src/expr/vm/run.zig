@@ -312,6 +312,12 @@ fn opMulInt(vm: *VM, frame: *Frame, code: []const u8, ip: usize, stop_depth: usi
     frame.ip = ip;
     const b = stack.pop(vm);
     const a = stack.pop(vm);
+    if (a.isInt() and b.isInt()) {
+        const res = @mulWithOverflow(a.asInt(), b.asInt());
+        if (res[1] != 0) return error.IntegerOverflow;
+        try stack.push(vm, try int_mod.make(vm.heap, res[0]));
+        return dispatch(vm, frame, code, ip, stop_depth);
+    }
     try stack.push(vm, try numeric.mul(vm.heap, a, b));
     return dispatch(vm, frame, code, ip, stop_depth);
 }
@@ -1419,7 +1425,12 @@ const handlers: [opcode.count]HandlerFn = blk: {
 
 // ---- helpers ----
 
-pub fn expectBool(self: *VM, val: Value) !bool {
+pub inline fn expectBool(self: *VM, val: Value) !bool {
+    if (val.isBool()) return val.asBool();
+    return expectBoolSlow(self, val);
+}
+
+noinline fn expectBoolSlow(self: *VM, val: Value) !bool {
     const forced = try force.forceValue(self, val);
     return switch (forced.kind()) {
         .bool_false => false,
