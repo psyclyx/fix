@@ -20,13 +20,6 @@ const vm_trace = @import("../trace.zig");
 const prof = @import("../../probe.zig").prof;
 const prof_census = @import("../../probe.zig").prof_census;
 
-pub fn firstReplacementIdAt(self: *VM, input: []const u8, needles: []const InternId) ?usize {
-    for (needles, 0..) |needle_id, i| {
-        if (std.mem.startsWith(u8, input, self.intern.get(needle_id))) return i;
-    }
-    return null;
-}
-
 pub fn pathArg(self: *VM, arg: Value) ![]const u8 {
     const value = try vm_strings.stringLikeValue(self, arg);
     return switch (value.kind()) {
@@ -62,9 +55,11 @@ pub fn builtinConcatStringsSep(self: *VM, sep_arg: Value, list_arg: Value) !Valu
     vm_force.rootKeep(self, sep_value);
     const sep = try vm_strings.stringBytes(self, sep_value);
     var item_bytes: usize = 0;
+    var has_ctx = sep_value.isContextString();
     for (item_values, item_texts, 0..) |*value, *text, i| {
         value.* = try coerceStringContextValue(self, try self.heap.getListItem(list_id, i));
         vm_force.rootKeep(self, value.*);
+        if (value.*.isContextString()) has_ctx = true;
         // Rooted owner + non-moving byte store: the slice stays valid
         // across the later items' coercion forces.
         text.* = try vm_strings.stringBytes(self, value.*);
@@ -82,11 +77,13 @@ pub fn builtinConcatStringsSep(self: *VM, sep_arg: Value, list_arg: Value) !Valu
     var ctx: std.ArrayListUnmanaged(heap_mod.AttrEntry) = .empty;
     defer ctx.deinit(self.allocator);
 
-    // Nix folds the separator's context into the result unconditionally, even
-    // when the list has fewer than two elements.
-    const sep_cv = try string_context.contextEntriesForValue(self, sep_value);
-    for (sep_cv.names, sep_cv.values) |entry_name, entry_value| {
-        try string_context.appendContextEntry(self, &ctx, entry_name, entry_value);
+    if (has_ctx) {
+        // Nix folds the separator's context into the result unconditionally, even
+        // when the list has fewer than two elements.
+        const sep_cv = try string_context.contextEntriesForValue(self, sep_value);
+        for (sep_cv.names, sep_cv.values) |entry_name, entry_value| {
+            try string_context.appendContextEntry(self, &ctx, entry_name, entry_value);
+        }
     }
 
     var out_at: usize = 0;
@@ -97,9 +94,11 @@ pub fn builtinConcatStringsSep(self: *VM, sep_arg: Value, list_arg: Value) !Valu
         }
         @memcpy(out[out_at..][0..text.len], text);
         out_at += text.len;
-        const item_cv = try string_context.contextEntriesForValue(self, item_value);
-        for (item_cv.names, item_cv.values) |entry_name, entry_value| {
-            try string_context.appendContextEntry(self, &ctx, entry_name, entry_value);
+        if (has_ctx and item_value.isContextString()) {
+            const item_cv = try string_context.contextEntriesForValue(self, item_value);
+            for (item_cv.names, item_cv.values) |entry_name, entry_value| {
+                try string_context.appendContextEntry(self, &ctx, entry_name, entry_value);
+            }
         }
     }
     std.debug.assert(out_at == out.len);
@@ -199,53 +198,146 @@ pub fn builtinReplaceStrings(self: *VM, from_arg: Value, to_arg: Value, string_a
     const to_id = to_list.asObjectId();
     const input_value = try vm_force.forceValue(self, string_arg);
     if (from_ids.len != (try self.heap.getList(to_id)).len or !isPlainString(input_value)) return error.TypeError;
+    if (from_ids.len == 0) return input_value;
 
-    // GC: the replacement forces below are safepoints; a heap-string
-    // input's byte slice survives them only while its owner is rooted.
-    const input_roots = vm_force.rootsBegin(self);
-    defer vm_force.rootsEnd(self, input_roots);
+    // GC: the lazy replacement forces below are safepoints; root `input_value`,
+    // `to_list`, and every lazily-resolved replacement + context value in this
+    // scope so their byte slices stay valid across later replacement forces.
+    const gc_roots = vm_force.rootsBegin(self);
+    defer vm_force.rootsEnd(self, gc_roots);
     vm_force.rootKeep(self, input_value);
+    vm_force.rootKeep(self, to_list);
     const input = try vm_strings.stringBytes(self, input_value);
-    var out: std.ArrayListUnmanaged(u8) = .empty;
-    defer out.deinit(self.allocator);
+
+    const needles = try self.allocator.alloc([]const u8, from_ids.len);
+    defer self.allocator.free(needles);
+    var has_empty_needle = false;
+    var first_byte_mask: [4]u64 = @splat(0);
+    var distinct_first_bytes: usize = 0;
+    var sole_first_byte: u8 = 0;
+    for (from_ids, needles) |id, *dst| {
+        const s = self.intern.get(id);
+        dst.* = s;
+        if (s.len == 0) {
+            has_empty_needle = true;
+        } else {
+            const b = s[0];
+            const bit = @as(u64, 1) << @intCast(b & 63);
+            if ((first_byte_mask[b >> 6] & bit) == 0) {
+                first_byte_mask[b >> 6] |= bit;
+                distinct_first_bytes += 1;
+                sole_first_byte = b;
+            }
+        }
+    }
+
+    // Cache each `to[i]` on its first match so repeated matches skip forcing,
+    // rooting, and redundant context merging (string context is a set union).
+    const to_cache = try self.allocator.alloc(?[]const u8, from_ids.len);
+    defer self.allocator.free(to_cache);
+    @memset(to_cache, null);
 
     var ctx: std.ArrayListUnmanaged(heap_mod.AttrEntry) = .empty;
     defer ctx.deinit(self.allocator);
-    const input_cv = try string_context.contextEntriesForValue(self, input_value);
-    for (input_cv.names, input_cv.values) |entry_name, entry_value| {
-        try string_context.appendContextEntry(self, &ctx, entry_name, entry_value);
+    if (input_value.isContextString()) {
+        const input_cv = try string_context.contextEntriesForValue(self, input_value);
+        for (input_cv.names, input_cv.values) |entry_name, entry_value| {
+            try string_context.appendContextEntry(self, &ctx, entry_name, entry_value);
+            vm_force.rootKeep(self, entry_value);
+        }
     }
 
-    // Iterate one past the end so an empty needle can match at the final
-    // position (`replaceStrings [""] ["X"] "abc"` → "XaXbXcX"), matching Nix.
-    var index: usize = 0;
-    while (index <= input.len) {
-        if (firstReplacementIdAt(self, input[index..], from_ids)) |replacement_index| {
-            // GC: `ctx` may hold merged context values (fresh young attrs from
-            // a prior replacement's context collision) reachable only through
-            // this Zig list; the `to[i]` force below can collect. Re-root them.
-            const iter_roots = vm_force.rootsBegin(self);
-            defer vm_force.rootsEnd(self, iter_roots);
-            for (ctx.items) |e| vm_force.rootKeep(self, e.value);
-            const needle = self.intern.get(from_ids[replacement_index]);
-            const replacement = try vm_force.forceValue(self, try self.heap.getListItem(to_id, replacement_index));
+    var out: std.ArrayListUnmanaged(u8) = .empty;
+    defer out.deinit(self.allocator);
+
+    const resolveReplacement = struct {
+        fn get(
+            vm: *VM,
+            list_id: ObjectId,
+            cache: []?[]const u8,
+            ctx_list: *std.ArrayListUnmanaged(heap_mod.AttrEntry),
+            idx: usize,
+        ) ![]const u8 {
+            if (cache[idx]) |bytes| return bytes;
+            // Re-root merged context values before forcing `to[idx]` (a GC safepoint).
+            for (ctx_list.items) |e| vm_force.rootKeep(vm, e.value);
+            const replacement = try vm_force.forceValue(vm, try vm.heap.getListItem(list_id, idx));
             if (!isPlainString(replacement)) return error.TypeError;
-            try out.appendSlice(self.allocator, try vm_strings.stringBytes(self, replacement));
-            const repl_cv = try string_context.contextEntriesForValue(self, replacement);
-            for (repl_cv.names, repl_cv.values) |entry_name, entry_value| {
-                try string_context.appendContextEntry(self, &ctx, entry_name, entry_value);
+            vm_force.rootKeep(vm, replacement);
+            const bytes = try vm_strings.stringBytes(vm, replacement);
+            if (replacement.isContextString()) {
+                const repl_cv = try string_context.contextEntriesForValue(vm, replacement);
+                for (repl_cv.names, repl_cv.values) |entry_name, entry_value| {
+                    try string_context.appendContextEntry(vm, ctx_list, entry_name, entry_value);
+                }
             }
-            if (needle.len == 0) {
-                // Empty match: emit the current char (if any) and advance one,
-                // so the empty pattern interleaves rather than looping forever.
+            cache[idx] = bytes;
+            return bytes;
+        }
+    }.get;
+
+    if (!has_empty_needle) {
+        var copy_start: usize = 0;
+        var index: usize = 0;
+        while (index < input.len) {
+            if (distinct_first_bytes == 1) {
+                index = std.mem.indexOfScalarPos(u8, input, index, sole_first_byte) orelse break;
+            } else {
+                while (index < input.len) : (index += 1) {
+                    const b = input[index];
+                    if ((first_byte_mask[b >> 6] & (@as(u64, 1) << @intCast(b & 63))) != 0) break;
+                }
+                if (index >= input.len) break;
+            }
+            const rest = input[index..];
+            var matched: ?usize = null;
+            for (needles, 0..) |needle, i| {
+                if (needle[0] == rest[0] and std.mem.startsWith(u8, rest, needle)) {
+                    matched = i;
+                    break;
+                }
+            }
+            if (matched) |replacement_index| {
+                if (out.capacity == 0) try out.ensureTotalCapacity(self.allocator, input.len);
+                if (index > copy_start) try out.appendSlice(self.allocator, input[copy_start..index]);
+                const repl_bytes = try resolveReplacement(self, to_id, to_cache, &ctx, replacement_index);
+                try out.appendSlice(self.allocator, repl_bytes);
+                index += needles[replacement_index].len;
+                copy_start = index;
+            } else {
+                index += 1;
+            }
+        }
+        if (copy_start == 0) return input_value;
+        if (copy_start < input.len) try out.appendSlice(self.allocator, input[copy_start..]);
+    } else {
+        try out.ensureTotalCapacity(self.allocator, input.len);
+        // Iterate one past the end so an empty needle can match at the final
+        // position (`replaceStrings [""] ["X"] "abc"` → "XaXbXcX"), matching Nix.
+        var index: usize = 0;
+        while (index <= input.len) {
+            const rest = input[index..];
+            var matched: ?usize = null;
+            for (needles, 0..) |needle, i| {
+                if (std.mem.startsWith(u8, rest, needle)) {
+                    matched = i;
+                    break;
+                }
+            }
+            if (matched) |replacement_index| {
+                const repl_bytes = try resolveReplacement(self, to_id, to_cache, &ctx, replacement_index);
+                try out.appendSlice(self.allocator, repl_bytes);
+                const needle_len = needles[replacement_index].len;
+                if (needle_len == 0) {
+                    if (index < input.len) try out.append(self.allocator, input[index]);
+                    index += 1;
+                } else {
+                    index += needle_len;
+                }
+            } else {
                 if (index < input.len) try out.append(self.allocator, input[index]);
                 index += 1;
-            } else {
-                index += needle.len;
             }
-        } else {
-            if (index < input.len) try out.append(self.allocator, input[index]);
-            index += 1;
         }
     }
 

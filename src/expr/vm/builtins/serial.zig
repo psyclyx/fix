@@ -706,28 +706,77 @@ pub fn builtinMatch(self: *VM, regex_arg: Value, text_arg: Value) !Value {
     return regexCapturesValue(self, matched.captures);
 }
 
+fn isLiteralRegex(pattern: []const u8) bool {
+    if (pattern.len == 0) return false;
+    for (pattern) |b| {
+        switch (b) {
+            '.', '[', '\\', '(', ')', '*', '+', '?', '{', '}', '|', '^', '$' => return false,
+            else => {},
+        }
+    }
+    return true;
+}
+
 pub fn builtinSplit(self: *VM, regex_arg: Value, text_arg: Value) !Value {
     const pattern_value = try vm_force.forceValue(self, regex_arg);
     const text_value = try vm_force.forceValue(self, text_arg);
     if (!isPlainString(pattern_value) or !isPlainString(text_value)) return error.TypeError;
-    const pattern_id = try vm_strings.stringNameId(self, pattern_value);
+    const pattern_text = try vm_strings.stringBytes(self, pattern_value);
     const text = try vm_strings.stringBytes(self, text_value);
-
-    var owned: ?regex.Pattern = null;
-    defer if (owned) |*p| p.deinit();
-    const pattern = try resolvePattern(self, pattern_id, &owned);
 
     var out: std.ArrayListUnmanaged(Value) = .empty;
     defer out.deinit(self.allocator);
 
+    // Fast path for non-empty literal separators (no POSIX ERE metacharacters):
+    // scan with SIMD `indexOfScalarPos` / `indexOfPos` and share a single empty
+    // capture list instead of invoking the regex engine per match.
+    if (isLiteralRegex(pattern_text)) {
+        var shared_empty: ?Value = null;
+        var cursor: usize = 0;
+        while (cursor <= text.len) {
+            const found = if (pattern_text.len == 1)
+                std.mem.indexOfScalarPos(u8, text, cursor, pattern_text[0])
+            else
+                std.mem.indexOfPos(u8, text, cursor, pattern_text);
+            const pos = found orelse break;
+            try out.append(self.allocator, try vm_strings.makeUniqueString(self, text[cursor..pos]));
+            const empty_caps = if (self.incremental == null)
+                (shared_empty orelse blk: {
+                    const v = Value.list(try self.heap.addList(&.{}));
+                    shared_empty = v;
+                    break :blk v;
+                })
+            else
+                Value.list(try self.heap.addList(&.{}));
+            try out.append(self.allocator, empty_caps);
+            cursor = pos + pattern_text.len;
+        }
+        try out.append(self.allocator, try vm_strings.makeUniqueString(self, text[cursor..]));
+        return Value.list(try self.heap.addList(out.items));
+    }
+
+    const pattern_id = try vm_strings.stringNameId(self, pattern_value);
+    var owned: ?regex.Pattern = null;
+    defer if (owned) |*p| p.deinit();
+    const pattern = try resolvePattern(self, pattern_id, &owned);
+
+    var shared_empty: ?Value = null;
     var cursor: usize = 0;
     var search_start: usize = 0;
     while (search_start <= text.len) {
         const found = (try pattern.find(self.allocator, text, search_start)) orelse break;
         errdefer found.deinit(self.allocator);
 
-        try out.append(self.allocator, try vm_strings.makeString(self, text[cursor..found.start]));
-        try out.append(self.allocator, try regexCapturesValue(self, found.captures));
+        try out.append(self.allocator, try vm_strings.makeUniqueString(self, text[cursor..found.start]));
+        const caps_val = if (found.captures.len == 0 and self.incremental == null)
+            (shared_empty orelse blk: {
+                const v = Value.list(try self.heap.addList(&.{}));
+                shared_empty = v;
+                break :blk v;
+            })
+        else
+            try regexCapturesValue(self, found.captures);
+        try out.append(self.allocator, caps_val);
 
         cursor = found.end;
         // A zero-length match must not advance `cursor`, only the next search
@@ -739,7 +788,7 @@ pub fn builtinSplit(self: *VM, regex_arg: Value, text_arg: Value) !Value {
         found.deinit(self.allocator);
     }
 
-    try out.append(self.allocator, try vm_strings.makeString(self, text[cursor..]));
+    try out.append(self.allocator, try vm_strings.makeUniqueString(self, text[cursor..]));
     return Value.list(try self.heap.addList(out.items));
 }
 
