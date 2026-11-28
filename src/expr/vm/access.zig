@@ -89,9 +89,10 @@ pub fn getAttrValue(self: *VM, attrs_val: Value, name_id: InternId) !Value {
 /// the result if they need a resolved value.
 inline fn cachedAttrLookup(self: *VM, obj_id: types.ObjectId, name_id: InternId) !Value {
     const slot_idx = attrCacheIndex(obj_id, name_id);
-    const slot = &thread_caches.get(self.allocator).attr_cache[slot_idx];
-    const token = self.heap.token;
-    if (slot.heap_token == token and slot.obj_id == obj_id and slot.name_id == name_id) {
+    const caches = thread_caches.getForToken(self.allocator, self.heap.token);
+    const slot = &caches.attr_cache[slot_idx];
+    const want_id = obj_id + 1;
+    if (slot.obj_id_plus1 == want_id and slot.name_id == name_id) {
         if (comptime prof.enabled) {
             if (self.workerId() == 0) {
                 prof_census.attr_cache_hits += 1;
@@ -119,8 +120,7 @@ inline fn cachedAttrLookup(self: *VM, obj_id: types.ObjectId, name_id: InternId)
     }
 
     const raw = try self.heap.getAttrValue(obj_id, name_id);
-    slot.heap_token = token;
-    slot.obj_id = obj_id;
+    slot.obj_id_plus1 = want_id;
     slot.name_id = name_id;
     slot.value = raw;
     // Demand-sibling prefetch (`FIX_SIBLING`): a cache MISS on an attr
@@ -178,8 +178,9 @@ pub fn gcMarkAttrCache(tr: *gc.Tracer, heap: *const heap_mod.ObjectHeap) void {
         tr: *gc.Tracer,
         heap: *const heap_mod.ObjectHeap,
         fn visit(ctx: @This(), caches: *thread_caches.Caches) void {
+            if (caches.heap_token != ctx.heap.token) return;
             for (&caches.attr_cache) |*slot| {
-                if (slot.heap_token == ctx.heap.token) ctx.tr.markValue(ctx.heap, slot.value);
+                if (slot.obj_id_plus1 != 0) ctx.tr.markValue(ctx.heap, slot.value);
             }
         }
     };

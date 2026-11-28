@@ -111,8 +111,9 @@ pub fn gcMarkThunkMemo(tr: *gc.Tracer, heap: *const heap_mod.ObjectHeap) void {
         tr: *gc.Tracer,
         heap: *const heap_mod.ObjectHeap,
         fn visit(ctx: @This(), caches: *thread_caches.Caches) void {
+            if (caches.heap_token != ctx.heap.token) return;
             for (&caches.thunk_memo) |*slot| {
-                if (slot.token == ctx.heap.token) ctx.tr.markValue(ctx.heap, slot.value);
+                if (slot.count_plus1 != 0) ctx.tr.markValue(ctx.heap, slot.value);
             }
         }
     };
@@ -1009,10 +1010,9 @@ fn forceClaimedThunkAs(comptime tracked: bool, self: *VM, thunk: *Thunk, thunk_i
             }
         }
         if (self.effect_epoch == effect_epoch) {
-            thread_caches.get(self.allocator).thunk_memo[key.idx] = .{
-                .token = self.heap.token,
+            thread_caches.getForToken(self.allocator, self.heap.token).thunk_memo[key.idx] = .{
                 .chunk = key.chunk,
-                .count = key.count,
+                .count_plus1 = key.count + 1,
                 .up0 = key.up0,
                 .up1 = key.up1,
                 .value = whnf,
@@ -1089,12 +1089,12 @@ fn reuseMemoizedThunk(
     key: MemoKey,
     demand: bool,
 ) ?Value {
-    const slot = &thread_caches.get(self.allocator).thunk_memo[key.idx];
+    const slot = &thread_caches.getForToken(self.allocator, self.heap.token).thunk_memo[key.idx];
     if (comptime prof.enabled) {
         if (self.workerId() == 0) prof_census.memo_probes += 1;
     }
-    if (slot.token != self.heap.token or slot.chunk != key.chunk or
-        slot.count != key.count or slot.up0 != key.up0 or slot.up1 != key.up1)
+    if (slot.count_plus1 != key.count + 1 or slot.chunk != key.chunk or
+        slot.up0 != key.up0 or slot.up1 != key.up1)
         return null;
 
     if (comptime prof.enabled) {

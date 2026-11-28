@@ -383,19 +383,16 @@ inline fn callICIndex(caller_chunk_id: ChunkId, caller_ip: u32) usize {
 /// updated to the observed callee. Used by `doCall` / `doTailCall`.
 inline fn closureChunkViaIC(self: *VM, callee_chunk_id: ChunkId) !*const Chunk {
     const caller = stack.currentFrame(self);
-    const token = self.heap.token;
     const idx = callICIndex(caller.chunk_id, @intCast(caller.ip));
-    const slot = &thread_caches.get(self.allocator).call_ic[idx];
-    if (slot.heap_token == token and
-        slot.caller_chunk_id == caller.chunk_id and
-        slot.caller_ip == caller.ip and
-        slot.callee_chunk_id == callee_chunk_id)
-    {
-        return slot.callee_ch_ptr orelse return error.InvalidChunk;
+    const slot = &thread_caches.getForToken(self.allocator, self.heap.token).call_ic[idx];
+    if (slot.callee_ch_ptr) |ch| {
+        if (slot.caller_chunk_id == caller.chunk_id and
+            slot.caller_ip == caller.ip and
+            slot.callee_chunk_id == callee_chunk_id)
+            return ch;
     }
     const ch = self.registry.get(callee_chunk_id) orelse return error.InvalidChunk;
     slot.* = .{
-        .heap_token = token,
         .caller_chunk_id = caller.chunk_id,
         .caller_ip = @intCast(caller.ip),
         .callee_chunk_id = callee_chunk_id,

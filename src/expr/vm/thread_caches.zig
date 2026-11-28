@@ -10,28 +10,38 @@ const types = @import("runtime").types;
 const Value = @import("runtime").value.Value;
 const Chunk = @import("../bytecode.zig").chunk.Chunk;
 
-pub const memo_size: usize = 1 << 14;
-pub const attr_cache_size: usize = 8192;
+pub const memo_size: usize = 1 << 13; // 8192 × 32B = 256 KiB
+pub const attr_cache_size: usize = 8192; // 8192 × 16B = 128 KiB
 pub const call_ic_size: usize = 256;
 
-pub const MemoSlot = struct {
-    token: u64,
+/// 32-byte thunk-memo slot (2 per 64-byte cache line, zero splits).
+/// `count_plus1 == 0` is the empty sentinel (1..3 = 0..2 upvalues).
+pub const MemoSlot = extern struct {
     chunk: u32,
-    count: u8,
+    count_plus1: u8,
+    _pad: [3]u8 = @splat(0),
     up0: u64,
     up1: u64,
     value: Value,
+
+    comptime {
+        std.debug.assert(@sizeOf(MemoSlot) == 32);
+    }
 };
 
-pub const AttrCacheSlot = struct {
-    heap_token: u64,
-    obj_id: types.ObjectId,
+/// 16-byte attr inline-cache slot (4 per 64-byte cache line, zero splits).
+/// `obj_id_plus1 == 0` is the empty sentinel (`ObjectId < 2^30`).
+pub const AttrCacheSlot = extern struct {
+    obj_id_plus1: u32,
     name_id: types.InternId,
     value: Value,
+
+    comptime {
+        std.debug.assert(@sizeOf(AttrCacheSlot) == 16);
+    }
 };
 
 pub const CallICSlot = struct {
-    heap_token: u64,
     caller_chunk_id: types.ChunkId,
     caller_ip: u32,
     callee_chunk_id: types.ChunkId,
@@ -39,9 +49,17 @@ pub const CallICSlot = struct {
 };
 
 pub const Caches = struct {
+    heap_token: u64,
     thunk_memo: [memo_size]MemoSlot,
     attr_cache: [attr_cache_size]AttrCacheSlot,
     call_ic: [call_ic_size]CallICSlot,
+
+    noinline fn resetForToken(self: *Caches, token: u64) void {
+        @memset(std.mem.asBytes(&self.thunk_memo), 0);
+        @memset(std.mem.asBytes(&self.attr_cache), 0);
+        @memset(std.mem.asBytes(&self.call_ic), 0);
+        self.heap_token = token;
+    }
 };
 
 threadlocal var local: ?*Caches = null;
@@ -68,6 +86,26 @@ var registry_mu: @import("base").sync.SpinMutex = .{};
 /// thread's TLS base across a yield.
 pub noinline fn get(gpa: std.mem.Allocator) *Caches {
     if (local) |caches| return caches;
+    const caches = gpa.create(Caches) catch @panic("VM thread cache allocation failed");
+    @memset(std.mem.asBytes(caches), 0);
+    local = caches;
+    local_owner = gpa;
+    return caches;
+}
+
+/// Resolve this OS thread's cache bundle synchronized to `token`, wiping stale
+/// entries once on the cold GC/engine-transition path instead of tagging every
+/// individual slot with an 8-byte token.
+pub noinline fn getForToken(gpa: std.mem.Allocator, token: u64) *Caches {
+    const caches = local orelse allocateLocal(gpa);
+    if (caches.heap_token != token) {
+        @branchHint(.unlikely);
+        caches.resetForToken(token);
+    }
+    return caches;
+}
+
+noinline fn allocateLocal(gpa: std.mem.Allocator) *Caches {
     const caches = gpa.create(Caches) catch @panic("VM thread cache allocation failed");
     @memset(std.mem.asBytes(caches), 0);
     local = caches;
