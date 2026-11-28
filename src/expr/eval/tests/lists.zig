@@ -181,3 +181,63 @@ test "genList identity/constant fast paths and foldl'/callValue2 callable forms"
     defer std_testing.allocator.free(lazy_seed);
     try std_testing.expectEqualStrings("42", lazy_seed);
 }
+
+test "sort fast paths preserve stability, ordering, and error propagation across comparator forms" {
+    // Direct `<` (`builtins.lessThan` and `a: b: a < b`), `>`, reversed & presorted runs.
+    const lt_builtin = try renderForTest(
+        "builtins.sort builtins.lessThan (builtins.genList (i: 127 - i) 128) == builtins.genList (i: i) 128",
+    );
+    defer std_testing.allocator.free(lt_builtin);
+    try std_testing.expectEqualStrings("true", lt_builtin);
+
+    const gt_swap = try renderForTest(
+        "builtins.sort (a: b: b < a) (builtins.genList (i: i) 128) == builtins.genList (i: 127 - i) 128",
+    );
+    defer std_testing.allocator.free(gt_swap);
+    try std_testing.expectEqualStrings("true", gt_swap);
+
+    const gt_op = try renderForTest(
+        "builtins.sort (a: b: a > b) (builtins.genList (i: i) 128) == builtins.genList (i: 127 - i) 128",
+    );
+    defer std_testing.allocator.free(gt_op);
+    try std_testing.expectEqualStrings("true", gt_op);
+
+    // Stability on `a: b: a.k < b.k` (Schwartzian transform path) over >min_run items with ties.
+    const attr_stable = try renderForTest(
+        \\let
+        \\  xs = builtins.genList (i: { k = 5 - (i - (i / 6) * 6); idx = i; }) 120;
+        \\  ys = builtins.sort (a: b: a.k < b.k) xs;
+        \\  ok = builtins.foldl' (acc: x: {
+        \\    ok = acc.ok && (acc.k < x.k || (acc.k == x.k && acc.idx < x.idx));
+        \\    k = x.k;
+        \\    idx = x.idx;
+        \\  }) { ok = true; k = -1; idx = -1; } ys;
+        \\in ok.ok
+    );
+    defer std_testing.allocator.free(attr_stable);
+    try std_testing.expectEqualStrings("true", attr_stable);
+
+    // Strings + single-element lazy preservation (does not force lone element).
+    const lone = try renderForTest("builtins.length (builtins.sort (a: b: a < b) [ (builtins.throw \"lazy\") ])");
+    defer std_testing.allocator.free(lone);
+    try std_testing.expectEqualStrings("1", lone);
+
+    const strs = try renderForTest("builtins.sort (a: b: a < b) [ \"c\" \"a\" \"b\" \"a\" ]");
+    defer std_testing.allocator.free(strs);
+    try std_testing.expectEqualStrings("[ \"a\" \"a\" \"b\" \"c\" ]", strs);
+
+    // Custom hoisted closure with upvalue capture + arity-1 curried comparator.
+    const hoisted = try renderForTest("let bias = 10; in builtins.sort (a: b: (a + bias) < (b + bias)) [ 3 1 2 ]");
+    defer std_testing.allocator.free(hoisted);
+    try std_testing.expectEqualStrings("[ 1 2 3 ]", hoisted);
+
+    const curried = try renderForTest("builtins.sort (a: let f = b: a < b; in f) [ 4 2 3 1 ]");
+    defer std_testing.allocator.free(curried);
+    try std_testing.expectEqualStrings("[ 1 2 3 4 ]", curried);
+
+    // Error propagation on attr_less_than path.
+    try std_testing.expectError(
+        error.NixThrow,
+        renderForTest("builtins.sort (a: b: a.k < b.k) [ { k = 1; } { k = builtins.throw \"bad\"; } ]"),
+    );
+}

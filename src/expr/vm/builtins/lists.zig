@@ -21,6 +21,7 @@ const vm_closures = @import("../closures.zig");
 const vm_stack = @import("../stack.zig");
 const vm_strings = @import("../strings.zig");
 const opcode_mod = @import("../../bytecode/opcode.zig");
+const sort_mod = @import("sort.zig");
 const prof = @import("../../probe.zig").prof;
 const prof_census = @import("../../probe.zig").prof_census;
 const prof_math = @import("../../probe.zig").prof_math;
@@ -542,38 +543,7 @@ pub fn builtinGenList(self: *VM, fn_arg: Value, count_arg: Value) !Value {
 }
 
 pub fn builtinSort(self: *VM, cmp_arg: Value, list_arg: Value) !Value {
-    const cmp = try vm_force.forceValue(self, cmp_arg);
-    const list = try vm_force.forceValue(self, list_arg);
-    if (!list.isList()) return error.TypeError;
-
-    const list_id = list.asObjectId();
-    const items = try self.heap.getList(list_id);
-    vm_force.forceListAccelerate(self, list_id, items);
-    const sorted = try self.allocator.dupe(Value, items);
-    defer self.allocator.free(sorted);
-
-    // Block sort: O(n log n) comparisons, O(1) scratch, and stable — Nix's
-    // `sort` is `std::stable_sort`, so equal elements keep their input order.
-    // Its comparator cannot fail, so the first comparator error is parked in
-    // `ctx` and rethrown; later comparisons short-circuit without user code.
-    const Ctx = struct {
-        vm: *VM,
-        cmp: Value,
-        err: ?anyerror = null,
-
-        fn lessThan(ctx: *@This(), left: Value, right: Value) bool {
-            if (ctx.err != null) return false;
-            return callComparator(ctx.vm, ctx.cmp, left, right) catch |err| {
-                ctx.err = err;
-                return false;
-            };
-        }
-    };
-    var ctx: Ctx = .{ .vm = self, .cmp = cmp };
-    std.mem.sort(Value, sorted, &ctx, Ctx.lessThan);
-    if (ctx.err) |err| return err;
-
-    return Value.list(try self.heap.addList(sorted));
+    return sort_mod.builtinSort(self, cmp_arg, list_arg);
 }
 
 pub fn builtinPartition(self: *VM, pred_arg: Value, list_arg: Value) !Value {
