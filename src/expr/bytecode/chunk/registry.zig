@@ -185,7 +185,19 @@ pub const ChunkRegistry = struct {
     /// engine's lifetime; disasm/name capture deliberately does NOT set this
     /// — it must show production codegen.
     preserve_bindings: bool = false,
-    sidecar_mu: sync.BlockingMutex = .{},
+    /// Single-threaded mode: when the owner guarantees exactly one thread
+    /// ever registers chunks (a `--workers=1` evaluator; set before anything
+    /// runs), `registerDeduped` skips the dedup shard mutexes and `register`
+    /// takes the serial slot-append path. Reads remain lock-free. Default off.
+    solo: bool = false,
+    /// Persistent and debugging evaluators canonicalize structurally equal
+    /// compiler output so repeated evaluations retain stable ChunkIds. A
+    /// one-shot CLI eval may disable this: its chunks cannot be observed by a
+    /// later evaluation, and almost every registration is unique.
+    dedup_compiler_chunks: bool = true,
+    // Isolate mutable registration/sidecar locks from the read-mostly lookup
+    // fields above (`image_chunk_count`, `chunks`) read on every thunk create.
+    sidecar_mu: sync.BlockingMutex align(std.atomic.cache_line) = .{},
     /// The source file each chunk was compiled from (interned path id), so even
     /// chunks with no per-op source map get a file. Populated under name capture.
     files: std.AutoHashMapUnmanaged(ChunkId, types.InternId) = .empty,
@@ -203,25 +215,9 @@ pub const ChunkRegistry = struct {
     /// added by a racer are rechecked while locked.
     dedup_shards: [dedup_shard_count]DedupShard = [_]DedupShard{.{}} ** dedup_shard_count,
     /// Loaded chunks not yet in `dedup_shards` (`deferDedupIndex`).
-    unindexed_start: ChunkId = 0,
+    unindexed_start: ChunkId align(std.atomic.cache_line) = 0,
     unindexed_end: std.atomic.Value(ChunkId) = .init(0),
     unindexed_mu: sync.BlockingMutex = .{},
-    /// Single-threaded mode: when the owner guarantees exactly one thread
-    /// ever registers chunks (a `--workers=1` evaluator; set before anything
-    /// runs), `registerDeduped` skips the dedup shard mutexes and `register`
-    /// takes the serial slot-append path. Reads remain lock-free. Default off.
-    solo: bool = false,
-    /// Persistent and debugging evaluators canonicalize structurally equal
-    /// compiler output so repeated evaluations retain stable ChunkIds. A
-    /// one-shot CLI eval may disable this: its chunks cannot be observed by a
-    /// later evaluation, and almost every registration is unique.
-    dedup_compiler_chunks: bool = true,
-    /// Cached-unit batches briefly close this gate while exact ids are known.
-    /// Ordinary registration remains concurrent outside that uncommon window;
-    /// the active census closes the see-open/enter race without a global lock.
-    batch_mu: sync.BlockingMutex = .{},
-    batch_gate: std.atomic.Value(u8) = .init(0),
-    active_registrations: std.atomic.Value(u32) = .init(0),
 
     pub fn init(allocator: std.mem.Allocator) !ChunkRegistry {
         var self: ChunkRegistry = .{
@@ -1040,11 +1036,9 @@ pub const ChunkRegistry = struct {
             self.allocator.destroy(stored);
         }
         stored.* = chunk;
-        self.enterRegistration();
-        defer self.leaveRegistration();
         // Initialize the complete slot before the registry count exposes it.
-        // Concurrent compilers serialize only this short publication step; in
-        // solo mode the append can omit the writer lock as well.
+        // `chunks.append` and `chunks.appendDenseInitialized` serialize on the
+        // store's own writer mutex; in solo mode the append omits the lock.
         const new_slot: ChunkSlot = .{
             .ptr = stored,
             .name = name,
@@ -1059,20 +1053,6 @@ pub const ChunkRegistry = struct {
         else
             try self.chunks.append(self.allocator, new_slot);
         return self.image_chunk_count + local_id;
-    }
-
-    fn enterRegistration(self: *ChunkRegistry) void {
-        if (self.solo) return;
-        while (true) {
-            while (self.batch_gate.load(.acquire) != 0) std.atomic.spinLoopHint();
-            _ = self.active_registrations.fetchAdd(1, .acquire);
-            if (self.batch_gate.load(.acquire) == 0) return;
-            _ = self.active_registrations.fetchSub(1, .release);
-        }
-    }
-
-    fn leaveRegistration(self: *ChunkRegistry) void {
-        if (!self.solo) _ = self.active_registrations.fetchSub(1, .release);
     }
 
     pub const BatchPrepareFn = *const fn (context: *anyopaque, ids: []const ChunkId) anyerror!void;
@@ -1133,13 +1113,6 @@ pub const ChunkRegistry = struct {
             allocated += 1;
         }
 
-        self.batch_mu.lock();
-        defer self.batch_mu.unlock();
-        if (!self.solo) {
-            self.batch_gate.store(1, .release);
-            while (self.active_registrations.load(.acquire) != 0) std.atomic.spinLoopHint();
-        }
-        defer if (!self.solo) self.batch_gate.store(0, .release);
         var initialize: BatchInitialize = .{
             .store = &self.chunks,
             .base_id = self.image_chunk_count,
@@ -1177,14 +1150,19 @@ pub const ChunkRegistry = struct {
 
     /// Novelty test-and-set (`FIX_SPEC_NOVEL`): returns true exactly once
     /// per chunk — for the first caller ever to submit a creation-time
-    /// speculation of this chunk. Atomic swap: concurrent first-instance
-    /// creations on different workers race benignly (one wins the novel
-    /// slot, the rest take the bulk lane).
+    /// speculation of this chunk. Test-before-swap keeps already-submitted
+    /// `ChunkSlot` lines in shared MESI state across workers instead of
+    /// bouncing the line with an unconditional `xchg` on every thunk creation.
     pub fn markSpecSubmitted(self: *ChunkRegistry, id: ChunkId) bool {
-        if (id < self.image_chunk_count) return self.getImageSlotMut(id).spec_submitted.swap(1, .monotonic) == 0;
-        const local_id = id - self.image_chunk_count;
-        if (local_id >= self.chunks.count()) return false;
-        return self.chunks.getMut(local_id).spec_submitted.swap(1, .monotonic) == 0;
+        const slot_ptr = if (id < self.image_chunk_count)
+            self.getImageSlotMut(id)
+        else blk: {
+            const local_id = id - self.image_chunk_count;
+            if (local_id >= self.chunks.count()) return false;
+            break :blk self.chunks.getMut(local_id);
+        };
+        if (slot_ptr.spec_submitted.load(.monotonic) != 0) return false;
+        return slot_ptr.spec_submitted.swap(1, .monotonic) == 0;
     }
 
     pub fn count(self: *const ChunkRegistry) u32 {
