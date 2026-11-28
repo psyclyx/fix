@@ -415,6 +415,10 @@ pub const no_flattened_attrs: ObjectId = std.math.maxInt(ObjectId);
 /// keys while preserving exact call-by-need sharing for touched keys.
 pub const MappedAttrsSlots = struct {
     mu: sync.SpinMutex = .{},
+    /// Immutable sorted sparse slots internalized by a previous image save,
+    /// consulted lock-free before `entries` so reloaded keys never allocate
+    /// or re-insert.
+    persisted: AttrRange = .{ .segment = 0, .offset = 0, .len = 0 },
     entries: std.AutoHashMapUnmanaged(InternId, Value) = .empty,
     prev: ?*MappedAttrsSlots = null,
     next: ?*MappedAttrsSlots = null,
@@ -425,6 +429,12 @@ pub const MappedAttrsSlots = struct {
 /// Point lookups materialize and memoize individual thunks on demand in
 /// `slots_raw`; whole-set consumers (`materializeAttrs`) flatten once and
 /// publish `flattened_raw` linearly under `slots.mu`.
+///
+/// `slots_raw` carries a 1-bit tag so incremental heap images stay
+/// process-independent with zero extra sections or CoW dirtying on reload:
+///   - `0`: no lazily projected slots yet
+///   - bit 0 == `1`: packed sorted sparse `AttrRange` in `ObjectHeap.attrs`
+///   - bit 0 == `0` (non-zero): live `*MappedAttrsSlots` pointer
 pub const MappedAttrsObject = extern struct {
     tag: ObjectTag = .mapped_attrs,
     _pad: [3]u8 = @splat(0),
@@ -434,8 +444,32 @@ pub const MappedAttrsObject = extern struct {
     flattened_raw: ObjectId,
     slots_raw: usize,
 
+    pub const persisted_slots_tag: usize = 1;
+
+    pub const SlotsState = union(enum) {
+        empty,
+        persisted: AttrRange,
+        live: *MappedAttrsSlots,
+    };
+
     comptime {
         std.debug.assert(@sizeOf(MappedAttrsObject) == 32);
+        std.debug.assert(@sizeOf(usize) == 8);
+        std.debug.assert(@alignOf(MappedAttrsSlots) >= 2);
+        std.debug.assert(AttrStore.segment_count <= 32);
+    }
+
+    pub inline fn packSlotsRange(r: AttrRange) ?usize {
+        if (r.segment >= 32 or r.offset >= (@as(u32, 1) << 30) or r.len >= (@as(u32, 1) << 28)) return null;
+        return (@as(usize, r.len) << 36) | (@as(usize, r.offset) << 6) | (@as(usize, r.segment) << 1) | persisted_slots_tag;
+    }
+
+    pub inline fn unpackSlotsRange(raw: usize) AttrRange {
+        return .{
+            .segment = @intCast((raw >> 1) & 0x1F),
+            .offset = @intCast((raw >> 6) & 0x3FFF_FFFF),
+            .len = @intCast(raw >> 36),
+        };
     }
 
     pub inline fn loadFlattened(self: *const MappedAttrsObject, comptime order: std.builtin.AtomicOrder) ObjectId {
@@ -446,16 +480,15 @@ pub const MappedAttrsObject = extern struct {
         @atomicStore(ObjectId, &self.flattened_raw, val, order);
     }
 
-    pub inline fn loadSlots(self: *const MappedAttrsObject, comptime order: std.builtin.AtomicOrder) ?*MappedAttrsSlots {
+    pub inline fn loadSlotsState(self: *const MappedAttrsObject, comptime order: std.builtin.AtomicOrder) SlotsState {
         const raw = @atomicLoad(usize, &self.slots_raw, order);
-        return if (raw == 0) null else @ptrFromInt(raw);
+        if (raw == 0) return .empty;
+        if ((raw & persisted_slots_tag) != 0) return .{ .persisted = unpackSlotsRange(raw) };
+        return .{ .live = @ptrFromInt(raw) };
     }
 
-    pub inline fn cmpxchgSlots(self: *MappedAttrsObject, new_slots: *MappedAttrsSlots) ?*MappedAttrsSlots {
-        if (@cmpxchgStrong(usize, &self.slots_raw, 0, @intFromPtr(new_slots), .acq_rel, .acquire)) |existing| {
-            return @ptrFromInt(existing);
-        }
-        return null;
+    pub inline fn cmpxchgSlotsRaw(self: *MappedAttrsObject, expected: usize, new_slots: *MappedAttrsSlots) ?usize {
+        return @cmpxchgStrong(usize, &self.slots_raw, expected, @intFromPtr(new_slots), .acq_rel, .acquire);
     }
 };
 
@@ -1187,6 +1220,50 @@ pub const ObjectHeap = struct {
         attrs.setPositions(AttrPositions.fromRange(range));
     }
 
+    /// Image save (world stopped): convert a live `*MappedAttrsSlots` table
+    /// into a process-independent sorted `AttrRange` packed into `slots_raw`
+    /// (bit 0 == 1) and free the heap-allocated map. Returns false only if
+    /// the reserved `AttrRange` exceeds the 63-bit packed representation.
+    pub fn internalizeMappedSlots(self: *ObjectHeap, mapped: *MappedAttrsObject) !bool {
+        const slots = switch (mapped.loadSlotsState(.monotonic)) {
+            .empty, .persisted => return true,
+            .live => |s| s,
+        };
+        if (mapped.loadFlattened(.monotonic) != no_flattened_attrs) {
+            mapped.slots_raw = 0;
+            self.freeMappedSlots(slots);
+            return true;
+        }
+        const persisted_len: usize = slots.persisted.len;
+        const entries_len: usize = slots.entries.count();
+        const total_len = persisted_len + entries_len;
+        if (total_len == 0) {
+            mapped.slots_raw = 0;
+            self.freeMappedSlots(slots);
+            return true;
+        }
+        const range = try self.reserveAttrsLocal(@intCast(total_len));
+        const packed_raw = MappedAttrsObject.packSlotsRange(range) orelse return false;
+        const dst = self.attrsViewMutOf(range);
+        var out_i: usize = 0;
+        if (persisted_len != 0) {
+            const pv = self.attrsViewOf(slots.persisted);
+            @memcpy(dst.names[0..persisted_len], pv.names);
+            @memcpy(dst.values[0..persisted_len], pv.values);
+            out_i = persisted_len;
+        }
+        var it = slots.entries.iterator();
+        while (it.next()) |kv| {
+            dst.names[out_i] = kv.key_ptr.*;
+            dst.values[out_i] = kv.value_ptr.*;
+            out_i += 1;
+        }
+        self.sortAttrs(range);
+        mapped.slots_raw = packed_raw;
+        self.freeMappedSlots(slots);
+        return true;
+    }
+
     /// Image save (world stopped): hand every reserved-but-unfilled object
     /// slot — current worker chunks and the tails discarded at arming — to
     /// the shared free list, so the image describes each slot as live or free.
@@ -1680,6 +1757,7 @@ pub const ObjectHeap = struct {
     const merged_attrs_code_tag: u64 = 13 << 40;
     const concat_list_code_tag: u64 = 14 << 40;
     const context_string_code_tag: u64 = 15 << 40;
+    const mapped_attrs_code_tag: u64 = 16 << 40;
 
     fn positionsDigest(entries: []const AttrPosEntry) u64 {
         return std.hash.Wyhash.hash(entries.len, std.mem.sliceAsBytes(entries));
@@ -2932,6 +3010,16 @@ pub const ObjectHeap = struct {
                 if (flat != no_flattened_attrs) {
                     return binarySearchAttr(self.attrsViewOf(self.get(flat).attrs.attrRange()), name);
                 }
+                // Lock-free read-only fast path for persisted sparse slots:
+                // hits on reloaded incremental keys allocate nothing and dirty
+                // zero CoW image pages.
+                switch (m.loadSlotsState(.acquire)) {
+                    .persisted => |range| if (binarySearchAttr(self.attrsViewOf(range), name)) |v| return v,
+                    .live => |slots| if (slots.persisted.len != 0) {
+                        if (binarySearchAttr(self.attrsViewOf(slots.persisted), name)) |v| return v;
+                    },
+                    .empty => {},
+                }
                 const base_val = (try self.getAttrValueOpt(m.base, name)) orelse return null;
                 return try self.getOrCreateMappedSlot(id, name, base_val);
             },
@@ -3025,24 +3113,41 @@ pub const ObjectHeap = struct {
     }
 
     pub fn addMappedAttrs(self: *ObjectHeap, base: ObjectId, func: Value, apply_chunk_id: ChunkId) !ObjectId {
-        return self.add(Object.initMappedAttrs(base, func, apply_chunk_id));
+        var name: u64 = 0;
+        var sig: u64 = 0;
+        if (self.incremental != null) {
+            const extra = (@as(u64, base) << 32) | apply_chunk_id;
+            if (self.reuseNamed(mapped_attrs_code_tag, &.{func}, extra, .mapped_attrs, &name, &sig)) |old| return old;
+        }
+        const id = try self.add(Object.initMappedAttrs(base, func, apply_chunk_id));
+        return self.noteNamed(id, name, sig);
     }
 
     fn ensureMappedSlots(self: *ObjectHeap, id: ObjectId) !*MappedAttrsSlots {
         const m = &self.getMut(id).mapped_attrs;
-        if (m.loadSlots(.acquire)) |existing| return existing;
-        const fresh = try self.allocator.create(MappedAttrsSlots);
-        fresh.* = .{};
-        if (m.cmpxchgSlots(fresh)) |winner| {
-            self.allocator.destroy(fresh);
-            return winner;
+        while (true) {
+            const raw = @atomicLoad(usize, &m.slots_raw, .acquire);
+            if (raw != 0 and (raw & MappedAttrsObject.persisted_slots_tag) == 0) {
+                return @ptrFromInt(raw);
+            }
+            const fresh = try self.allocator.create(MappedAttrsSlots);
+            fresh.* = .{
+                .persisted = if (raw != 0) MappedAttrsObject.unpackSlotsRange(raw) else .{ .segment = 0, .offset = 0, .len = 0 },
+            };
+            if (m.cmpxchgSlotsRaw(raw, fresh)) |winner| {
+                self.allocator.destroy(fresh);
+                if (winner != 0 and (winner & MappedAttrsObject.persisted_slots_tag) == 0) {
+                    return @ptrFromInt(winner);
+                }
+                continue;
+            }
+            self.mapped_slots_mu.lock();
+            defer self.mapped_slots_mu.unlock();
+            fresh.next = self.mapped_slots_head;
+            if (self.mapped_slots_head) |head| head.prev = fresh;
+            self.mapped_slots_head = fresh;
+            return fresh;
         }
-        self.mapped_slots_mu.lock();
-        defer self.mapped_slots_mu.unlock();
-        fresh.next = self.mapped_slots_head;
-        if (self.mapped_slots_head) |head| head.prev = fresh;
-        self.mapped_slots_head = fresh;
-        return fresh;
     }
 
     pub fn freeMappedSlots(self: *ObjectHeap, slots: *MappedAttrsSlots) void {
@@ -3056,8 +3161,36 @@ pub const ObjectHeap = struct {
         self.allocator.destroy(slots);
     }
 
+    /// Allocate a `mapAttrs` element thunk for key `name`. In incremental mode,
+    /// derives the thunk's nominal name from `inc.names[mapped_id]` (the
+    /// producer's `mapAttrs` callsite identity) rather than the consumer's
+    /// naming state, so projections remain order- and consumer-independent
+    /// across revisions and key-projected cutoffs match.
+    fn addMappedElementThunk(
+        self: *ObjectHeap,
+        mapped_id: ObjectId,
+        apply_chunk_id: ChunkId,
+        func: Value,
+        name: InternId,
+        base_val: Value,
+    ) !ObjectId {
+        if (self.incremental) |inc| {
+            const local = self.currentLocal();
+            const saved_naming = local.inc_naming;
+            const cur_update = (saved_naming orelse &local.inc_naming_default).update;
+            var scoped = incremental.Naming.scoped(inc.names[mapped_id], cur_update);
+            local.inc_naming = &scoped;
+            defer local.inc_naming = saved_naming;
+            return self.addBytecodeThunkKeyed(apply_chunk_id, &.{ func, Value.string(name), base_val }, name);
+        }
+        return self.addBytecodeThunkKeyed(apply_chunk_id, &.{ func, Value.string(name), base_val }, name);
+    }
+
     fn getOrCreateMappedSlot(self: *ObjectHeap, id: ObjectId, name: InternId, base_val: Value) !Value {
         const slots = try self.ensureMappedSlots(id);
+        if (slots.persisted.len != 0) {
+            if (binarySearchAttr(self.attrsViewOf(slots.persisted), name)) |v| return v;
+        }
         {
             slots.mu.lock();
             defer slots.mu.unlock();
@@ -3069,7 +3202,7 @@ pub const ObjectHeap = struct {
         }
         // Allocate the thunk outside `slots.mu`, then linearize under the lock.
         const m = self.get(id).mapped_attrs;
-        const tid = try self.addBytecodeThunkKeyed(m.apply_chunk_id, &.{ m.func, Value.string(name), base_val }, name);
+        const tid = try self.addMappedElementThunk(id, m.apply_chunk_id, m.func, name, base_val);
         const val = Value.thunk(tid);
         slots.mu.lock();
         defer slots.mu.unlock();
@@ -3084,7 +3217,7 @@ pub const ObjectHeap = struct {
         return val;
     }
 
-    fn flattenMappedAttrs(self: *ObjectHeap, id: ObjectId) anyerror!ObjectId {
+    pub fn flattenMappedAttrs(self: *ObjectHeap, id: ObjectId) anyerror!ObjectId {
         const cached = self.get(id).mapped_attrs.loadFlattened(.acquire);
         if (cached != no_flattened_attrs) return cached;
 
@@ -3094,7 +3227,7 @@ pub const ObjectHeap = struct {
         const entries = try self.allocator.alloc(AttrEntry, base_view.len());
         defer self.allocator.free(entries);
         for (base_view.names, base_view.values, entries) |entry_name, entry_value, *dst| {
-            const tid = try self.addBytecodeThunkKeyed(m.apply_chunk_id, &.{ m.func, Value.string(entry_name), entry_value }, entry_name);
+            const tid = try self.addMappedElementThunk(id, m.apply_chunk_id, m.func, entry_name, entry_value);
             dst.* = .{ .name = entry_name, .value = Value.thunk(tid) };
         }
 
@@ -3102,13 +3235,30 @@ pub const ObjectHeap = struct {
         defer slots.mu.unlock();
         const existing_flat = self.get(id).mapped_attrs.loadFlattened(.acquire);
         if (existing_flat != no_flattened_attrs) return existing_flat;
-        // Preserve exact call-by-need sharing for any keys already projected lazily.
+        // Preserve exact call-by-need sharing for any keys already projected
+        // lazily (either persisted from a previous image or newly materialized).
+        if (slots.persisted.len != 0) {
+            const pv = self.attrsViewOf(slots.persisted);
+            for (entries) |*dst| {
+                if (binarySearchAttr(pv, dst.name)) |prev_val| dst.value = prev_val;
+            }
+        }
         if (slots.entries.count() != 0) {
             for (entries) |*dst| {
                 if (slots.entries.get(dst.name)) |prev_val| dst.value = prev_val;
             }
         }
-        const flat = try self.addAttrsSorted(entries);
+        const flat: ObjectId = if (entries.len == 0)
+            (self.empty_attrs_id orelse try self.add(Object.initAttrs(.{ .segment = 0, .offset = 0, .len = 0 }, .none)))
+        else blk: {
+            const range = try self.reserveAttrsLocal(@intCast(entries.len));
+            const dst_view = self.attrsViewMutOf(range);
+            for (entries, dst_view.names, dst_view.values) |e, *n, *v| {
+                n.* = e.name;
+                v.* = e.value;
+            }
+            break :blk try self.add(Object.initAttrs(range, .none));
+        };
         self.getMut(id).mapped_attrs.storeFlattened(flat, .release);
         self.gcRecordEdge(id, Value.attrs(flat));
         slots.entries.clearAndFree(self.allocator);

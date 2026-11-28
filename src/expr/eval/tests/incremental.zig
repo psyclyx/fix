@@ -1492,3 +1492,145 @@ test "image: key-projected edges persist across base image and delta sidecar rou
         try testing.expectEqualStrings(want, out);
     }
 }
+
+test "incremental: lazy MappedAttrs persists sparse slots across base+delta images and cuts off unchanged keys" {
+    const a = testing.allocator;
+    var p = try Project.init();
+    defer p.deinit();
+
+    // >64 keys so builtins.mapAttrs creates a lazy MappedAttrsObject in incremental mode.
+    try p.write("top.nix",
+        \\let
+        \\  cfg = import ./cfg.nix;
+        \\  mapped = builtins.mapAttrs (n: v:
+        \\    builtins.trace "eval:${n}" (v * 10 + 1)
+        \\  ) cfg;
+        \\  composed = builtins.mapAttrs (_: v: v + 2) mapped;
+        \\  sel = import ./sel.nix;
+        \\  baseSum = composed.k0 + composed.k5 + (if sel.extra then composed.k10 else 0);
+        \\  hasMissing = builtins.hasAttr "missing" composed;
+        \\  nameCount = builtins.length (builtins.attrNames composed);
+        \\  flatCheck = if sel.flatten then (builtins.removeAttrs composed [ "k1" ]).k5 else 0;
+        \\in {
+        \\  sum = baseSum + flatCheck;
+        \\  count = nameCount;
+        \\  hasMissing = hasMissing;
+        \\}
+    );
+    try p.write("sel.nix", "{ extra = false; flatten = false; }");
+
+    var cfg_buf: std.ArrayListUnmanaged(u8) = .empty;
+    defer cfg_buf.deinit(a);
+    const writeCfg = struct {
+        fn run(proj: *Project, buf: *std.ArrayListUnmanaged(u8), alloc: std.mem.Allocator, v0: usize, v5: usize, add_k80: bool) !void {
+            buf.clearRetainingCapacity();
+            try buf.appendSlice(alloc, "{\n");
+            try buf.print(alloc, "  k0 = {d};\n", .{v0});
+            try buf.print(alloc, "  k5 = {d};\n", .{v5});
+            for (1..80) |i| {
+                if (i == 5) continue;
+                try buf.print(alloc, "  k{d} = {d};\n", .{ i, i });
+            }
+            if (add_k80) try buf.appendSlice(alloc, "  k80 = 80;\n");
+            try buf.appendSlice(alloc, "}\n");
+            try proj.write("cfg.nix", buf.items);
+        }
+    }.run;
+
+    try writeCfg(&p, &cfg_buf, a, 1, 5, false);
+    const source = try p.importSource(a, "top.nix");
+    defer a.free(source);
+    const image_path = try std.fs.path.join(a, &.{ p.root, "mapped.img" });
+    defer a.free(image_path);
+
+    const TraceCount = struct {
+        n: usize = 0,
+        fn emit(raw: ?*anyopaque, _: effects_mod.Kind, _: []const u8) void {
+            const self: *@This() = @ptrCast(@alignCast(raw.?));
+            self.n += 1;
+        }
+    };
+
+    // 1. Cold eval -> only k0 and k5 are demanded (2 traces, NOT 80), then save base image.
+    {
+        var tc: TraceCount = .{};
+        var ev = try Engine.init(a, .{ .worker_count = 4 });
+        defer ev.deinit();
+        ev.setFileIo(io);
+        ev.setEffectSink(.{ .context = &tc, .emit_fn = TraceCount.emit });
+        try ev.enableIncremental();
+        const out = try render(&ev, source);
+        defer a.free(out);
+        const want = try renderFresh(source, 0);
+        defer a.free(want);
+        try testing.expectEqualStrings(want, out);
+        try testing.expectEqual(@as(usize, 2), tc.n);
+        try ev.saveImage(image_path, source);
+    }
+
+    // 2. Reload base image with no edits -> persisted sparse slots serve k0/k5 cleanly.
+    {
+        var ev = try Engine.init(a, .{ .worker_count = 0 });
+        defer ev.deinit();
+        ev.setFileIo(io);
+        try ev.enableIncremental();
+        try testing.expectEqual(.loaded, try ev.loadImage(image_path, source));
+        const rev = try ev.beginRevision();
+        try testing.expectEqual(@as(usize, 0), rev.changed_inputs);
+        const out = try render(&ev, source);
+        defer a.free(out);
+        const want = try renderFresh(source, 0);
+        defer a.free(want);
+        try testing.expectEqualStrings(want, out);
+    }
+
+    // 3. Reload base image, project a brand-new key (k10) -> hydrates live slots and saves delta!
+    try p.write("sel.nix", "{ extra = true; flatten = false; }");
+    {
+        var ev = try Engine.init(a, .{ .worker_count = 0 });
+        defer ev.deinit();
+        ev.setFileIo(io);
+        try ev.enableIncremental();
+        try testing.expectEqual(.loaded, try ev.loadImage(image_path, source));
+        _ = try ev.beginRevision();
+        const out = try render(&ev, source);
+        defer a.free(out);
+        const want = try renderFresh(source, 0);
+        defer a.free(want);
+        try testing.expectEqualStrings(want, out);
+        try ev.saveImage(image_path, source);
+    }
+
+    // 4. Reload base+delta, edit k0 AND add k80 -> exact parity, saves delta cleanly.
+    try writeCfg(&p, &cfg_buf, a, 100, 5, true);
+    {
+        var ev = try Engine.init(a, .{ .worker_count = 4 });
+        defer ev.deinit();
+        ev.setFileIo(io);
+        try ev.enableIncremental();
+        try testing.expectEqual(.loaded, try ev.loadImage(image_path, source));
+        _ = try ev.beginRevision();
+        const out = try render(&ev, source);
+        defer a.free(out);
+        const want = try renderFresh(source, 0);
+        defer a.free(want);
+        try testing.expectEqualStrings(want, out);
+        try ev.saveImage(image_path, source);
+    }
+
+    // 5. Reload base+delta, trigger flatten (removeAttrs) -> preserves persisted k5 sharing!
+    try p.write("sel.nix", "{ extra = true; flatten = true; }");
+    {
+        var ev = try Engine.init(a, .{ .worker_count = 0 });
+        defer ev.deinit();
+        ev.setFileIo(io);
+        try ev.enableIncremental();
+        try testing.expectEqual(.loaded, try ev.loadImage(image_path, source));
+        _ = try ev.beginRevision();
+        const out = try render(&ev, source);
+        defer a.free(out);
+        const want = try renderFresh(source, 0);
+        defer a.free(want);
+        try testing.expectEqualStrings(want, out);
+    }
+}

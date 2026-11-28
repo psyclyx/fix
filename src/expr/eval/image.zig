@@ -763,6 +763,12 @@ fn normalizeForSave(engine: *Engine) !void {
                     }
                 },
                 .attrs => try heap.internalizeAttrPositions(&object.attrs),
+                .mapped_attrs => {
+                    if (!try heap.internalizeMappedSlots(&object.mapped_attrs)) {
+                        _ = try heap.flattenMappedAttrs(id);
+                        _ = try heap.internalizeMappedSlots(&object.mapped_attrs);
+                    }
+                },
                 else => {},
             }
         }

@@ -1649,6 +1649,23 @@ pub const Pass = struct {
 
     fn sameAttrs(self: *Pass, a: types.ObjectId, b: types.ObjectId) !bool {
         const heap = &self.engine.heap;
+        // Functorial O(1) comparison for two unflattened lazy `mapped_attrs`
+        // views: avoids materializing tens of thousands of thunks during
+        // incremental verification.
+        const oa = heap.rawObject(a);
+        const ob = heap.rawObject(b);
+        if (oa.tag() == .mapped_attrs and ob.tag() == .mapped_attrs) {
+            const ma = &oa.mapped_attrs;
+            const mb = &ob.mapped_attrs;
+            if (ma.apply_chunk_id == mb.apply_chunk_id and
+                ma.loadFlattened(.acquire) == heap_mod.no_flattened_attrs and
+                mb.loadFlattened(.acquire) == heap_mod.no_flattened_attrs)
+            {
+                if (!try self.pushPair(&ma.func, &mb.func)) return false;
+                if (ma.base == mb.base) return true;
+                return self.sameAttrs(ma.base, mb.base);
+            }
+        }
         const va = heap.materializeAttrs(a) catch return false;
         const vb = heap.materializeAttrs(b) catch return false;
         if (!std.mem.eql(types.InternId, va.names, vb.names)) return false;

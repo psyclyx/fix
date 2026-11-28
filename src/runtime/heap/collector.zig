@@ -658,9 +658,20 @@ fn freeObjectRanges(heap: *ObjectHeap, ranges: *RangeBatch, id: ObjectId) void {
         },
         .mapped_attrs => {
             const mut_obj = heap.objects.getMut(id);
-            if (mut_obj.mapped_attrs.loadSlots(.monotonic)) |slots| {
-                mut_obj.mapped_attrs.slots_raw = 0;
-                heap.freeMappedSlots(slots);
+            switch (mut_obj.mapped_attrs.loadSlotsState(.monotonic)) {
+                .empty => {},
+                .persisted => |r| {
+                    mut_obj.mapped_attrs.slots_raw = 0;
+                    if (r.len > 0) ranges.add(si_attrs, .{ .segment = r.segment, .offset = r.offset, .len = r.len });
+                },
+                .live => |slots| {
+                    mut_obj.mapped_attrs.slots_raw = 0;
+                    if (slots.persisted.len > 0) {
+                        const r = slots.persisted;
+                        ranges.add(si_attrs, .{ .segment = r.segment, .offset = r.offset, .len = r.len });
+                    }
+                    heap.freeMappedSlots(slots);
+                },
             }
         },
         .merge_attrs, .boxed_int, .heap_string_inline => {},

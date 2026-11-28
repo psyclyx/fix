@@ -236,9 +236,8 @@ pub fn builtinMapAttrs(self: *VM, fn_arg: Value, attrs_arg: Value) !Value {
     // ~99% of mapped entries go undemanded) and compositions over existing
     // `mapped_attrs` stay O(1) without copying keys or allocating thunks until
     // individual keys are projected or materialized. Bypassed when `fn_arg` is
-    // an unevaluated thunk (preserves `rec` blackhole safety) or in incremental
-    // mode (which assumes nominal eager thunk allocation).
-    if (!fn_arg.isThunk() and self.heap.incremental == null and
+    // an unevaluated thunk (preserves `rec` blackhole safety).
+    if (!fn_arg.isThunk() and
         (self.heap.isMappedAttrs(attrs_id) or self.heap.attrDomainMinLen(attrs_id) >= heap_mod.map_attrs_lazy_min_size))
     {
         if (comptime prof.enabled) {

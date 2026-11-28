@@ -47,9 +47,14 @@ pub fn walkObject(
             const flattened = mapped.loadFlattened(.acquire);
             if (flattened != heap_mod.no_flattened_attrs) {
                 try sink.object(heap, flattened);
-            } else if (mapped.loadSlots(.acquire)) |slots| {
-                var it = slots.entries.valueIterator();
-                while (it.next()) |val| try sink.value(heap, val.*);
+            } else switch (mapped.loadSlotsState(.acquire)) {
+                .empty => {},
+                .persisted => |range| if (range.len > 0) try sink.attrRange(heap, range),
+                .live => |slots| {
+                    if (slots.persisted.len > 0) try sink.attrRange(heap, slots.persisted);
+                    var it = slots.entries.valueIterator();
+                    while (it.next()) |val| try sink.value(heap, val.*);
+                },
             }
         },
         .closure => {

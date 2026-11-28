@@ -390,6 +390,7 @@ fn normalizeOneObject(allocator: std.mem.Allocator, heap: *ObjectHeap, inc: *inc
             }
         },
         .attrs => try heap.internalizeAttrPositions(&object.attrs),
+        .mapped_attrs => if (!try heap.internalizeMappedSlots(&object.mapped_attrs)) return false,
         else => {},
     }
     return true;
