@@ -248,30 +248,47 @@ fn decodeChunk(
 const CommitContext = struct {
     deps: LoadDeps,
     chunks: []Chunk,
-    code_meta: []const validator.CodeMeta,
-    any_narrow_chunk_id: bool,
+    patches: *const validator.PatchList,
     deferred_entries: []const deferred_table.Entry,
     deferred_ids: []u32,
 
     fn prepare(raw: *anyopaque, chunk_ids: []const types.ChunkId) anyerror!void {
         const self: *CommitContext = @ptrCast(@alignCast(raw));
-        // Only narrow-chunk-id blobs can fail `error.Unfit` here; wide-id
-        // cached units skip this width preflight in O(1).
-        if (self.any_narrow_chunk_id and chunk_ids[chunk_ids.len - 1] > 0xFFFF) {
-            for (self.chunks, self.code_meta, 0..) |chunk, meta, i| {
-                if (meta.has_narrow_chunk_id) try validator.checkNarrowChunkIds(chunk.code, chunk_ids[0..i]);
+        const first_chunk_id = chunk_ids[0];
+        std.debug.assert(chunk_ids[chunk_ids.len - 1] == first_chunk_id + @as(types.ChunkId, @intCast(chunk_ids.len - 1)));
+        // Only narrow-chunk-id blobs can fail `error.Unfit` here; check the
+        // precomputed maximum narrow ordinal in O(1) before mutating anything.
+        if (self.patches.has_narrow_chunk_id and
+            @as(u64, first_chunk_id) + self.patches.max_narrow_chunk_ordinal > 0xFFFF)
+        {
+            return error.Unfit;
+        }
+        if (self.deferred_entries.len > 0) {
+            try self.deps.deferred.registerBatch(self.deferred_entries, self.deferred_ids);
+            const first_deferred_id = self.deferred_ids[0];
+            std.debug.assert(self.deferred_ids[self.deferred_ids.len - 1] == first_deferred_id + @as(u32, @intCast(self.deferred_ids.len - 1)));
+            for (self.patches.deferred_b4.items) |ptr| {
+                const cur = std.mem.readInt(u32, ptr[0..4], .little);
+                std.mem.writeInt(u32, ptr[0..4], cur + first_deferred_id, .little);
             }
         }
-        if (self.deferred_entries.len > 0) try self.deps.deferred.registerBatch(self.deferred_entries, self.deferred_ids);
-        for (self.chunks, self.code_meta, 0..) |*chunk, meta, i| {
-            if (meta.has_chunk_or_deferred) {
-                validator.remapChunkAndDeferredIds(@constCast(chunk.code), chunk_ids[0..i], self.deferred_ids);
+        for (self.patches.chunk_b4.items) |ptr| {
+            const cur = std.mem.readInt(u32, ptr[0..4], .little);
+            std.mem.writeInt(u32, ptr[0..4], cur + first_chunk_id, .little);
+        }
+        if (self.patches.has_narrow_chunk_id) {
+            const delta: u16 = @intCast(first_chunk_id);
+            for (self.patches.chunk_b2.items) |ptr| {
+                const cur = std.mem.readInt(u16, ptr[0..2], .little);
+                std.mem.writeInt(u16, ptr[0..2], cur + delta, .little);
             }
-            chunk.scheduling.trivial = builder_mod.classifyTrivialBody(
-                chunk.code,
-                chunk.constants,
-                chunk.local_count,
-            );
+        }
+        for (self.patches.trivial_closure_chunks.items) |idx| {
+            switch (self.chunks[idx].scheduling.trivial) {
+                .closure_zero => |*cid| cid.* += first_chunk_id,
+                .closure_captures => |*cc| cc.closure_chunk_id += first_chunk_id,
+                else => unreachable,
+            }
         }
     }
 };
@@ -389,10 +406,13 @@ pub fn load(bytes: []const u8, deps: LoadDeps) Error!LoadResult {
     }
     if (r.pos != bytes.len) return r.corrupt(@src());
 
-    const code_meta = scratch.alloc(validator.CodeMeta, chunk_count) catch return error.OutOfMemory;
-    var any_narrow_chunk_id = false;
-    for (chunks, code_meta, 0..) |*chunk, *meta, i| {
-        meta.* = try validator.validateAndRemapInterns(
+    var patches: validator.PatchList = .{};
+    patches.chunk_b4.ensureTotalCapacity(scratch, chunk_count) catch return error.OutOfMemory;
+    if (deferred_count > 0) {
+        patches.deferred_b4.ensureTotalCapacity(scratch, deferred_count) catch return error.OutOfMemory;
+    }
+    for (chunks, 0..) |*chunk, i| {
+        try validator.validateAndRemapInterns(
             @constCast(chunk.code),
             @intCast(i),
             deferred_count,
@@ -401,9 +421,19 @@ pub fn load(bytes: []const u8, deps: LoadDeps) Error!LoadResult {
             chunk.attr_names,
             @constCast(chunk.attr_pos),
             @intCast(chunk.capture_bytes.len),
+            &patches,
+            scratch,
             deps.debug,
         );
-        if (meta.has_narrow_chunk_id) any_narrow_chunk_id = true;
+        // Classify trivial shapes lock-free now that intern operands are
+        // remapped; `.closure_zero`/`.closure_captures` still carry unit-local
+        // ordinals and get shifted by `first_chunk_id` inside `prepare`.
+        const trivial = builder_mod.classifyTrivialBody(chunk.code, chunk.constants, chunk.local_count);
+        chunk.scheduling.trivial = trivial;
+        switch (trivial) {
+            .closure_zero, .closure_captures => patches.trivial_closure_chunks.append(scratch, @intCast(i)) catch return error.OutOfMemory,
+            else => {},
+        }
     }
 
     if (name_node_count > 0) {
@@ -420,8 +450,7 @@ pub fn load(bytes: []const u8, deps: LoadDeps) Error!LoadResult {
     var commit: CommitContext = .{
         .deps = deps,
         .chunks = chunks,
-        .code_meta = code_meta,
-        .any_narrow_chunk_id = any_narrow_chunk_id,
+        .patches = &patches,
         .deferred_entries = deferred_entries,
         .deferred_ids = new_deferred_ids,
     };
