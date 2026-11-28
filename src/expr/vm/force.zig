@@ -935,6 +935,11 @@ fn forceClaimedThunkAs(comptime tracked: bool, self: *VM, thunk: *Thunk, thunk_i
     // ahead of demand, so main must compute it itself.
     var age_t: u64 = std.math.maxInt(u64);
     if (comptime prof.enabled) {
+        if (thunk.targetKind() == .bytecode and thunk.payload.target.bytecode.chunk_id == self.registry.well_known.mapattrs_apply) {
+            const prof_math = @import("../probe.zig").prof_math;
+            prof_census.ctxInc(&prof_math.mapattrs.thunks_claimed, 1);
+            if (real_demand) prof_census.ctxInc(&prof_math.mapattrs.thunks_demanded, 1);
+        }
         if (real_demand and self.workerId() == 0) {
             prof_census.disc.claimed_by_main += 1;
             prof_census.recordCoverage(

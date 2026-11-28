@@ -14,6 +14,16 @@ const vm_force = @import("../force.zig");
 const vm_closures = @import("../closures.zig");
 const vm_trace = @import("../trace.zig");
 const vm_strings = @import("../strings.zig");
+const prof = @import("../../probe.zig").prof;
+const prof_census = @import("../../probe.zig").prof_census;
+const prof_math = @import("../../probe.zig").prof_math;
+
+fn isMapAttrsThunk(self: *const VM, v: Value) bool {
+    if (!v.isThunk()) return false;
+    const th = self.heap.getThunkAssumeValid(v.asObjectId());
+    if (th.targetKind() != .bytecode) return false;
+    return th.targetLeadingRacy(types.ChunkId) == self.registry.well_known.mapattrs_apply;
+}
 
 const makeBuiltinThunk = shared.makeBuiltinThunk;
 const isPlainString = strings.isPlainString;
@@ -29,6 +39,15 @@ pub fn builtinCatAttrs(self: *VM, name_arg: Value, list_arg: Value) !Value {
 
     const list_id = list.asObjectId();
     const items = try self.heap.getList(list_id);
+    if (comptime prof.enabled) {
+        if (items.len > 0 and items[0].isThunk()) {
+            const th = self.heap.getThunkAssumeValid(items[0].asObjectId());
+            if (th.targetKind() == .bytecode and th.targetLeadingRacy(types.ChunkId) == self.registry.well_known.genlist_apply) {
+                prof_census.ctxInc(&prof_math.fusion.cons_catattrs_calls, 1);
+                prof_census.ctxInc(&prof_math.fusion.cons_catattrs_items, items.len);
+            }
+        }
+    }
     // Demand-only fan-out: module-system `catAttrs "unmatchedDefns"` walks
     // large attrValues lists on the critical path, while speculative helpers
     // stay serial to avoid cascading into undemanded subtrees.
@@ -180,6 +199,12 @@ pub fn builtinMapAttrs(self: *VM, fn_arg: Value, attrs_arg: Value) !Value {
     if (!attrs.isAttrs()) return error.TypeError;
 
     const attr_entries = try self.heap.materializeAttrs(attrs.asObjectId());
+    if (comptime prof.enabled) {
+        const chained = attr_entries.values.len > 0 and isMapAttrsThunk(self, attr_entries.values[0]);
+        prof_math.recordMapAttrsCall(attr_entries.len(), chained);
+        prof_census.ctxInc(&prof_math.shapes.created_mapattrs, 1);
+        prof_census.ctxInc(&prof_math.shapes.entries_mapattrs, attr_entries.len());
+    }
     const out = try self.allocator.alloc(heap_mod.AttrEntry, attr_entries.len());
     defer self.allocator.free(out);
 
@@ -370,6 +395,12 @@ pub fn builtinIntersectAttrs(self: *VM, left_arg: Value, right_arg: Value) !Valu
 
     const left_entries = try self.heap.materializeAttrs(left.asObjectId());
     const right_entries = try self.heap.materializeAttrs(right.asObjectId());
+    if (comptime prof.enabled) {
+        const right_mapped = right_entries.values.len > 0 and isMapAttrsThunk(self, right_entries.values[0]);
+        if (right_mapped) prof_census.ctxInc(&prof_math.mapattrs.intersect_on_mapattrs, 1);
+        prof_census.ctxInc(&prof_math.shapes.created_other, 1);
+        prof_census.ctxInc(&prof_math.shapes.entries_other, @min(left_entries.len(), right_entries.len()));
+    }
 
     var entries = try std.ArrayListUnmanaged(heap_mod.AttrEntry).initCapacity(self.allocator, @min(left_entries.len(), right_entries.len()));
     defer entries.deinit(self.allocator);

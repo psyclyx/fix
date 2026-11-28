@@ -19,6 +19,16 @@ const vm_force = @import("../force.zig");
 const vm_equality = @import("../equality.zig");
 const vm_closures = @import("../closures.zig");
 const vm_strings = @import("../strings.zig");
+const prof = @import("../../probe.zig").prof;
+const prof_census = @import("../../probe.zig").prof_census;
+const prof_math = @import("../../probe.zig").prof_math;
+
+fn listIsMappedOrGen(self: *const VM, items: []const Value) bool {
+    if (items.len == 0 or !items[0].isThunk()) return false;
+    const th = self.heap.getThunkAssumeValid(items[0].asObjectId());
+    if (th.targetKind() != .bytecode) return false;
+    return th.targetLeadingRacy(types.ChunkId) == self.registry.well_known.genlist_apply;
+}
 
 const isCallable = strings.isCallable;
 const isPlainString = strings.isPlainString;
@@ -27,6 +37,13 @@ const stringTextInternId = strings.stringTextInternId;
 pub fn builtinLength(self: *VM, arg: Value) !Value {
     const value = try vm_force.forceValue(self, arg);
     if (!value.isList()) return error.TypeError;
+    if (comptime prof.enabled) {
+        const items = try self.heap.getList(value.asObjectId());
+        if (listIsMappedOrGen(self, items)) {
+            prof_census.ctxInc(&prof_math.fusion.cons_length_calls, 1);
+            prof_census.ctxInc(&prof_math.fusion.cons_length_items, items.len);
+        }
+    }
     return Value.int(@intCast(try self.heap.getListLen(value.asObjectId())));
 }
 
@@ -52,6 +69,12 @@ pub fn builtinConcatLists(self: *VM, arg: Value) !Value {
 
     const list_id = value.asObjectId();
     const lists = try self.heap.getList(list_id);
+    if (comptime prof.enabled) {
+        if (listIsMappedOrGen(self, lists)) {
+            prof_census.ctxInc(&prof_math.fusion.cons_concat_calls, 1);
+            prof_census.ctxInc(&prof_math.fusion.cons_concat_items, lists.len);
+        }
+    }
     vm_force.forceListAccelerate(self, list_id, lists);
     const list_values = try self.allocator.alloc(Value, lists.len);
     defer self.allocator.free(list_values);
@@ -90,6 +113,13 @@ pub fn builtinListToAttrs(self: *VM, arg: Value) !Value {
 
     const list_id = value.asObjectId();
     const n = try self.heap.getListLen(list_id);
+    if (comptime prof.enabled) {
+        const items = try self.heap.getList(list_id);
+        if (listIsMappedOrGen(self, items)) {
+            prof_census.ctxInc(&prof_math.fusion.cons_listtoattrs_calls, 1);
+            prof_census.ctxInc(&prof_math.fusion.cons_listtoattrs_items, items.len);
+        }
+    }
     var i: usize = 0;
     while (i < n) : (i += 1) {
         const item = try self.heap.getListItem(list_id, i);
@@ -299,6 +329,13 @@ pub fn builtinAll(self: *VM, pred_arg: Value, list_arg: Value) !Value {
 
     const list_id = list.asObjectId();
     const n = try self.heap.getListLen(list_id);
+    if (comptime prof.enabled) {
+        const items = try self.heap.getList(list_id);
+        if (listIsMappedOrGen(self, items)) {
+            prof_census.ctxInc(&prof_math.fusion.cons_any_all_calls, 1);
+            prof_census.ctxInc(&prof_math.fusion.cons_any_all_items, items.len);
+        }
+    }
     var i: usize = 0;
     while (i < n) : (i += 1) {
         const item = try self.heap.getListItem(list_id, i);
@@ -316,6 +353,13 @@ pub fn builtinAny(self: *VM, pred_arg: Value, list_arg: Value) !Value {
 
     const list_id = list.asObjectId();
     const n = try self.heap.getListLen(list_id);
+    if (comptime prof.enabled) {
+        const items = try self.heap.getList(list_id);
+        if (listIsMappedOrGen(self, items)) {
+            prof_census.ctxInc(&prof_math.fusion.cons_any_all_calls, 1);
+            prof_census.ctxInc(&prof_math.fusion.cons_any_all_items, items.len);
+        }
+    }
     var i: usize = 0;
     while (i < n) : (i += 1) {
         const item = try self.heap.getListItem(list_id, i);
@@ -338,6 +382,12 @@ pub fn builtinFilter(self: *VM, pred_arg: Value, list_arg: Value) !Value {
     defer out.deinit(self.allocator);
 
     const items = try self.heap.getList(list_id);
+    if (comptime prof.enabled) {
+        if (listIsMappedOrGen(self, items)) {
+            prof_census.ctxInc(&prof_math.fusion.cons_filter_calls, 1);
+            prof_census.ctxInc(&prof_math.fusion.cons_filter_items, items.len);
+        }
+    }
     vm_force.forceListAccelerate(self, list_id, items);
     var i: usize = 0;
     while (i < n) : (i += 1) {
@@ -357,6 +407,14 @@ pub fn builtinMap(self: *VM, fn_arg: Value, list_arg: Value) !Value {
     if (!list.isList()) return error.TypeError;
 
     const items = try self.heap.getList(list.asObjectId());
+    if (comptime prof.enabled) {
+        prof_census.ctxInc(&prof_math.fusion.map_calls, 1);
+        prof_census.ctxInc(&prof_math.fusion.map_items, items.len);
+        if (listIsMappedOrGen(self, items)) {
+            prof_census.ctxInc(&prof_math.fusion.cons_map_calls, 1);
+            prof_census.ctxInc(&prof_math.fusion.cons_map_items, items.len);
+        }
+    }
     const out = try self.allocator.alloc(Value, items.len);
     defer self.allocator.free(out);
 
@@ -412,6 +470,10 @@ pub fn builtinGenList(self: *VM, fn_arg: Value, count_arg: Value) !Value {
     if (count_i < 0 or count_i > std.math.maxInt(usize)) return error.TypeError;
 
     const len: usize = @intCast(count_i);
+    if (comptime prof.enabled) {
+        prof_census.ctxInc(&prof_math.fusion.genlist_calls, 1);
+        prof_census.ctxInc(&prof_math.fusion.genlist_items, len);
+    }
     const out = try self.allocator.alloc(Value, len);
     defer self.allocator.free(out);
 
@@ -603,6 +665,12 @@ pub fn builtinFoldlStrict(self: *VM, op_arg: Value, nul_arg: Value, list_arg: Va
 
     const list_id = list.asObjectId();
     const items = try self.heap.getList(list_id);
+    if (comptime prof.enabled) {
+        if (listIsMappedOrGen(self, items)) {
+            prof_census.ctxInc(&prof_math.fusion.cons_foldl_calls, 1);
+            prof_census.ctxInc(&prof_math.fusion.cons_foldl_items, items.len);
+        }
+    }
     vm_force.forceListAccelerate(self, list_id, items);
     // GC: `acc` becomes a NEW value produced by `op` (not reachable through any
     // argument) and is held across the next iteration's call/force. Root the

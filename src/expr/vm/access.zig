@@ -207,6 +207,14 @@ inline fn cachedAttrLookup(self: *VM, obj_id: types.ObjectId, name_id: InternId)
                     const k: usize = @min(prof_census.allocation_buckets - 1, std.math.log2_int(u64, @max(2, n) - 1));
                     prof_census.al_size[k] += 1;
                     prof_census.al_probes[k] += if (n <= 1) 1 else std.math.log2_int(u64, n) + 1;
+                    const prof_math = @import("../probe.zig").prof_math;
+                    const view = self.heap.attrsViewOf(obj.attrs.attrRange());
+                    if (self.frames_len > 0) {
+                        const fr = self.frames[self.frames_len - 1];
+                        prof_math.recordAttrMissShape(fr.chunk_id, @intCast(fr.ip), true, view.names);
+                    } else {
+                        prof_math.recordAttrMissShape(0, 0, false, view.names);
+                    }
                 },
                 else => prof_census.al_merge += 1,
             }

@@ -13,6 +13,7 @@ const trace = @import("trace.zig");
 const vm_strings = @import("strings.zig");
 const prof = @import("../probe.zig").prof;
 const prof_census = @import("../probe.zig").prof_census;
+const prof_math = @import("../probe.zig").prof_math;
 
 const VM = vm_mod.VM;
 
@@ -31,6 +32,10 @@ pub fn buildAttrs(self: *VM, count: u16) !void {
             self.stack[start + i] = Value.string(try vm_strings.stringNameId(self, key));
     }
     const id = try self.heap.addAttrsFromStackPairs(self.stack[start..self.sp]);
+    if (comptime prof.enabled) {
+        prof_census.ctxInc(&prof_math.shapes.created_dynamic_lit, 1);
+        prof_census.ctxInc(&prof_math.shapes.entries_dynamic_lit, count);
+    }
     self.sp = start;
     try stack.push(self, Value.attrs(id));
 }
@@ -41,6 +46,10 @@ pub fn buildAttrs(self: *VM, count: u16) !void {
 pub fn buildAttrsNamedSorted(self: *VM, names: []const u32, count: u16, positions: heap_mod.AttrPositions) !void {
     const start = self.sp - count;
     const id = try self.heap.addAttrsFromValuesSorted(names, self.stack[start..self.sp], positions);
+    if (comptime prof.enabled) {
+        prof_census.ctxInc(&prof_math.shapes.created_static_named, 1);
+        prof_census.ctxInc(&prof_math.shapes.entries_static_named, count);
+    }
     self.sp = start;
     try stack.push(self, Value.attrs(id));
 }
@@ -52,6 +61,10 @@ pub fn buildAttrsNamedSorted(self: *VM, names: []const u32, count: u16, position
 pub fn buildAttrsNamed(self: *VM, names: []const u32, count: u16, positions: heap_mod.AttrPositions) !void {
     const start = self.sp - count;
     const id = try self.heap.addAttrsFromValues(names, self.stack[start..self.sp], positions);
+    if (comptime prof.enabled) {
+        prof_census.ctxInc(&prof_math.shapes.created_static_named, 1);
+        prof_census.ctxInc(&prof_math.shapes.entries_static_named, count);
+    }
     self.sp = start;
     try stack.push(self, Value.attrs(id));
 }
@@ -60,6 +73,10 @@ pub fn buildAttrsSorted(self: *VM, count: u16, positions: []const heap_mod.AttrP
     const value_count: u32 = @as(u32, count) * 2;
     const start = self.sp - value_count;
     const id = try self.heap.addAttrsFromStackPairsSorted(self.stack[start..self.sp], positions);
+    if (comptime prof.enabled) {
+        prof_census.ctxInc(&prof_math.shapes.created_static_named, 1);
+        prof_census.ctxInc(&prof_math.shapes.entries_static_named, count);
+    }
     self.sp = start;
     try stack.push(self, Value.attrs(id));
 }
@@ -138,6 +155,11 @@ pub fn mergeAttrLiteralObjects(self: *VM, left_id: types.ObjectId, right_id: typ
 
     const left = try self.heap.materializeAttrs(left_id);
     const right = try self.heap.materializeAttrs(right_id);
+    if (comptime prof.enabled) {
+        prof_census.ctxInc(&prof_math.shapes.created_strict_merge, 1);
+        prof_census.ctxInc(&prof_math.shapes.entries_strict_merge, left.len() + right.len());
+        if (self.workerId() == 0) prof_math.recordMergeShapePair(left.names, right.names);
+    }
     const left_len = left.len();
     const right_len = right.len();
 
