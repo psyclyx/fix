@@ -215,6 +215,9 @@ const Fuzz = struct {
         try b.print(a, " m{d} = builtins.mapAttrs (n: v: v + {d}) {{ x = cfg.a{d}; y = {d}; }};", .{ index, self.int(4), self.int(modules), self.int(9) });
         try b.print(a, " r{d} = rec {{ p = cfg.s{d}; q = p + \"!\"; n = builtins.stringLength q; }};", .{ index, self.int(modules) });
         if (self.int(2) == 0) try b.print(a, " e{d} = cfg.b{d} + 1;", .{ index, self.int(modules) });
+        try b.print(a, " has{d} = cfg ? e{d};", .{ index, self.int(modules) });
+        try b.print(a, " opt{d} = cfg.e{d} or {d};", .{ index, self.int(modules), self.int(7) });
+        try b.print(a, " w{d} = with cfg; a{d};", .{ index, self.int(modules) });
         // `lib.setAttrByPath`'s shape: a recursive closure capturing a lazy
         // argument that a nested thunk forces later.
         try b.print(a, " p{d} = (value: let len = 2; at = n: if n == len then value else {{ x = at (n + 1); }}; in at 0) cfg.s{d};", .{ index, self.int(modules) });
@@ -971,5 +974,521 @@ test "image: corrupt, truncated, or stale delta falls back cleanly to base image
         const out = try imageStep(source, image_path, 0, true);
         defer testing.allocator.free(out);
         try testing.expectEqualStrings("{ v = 50; }", out);
+    }
+}
+
+test "incremental: key-projected attrset slicing cuts off disjoint key readers (100 keys + evalModules fixpoint)" {
+    var p = try Project.init();
+    defer p.deinit();
+    const a = testing.allocator;
+
+    // Part A: 100 disjoint readers projecting k0..k99 from a single imported attrset thunk.
+    var cfg_v0: std.ArrayListUnmanaged(u8) = .empty;
+    defer cfg_v0.deinit(a);
+    var cfg_v1: std.ArrayListUnmanaged(u8) = .empty;
+    defer cfg_v1.deinit(a);
+    var top_src: std.ArrayListUnmanaged(u8) = .empty;
+    defer top_src.deinit(a);
+
+    try cfg_v0.appendSlice(a, "{\n");
+    try cfg_v1.appendSlice(a, "{\n");
+    // Use a fixpoint-shaped binding so `cfg` stays a thunk (not eagerly unboxed by strict-let).
+    try top_src.appendSlice(a, "let cfg = (x: import ./cfg.nix) 0; in {\n");
+    for (0..100) |i| {
+        try cfg_v0.print(a, "  k{d} = {d};\n", .{ i, i });
+        try cfg_v1.print(a, "  k{d} = {d};\n", .{ i, if (i == 0) @as(usize, 999) else i });
+        try top_src.print(a, "  r{d} = cfg.k{d} + 1000;\n", .{ i, i });
+    }
+    try cfg_v0.appendSlice(a, "}\n");
+    try cfg_v1.appendSlice(a, "}\n");
+    try top_src.appendSlice(a, "}\n");
+
+    try p.write("cfg.nix", cfg_v0.items);
+    try p.write("top.nix", top_src.items);
+    const source = try p.importSource(a, "top.nix");
+    defer a.free(source);
+
+    {
+        var ev = try Engine.init(a, .{ .worker_count = 0 });
+        defer ev.deinit();
+        ev.setFileIo(io);
+        try ev.enableIncremental();
+
+        const out0 = try render(&ev, source);
+        defer a.free(out0);
+        const want0 = try renderFresh(source, 0);
+        defer a.free(want0);
+        try testing.expectEqualStrings(want0, out0);
+
+        // Edit ONLY k0: the 99 readers of k1..k99 must be cut off.
+        try p.write("cfg.nix", cfg_v1.items);
+        _ = try ev.beginRevision();
+        const out1 = try render(&ev, source);
+        defer a.free(out1);
+        const want1 = try renderFresh(source, 0);
+        defer a.free(want1);
+        try testing.expectEqualStrings(want1, out1);
+
+        const st = ev.verifyStats();
+        // Without key-projected slicing, editing k0 recomputes ~102 thunks (cfg + all 100 r_i).
+        // With slicing, only import(cfg.nix), cfg, and r0 recompute (~3).
+        try testing.expect(st.recomputed <= 6);
+        try testing.expect(st.attr_cut_off >= 99);
+    }
+
+    // Part B: evalModules-shaped `config` fixpoint with 100 options; edit 1 option in one module.
+    try p.write("m_edit.nix", "cfg: { k0 = 10; }");
+    var m_rest: std.ArrayListUnmanaged(u8) = .empty;
+    defer m_rest.deinit(a);
+    try m_rest.appendSlice(a, "cfg: {\n");
+    for (1..100) |i| {
+        try m_rest.print(a, "  k{d} = {d};\n", .{ i, i });
+    }
+    try m_rest.appendSlice(a, "}\n");
+    try p.write("m_rest.nix", m_rest.items);
+
+    var mod_top: std.ArrayListUnmanaged(u8) = .empty;
+    defer mod_top.deinit(a);
+    try mod_top.appendSlice(a,
+        \\let
+        \\  mods = [ (import ./m_rest.nix) (import ./m_edit.nix) ];
+        \\  config = builtins.foldl' (acc: m: acc // m config) { } mods;
+        \\in {
+        \\
+    );
+    for (0..100) |i| {
+        try mod_top.print(a, "  out{d} = config.k{d} * 2;\n", .{ i, i });
+    }
+    try mod_top.appendSlice(a, "}\n");
+    try p.write("mod_top.nix", mod_top.items);
+    const mod_source = try p.importSource(a, "mod_top.nix");
+    defer a.free(mod_source);
+
+    {
+        var ev = try Engine.init(a, .{ .worker_count = 0 });
+        defer ev.deinit();
+        ev.setFileIo(io);
+        try ev.enableIncremental();
+
+        const out0 = try render(&ev, mod_source);
+        defer a.free(out0);
+        const want0 = try renderFresh(mod_source, 0);
+        defer a.free(want0);
+        try testing.expectEqualStrings(want0, out0);
+
+        try p.write("m_edit.nix", "cfg: { k0 = 42; }");
+        _ = try ev.beginRevision();
+        const out1 = try render(&ev, mod_source);
+        defer a.free(out1);
+        const want1 = try renderFresh(mod_source, 0);
+        defer a.free(want1);
+        try testing.expectEqualStrings(want1, out1);
+
+        const st = ev.verifyStats();
+        try testing.expect(st.recomputed <= 12);
+        try testing.expect(st.attr_cut_off >= 99);
+    }
+}
+
+test "incremental: key-projected slicing soundness across hasAttr, or-default, merge_attrs, type-change, attrNames, with, and footprint widening" {
+    var p = try Project.init();
+    defer p.deinit();
+    const a = testing.allocator;
+
+    // 1. hasAttr, or-default (static + nested + dynamic), whole-attrset (attrNames), mixed reader, aliased local, type change.
+    try p.write("cfg.nix", "{ foo = 1; bar = 2; sub = { leaf = 10; other = 20; }; key = \"leaf\"; }");
+    try p.write("top.nix",
+        \\let
+        \\  cfg = (x: import ./cfg.nix) 0;
+        \\  sub = (x: cfg.sub) 0;
+        \\  observeAndReturn = x: builtins.seq (builtins.attrNames x) x;
+        \\in {
+        \\  only_foo = cfg.foo;
+        \\  has_foo = cfg ? foo;
+        \\  has_opt = cfg ? opt;
+        \\  or_opt = cfg.opt or "def";
+        \\  nested_or = cfg.sub.leaf or "subdef";
+        \\  dyn_or = cfg.sub.${cfg.key} or "dyndef";
+        \\  sub_leaf = sub.leaf;
+        \\  names = builtins.attrNames cfg;
+        \\  mixed = [ cfg.foo (builtins.attrNames cfg) ];
+        \\  aliased_local = let x = cfg; in (x ? foo) && (builtins.length (builtins.attrNames x) > 0);
+        \\  via_fn = (observeAndReturn cfg) ? foo;
+        \\  try_foo = (builtins.tryEval cfg.foo).success;
+        \\}
+    );
+    const source = try p.importSource(a, "top.nix");
+    defer a.free(source);
+
+    {
+        var ev = try Engine.init(a, .{ .worker_count = 0 });
+        defer ev.deinit();
+        ev.setFileIo(io);
+        try ev.enableIncremental();
+
+        const checkParity = struct {
+            fn run(eng: *Engine, src: []const u8, allow_error: bool) !void {
+                const got = try render(eng, src);
+                defer testing.allocator.free(got);
+                const want = try renderFresh(src, 0);
+                defer testing.allocator.free(want);
+                if (!allow_error) try testing.expect(!std.mem.startsWith(u8, want, "<error"));
+                try testing.expectEqualStrings(want, got);
+            }
+        }.run;
+
+        try checkParity(&ev, source, false);
+
+        // Edit ONLY `bar` (same column width so `sub`'s source positions stay identical):
+        // only_foo, has_foo, has_opt, or_opt, nested_or, dyn_or, sub_leaf, try_foo ALL cut off!
+        try p.write("cfg.nix", "{ foo = 1; bar = 9; sub = { leaf = 10; other = 20; }; key = \"leaf\"; }");
+        _ = try ev.beginRevision();
+        try checkParity(&ev, source, false);
+        const st1 = ev.verifyStats();
+        try testing.expect(st1.attr_cut_off >= 8);
+
+        // Add `opt` (keeping `foo` present so every field renders non-error) -> has_opt flips
+        // false->true, or_opt flips "def"->"present", names & mixed & aliased_local update,
+        // while `only_foo`, `has_foo`, `try_foo` still cut off!
+        try p.write("cfg.nix", "{ foo = 1; bar = 9; opt = \"present\"; sub = { leaf = 10; other = 999; }; key = \"leaf\"; }");
+        _ = try ev.beginRevision();
+        try checkParity(&ev, source, false);
+        try testing.expect(ev.verifyStats().attr_cut_off >= 4);
+
+        // Remove `foo` -> `only_foo` fails with MissingAttribute (parity with fresh eval).
+        try p.write("cfg.nix", "{ bar = 9; opt = \"present\"; sub = { leaf = 10; other = 999; }; key = \"leaf\"; }");
+        _ = try ev.beginRevision();
+        try checkParity(&ev, source, true);
+
+        // Flip `cfg.sub` from attrset to int -> `sub_leaf` errors, matching fresh eval.
+        try p.write("cfg.nix", "{ foo = 1; bar = 9; opt = \"present\"; sub = 42; key = \"leaf\"; }");
+        _ = try ev.beginRevision();
+        try checkParity(&ev, source, true);
+
+        // Flip ENTIRE `cfg` from attrset to int -> ALL readers invalidate (TypeError parity).
+        try p.write("cfg.nix", "123");
+        _ = try ev.beginRevision();
+        try checkParity(&ev, source, true);
+
+        // Flip `cfg` back to attrset -> recovers cleanly!
+        try p.write("cfg.nix", "{ foo = 7; bar = 8; sub = { leaf = 77; }; key = \"leaf\"; }");
+        _ = try ev.beginRevision();
+        try checkParity(&ev, source, false);
+
+        // Add a new attribute `extra` while keeping `foo = 7` -> `names`, `mixed`, `aliased_local` MUST see `extra`,
+        // while `only_foo`, `has_foo`, `has_opt`, `or_opt`, `try_foo` cut off!
+        try p.write("cfg.nix", "{ foo = 7; bar = 8; extra = 1; sub = { leaf = 77; }; key = \"leaf\"; }");
+        _ = try ev.beginRevision();
+        try checkParity(&ev, source, false);
+        try testing.expect(ev.verifyStats().attr_cut_off >= 5);
+    }
+
+    // 1b. Non-erroring attrset -> int -> attrset type flip & key removal observing EVERY field.
+    {
+        try p.write("tf_cfg.nix", "{ foo = 1; bar = 2; sub = { leaf = 10; }; }");
+        try p.write("tf_top.nix",
+            \\let cfg = (x: import ./tf_cfg.nix) 0; in {
+            \\  has_foo = cfg ? foo;
+            \\  or_foo = cfg.foo or 99;
+            \\  nested_or = cfg.sub.leaf or (-1);
+            \\  try_foo = (builtins.tryEval (cfg.foo or (throw "missing"))).success;
+            \\}
+        );
+        const tf_src = try p.importSource(a, "tf_top.nix");
+        defer a.free(tf_src);
+
+        var ev = try Engine.init(a, .{ .worker_count = 0 });
+        defer ev.deinit();
+        ev.setFileIo(io);
+        try ev.enableIncremental();
+
+        const checkTf = struct {
+            fn run(eng: *Engine, src: []const u8, expected: []const u8) !void {
+                const got = try render(eng, src);
+                defer testing.allocator.free(got);
+                const want = try renderFresh(src, 0);
+                defer testing.allocator.free(want);
+                try testing.expectEqualStrings(expected, want);
+                try testing.expectEqualStrings(expected, got);
+            }
+        }.run;
+
+        try checkTf(&ev, tf_src, "{ has_foo = true; nested_or = 10; or_foo = 1; try_foo = true; }");
+
+        // Remove `foo` while keeping `sub` intact.
+        try p.write("tf_cfg.nix", "{ bar = 2; sub = { leaf = 10; }; }");
+        _ = try ev.beginRevision();
+        try checkTf(&ev, tf_src, "{ has_foo = false; nested_or = 10; or_foo = 99; try_foo = false; }");
+
+        // `foo` present but throws -> `or_foo` throws `<error NixThrow>`, matching fresh eval!
+        try p.write("tf_cfg.nix", "{ foo = throw \"boom\"; bar = 2; sub = { leaf = 10; }; }");
+        _ = try ev.beginRevision();
+        try checkTf(&ev, tf_src, "<error NixThrow>");
+
+        // Flip `sub` to an integer -> nested_or falls back to -1.
+        try p.write("tf_cfg.nix", "{ foo = 5; bar = 2; sub = 42; }");
+        _ = try ev.beginRevision();
+        try checkTf(&ev, tf_src, "{ has_foo = true; nested_or = -1; or_foo = 5; try_foo = true; }");
+
+        // Flip ENTIRE `cfg` from attrset to int -> ALL 4 projected readers MUST invalidate!
+        try p.write("tf_cfg.nix", "123");
+        _ = try ev.beginRevision();
+        try checkTf(&ev, tf_src, "{ has_foo = false; nested_or = -1; or_foo = 99; try_foo = false; }");
+
+        // Flip back from int to attrset -> ALL 4 recover!
+        try p.write("tf_cfg.nix", "{ foo = 8; bar = 2; sub = { leaf = 88; }; }");
+        _ = try ev.beginRevision();
+        try checkTf(&ev, tf_src, "{ has_foo = true; nested_or = 88; or_foo = 8; try_foo = true; }");
+    }
+
+    // 2. Layered `merge_attrs` (`base // overlay` with > 64 keys so it stays layered).
+    {
+        var base_src: std.ArrayListUnmanaged(u8) = .empty;
+        defer base_src.deinit(a);
+        try base_src.appendSlice(a, "{\n");
+        for (0..80) |i| try base_src.print(a, "  k{d} = {d};\n", .{ i, i });
+        try base_src.appendSlice(a, "}\n");
+        try p.write("base.nix", base_src.items);
+        try p.write("overlay.nix", "{ k0 = 100; }");
+
+        var m_top: std.ArrayListUnmanaged(u8) = .empty;
+        defer m_top.deinit(a);
+        try m_top.appendSlice(a, "let merged = (x: (import ./base.nix) // (import ./overlay.nix)) 0; in {\n");
+        for (0..80) |i| try m_top.print(a, "  r{d} = merged.k{d} + 1;\n", .{ i, i });
+        try m_top.appendSlice(a, "}\n");
+        try p.write("merge_top.nix", m_top.items);
+        const m_src = try p.importSource(a, "merge_top.nix");
+        defer a.free(m_src);
+
+        var ev = try Engine.init(a, .{ .worker_count = 0 });
+        defer ev.deinit();
+        ev.setFileIo(io);
+        try ev.enableIncremental();
+
+        const out0 = try render(&ev, m_src);
+        defer a.free(out0);
+        const want0 = try renderFresh(m_src, 0);
+        defer a.free(want0);
+        try testing.expectEqualStrings(want0, out0);
+
+        // Edit overlay k0: 79 readers of k1..k79 must cut off on layered merge_attrs!
+        try p.write("overlay.nix", "{ k0 = 200; }");
+        _ = try ev.beginRevision();
+        const out1 = try render(&ev, m_src);
+        defer a.free(out1);
+        const want1 = try renderFresh(m_src, 0);
+        defer a.free(want1);
+        try testing.expectEqualStrings(want1, out1);
+        try testing.expect(ev.verifyStats().recomputed <= 8);
+        try testing.expect(ev.verifyStats().attr_cut_off >= 79);
+
+        // Add overlay override for k5 (shadowing base.k5): k5 invalidates, other 79 cut off!
+        try p.write("overlay.nix", "{ k0 = 200; k5 = 555; }");
+        _ = try ev.beginRevision();
+        const out2 = try render(&ev, m_src);
+        defer a.free(out2);
+        const want2 = try renderFresh(m_src, 0);
+        defer a.free(want2);
+        try testing.expectEqualStrings(want2, out2);
+        try testing.expect(ev.verifyStats().recomputed <= 8);
+        try testing.expect(ev.verifyStats().attr_cut_off >= 79);
+    }
+
+    // 3. `with` scope lookup: shadowing, unshadowing, unrelated edit cutoff, non-attrs error.
+    {
+        try p.write("inner.nix", "{ local_k = 1; unrelated = 10; }");
+        try p.write("outer.nix", "{ target = \"from-outer\"; other = 20; }");
+        try p.write("with_top.nix",
+            \\let
+            \\  inner = (x: import ./inner.nix) 0;
+            \\  outer = (x: import ./outer.nix) 0;
+            \\in {
+            \\  a = with outer; with inner; target;
+            \\  b = with outer; with inner; local_k;
+            \\}
+        );
+        const w_src = try p.importSource(a, "with_top.nix");
+        defer a.free(w_src);
+
+        var ev = try Engine.init(a, .{ .worker_count = 0 });
+        defer ev.deinit();
+        ev.setFileIo(io);
+        try ev.enableIncremental();
+
+        const out0 = try render(&ev, w_src);
+        defer a.free(out0);
+        try testing.expectEqualStrings("{ a = \"from-outer\"; b = 1; }", out0);
+
+        // Edit unrelated key in inner: both `a` and `b` cut off!
+        try p.write("inner.nix", "{ local_k = 1; unrelated = 999; }");
+        _ = try ev.beginRevision();
+        const out1 = try render(&ev, w_src);
+        defer a.free(out1);
+        try testing.expectEqualStrings("{ a = \"from-outer\"; b = 1; }", out1);
+        try testing.expect(ev.verifyStats().attr_cut_off >= 2);
+        try testing.expect(ev.verifyStats().recomputed <= 4);
+
+        // Add `target` to inner: shadows outer, `a` MUST invalidate while `b` cuts off!
+        try p.write("inner.nix", "{ local_k = 1; target = \"shadowed\"; unrelated = 999; }");
+        _ = try ev.beginRevision();
+        const out2 = try render(&ev, w_src);
+        defer a.free(out2);
+        try testing.expectEqualStrings("{ a = \"shadowed\"; b = 1; }", out2);
+
+        // Remove `target` from inner: unshadows outer, `a` MUST revert!
+        try p.write("inner.nix", "{ local_k = 1; unrelated = 999; }");
+        _ = try ev.beginRevision();
+        const out3 = try render(&ev, w_src);
+        defer a.free(out3);
+        try testing.expectEqualStrings("{ a = \"from-outer\"; b = 1; }", out3);
+
+        // Change inner to non-attrs -> TypeError!
+        try p.write("inner.nix", "42");
+        _ = try ev.beginRevision();
+        const out4 = try render(&ev, w_src);
+        defer a.free(out4);
+        const want4 = try renderFresh(w_src, 0);
+        defer a.free(want4);
+        try testing.expectEqualStrings(want4, out4);
+    }
+
+    // 4. Footprint widening through a cut-off projected reader:
+    //    Rev 0: a.nix reads only itself -> `{ bar = 1; }`, `res` reads `a.foo or 0` -> `0`.
+    //    Rev 1: a.nix now also reads b.nix (`1`), resolves to `{ bar = 2; }` -> `res` cuts off on `foo`
+    //           but MUST inherit b.nix's footprint bit via `widenFootprints`!
+    //    Rev 2: edit ONLY b.nix (`1` -> `2`) -> a.nix now has `{ foo = 99; bar = 2; }`.
+    //           Forcing ONLY `res` directly MUST see `99` (proving `res` itself became suspect on b.nix)!
+    {
+        try p.write("b.nix", "1");
+        try p.write("a.nix", "{ bar = 1; }");
+        try p.write("fp_top.nix", "let a = (x: import ./a.nix) 0; in { res = a.foo or 0; keep = a.bar; }");
+        const fp_src = try p.importSource(a, "fp_top.nix");
+        defer a.free(fp_src);
+
+        var ev = try Engine.init(a, .{ .worker_count = 0 });
+        defer ev.deinit();
+        ev.setFileIo(io);
+        try ev.enableIncremental();
+
+        const res_name = try ev.intern.intern("res");
+        const attrs0 = try ev.evaluate(fp_src);
+        const r0 = try ev.forceValue(try ev.heap.getAttrValue(attrs0.asObjectId(), res_name));
+        try testing.expectEqual(@as(i64, 0), r0.asInt());
+
+        try p.write("a.nix", "let b = import ./b.nix; in if b == 1 then { bar = 2; } else { foo = 99; bar = 2; }");
+        _ = try ev.beginRevision();
+        const attrs1 = try ev.evaluate(fp_src);
+        const r1 = try ev.forceValue(try ev.heap.getAttrValue(attrs1.asObjectId(), res_name));
+        try testing.expectEqual(@as(i64, 0), r1.asInt());
+        try testing.expect(ev.verifyStats().attr_cut_off >= 1);
+
+        try p.write("b.nix", "2");
+        _ = try ev.beginRevision();
+        const attrs2 = try ev.evaluate(fp_src);
+        const r2 = try ev.forceValue(try ev.heap.getAttrValue(attrs2.asObjectId(), res_name));
+        try testing.expectEqual(@as(i64, 99), r2.asInt());
+    }
+}
+
+test "image: key-projected edges persist across base image and delta sidecar round-trips" {
+    var p = try Project.init();
+    defer p.deinit();
+    const a = testing.allocator;
+
+    var cfg_buf: std.ArrayListUnmanaged(u8) = .empty;
+    defer cfg_buf.deinit(a);
+    var top_src: std.ArrayListUnmanaged(u8) = .empty;
+    defer top_src.deinit(a);
+
+    try top_src.appendSlice(a, "let cfg = (x: import ./cfg.nix) 0; in {\n");
+    for (0..80) |i| try top_src.print(a, "  r{d} = cfg.k{d} or (-1);\n", .{ i, i });
+    try top_src.appendSlice(a, "}\n");
+    try p.write("top.nix", top_src.items);
+
+    const writeCfg = struct {
+        fn run(proj: *Project, buf: *std.ArrayListUnmanaged(u8), alloc: std.mem.Allocator, k0: i64, k1: i64, omit_k2: bool) !void {
+            buf.clearRetainingCapacity();
+            try buf.appendSlice(alloc, "{\n");
+            try buf.print(alloc, "  k0 = {d};\n", .{k0});
+            try buf.print(alloc, "  k1 = {d};\n", .{k1});
+            if (!omit_k2) try buf.appendSlice(alloc, "  k2 = 2;\n");
+            for (3..80) |i| try buf.print(alloc, "  k{d} = {d};\n", .{ i, i });
+            try buf.appendSlice(alloc, "}\n");
+            try proj.write("cfg.nix", buf.items);
+        }
+    }.run;
+
+    try writeCfg(&p, &cfg_buf, a, 0, 1, false);
+    const source = try p.importSource(a, "top.nix");
+    defer a.free(source);
+    const image_path = try std.fs.path.join(a, &.{ p.root, "proj.img" });
+    defer a.free(image_path);
+    const delta_path = try std.fmt.allocPrint(a, "{s}.delta", .{image_path});
+    defer a.free(delta_path);
+
+    // 1. Cold eval -> save base image.
+    {
+        const out = try imageStep(source, image_path, 0, false);
+        defer a.free(out);
+        const want = try renderFresh(source, 0);
+        defer a.free(want);
+        try testing.expect(!std.mem.startsWith(u8, want, "<error"));
+        try testing.expectEqualStrings(want, out);
+    }
+    const base_ino = (try std.Io.Dir.cwd().statFile(io, image_path, .{})).inode;
+
+    // 2. Reload base image, edit k0 -> verify key-projected cutoff + save delta sidecar.
+    try writeCfg(&p, &cfg_buf, a, 100, 1, false);
+    {
+        var ev = try Engine.init(a, .{ .worker_count = 0 });
+        defer ev.deinit();
+        ev.setFileIo(io);
+        try ev.enableIncremental();
+        try testing.expectEqual(.loaded, try ev.loadImage(image_path, source));
+        _ = try ev.beginRevision();
+        const out = try render(&ev, source);
+        defer a.free(out);
+        const want = try renderFresh(source, 0);
+        defer a.free(want);
+        try testing.expect(!std.mem.startsWith(u8, want, "<error"));
+        try testing.expectEqualStrings(want, out);
+        const st = ev.verifyStats();
+        try testing.expect(st.recomputed <= 6);
+        try testing.expect(st.attr_cut_off >= 79);
+        try ev.saveImage(image_path, source);
+    }
+    try testing.expectEqual(base_ino, (try std.Io.Dir.cwd().statFile(io, image_path, .{})).inode);
+    _ = try std.Io.Dir.cwd().statFile(io, delta_path, .{});
+
+    // 3. Reload base + delta, edit k1 and remove k2 -> verify delta_readers preserved projections!
+    try writeCfg(&p, &cfg_buf, a, 100, 200, true);
+    {
+        var ev = try Engine.init(a, .{ .worker_count = 0 });
+        defer ev.deinit();
+        ev.setFileIo(io);
+        try ev.enableIncremental();
+        try testing.expectEqual(.loaded, try ev.loadImage(image_path, source));
+        _ = try ev.beginRevision();
+        const out = try render(&ev, source);
+        defer a.free(out);
+        const want = try renderFresh(source, 0);
+        defer a.free(want);
+        try testing.expect(!std.mem.startsWith(u8, want, "<error"));
+        try testing.expectEqualStrings(want, out);
+        const st = ev.verifyStats();
+        try testing.expect(st.recomputed <= 8);
+        try testing.expect(st.attr_cut_off >= 78);
+        try ev.saveImage(image_path, source);
+    }
+
+    // 4. Reload base + delta, flip cfg.nix to non-attrs -> all 80 readers must fall back to -1!
+    try p.write("cfg.nix", "999");
+    {
+        const out = try imageStep(source, image_path, 0, true);
+        defer a.free(out);
+        const want = try renderFresh(source, 0);
+        defer a.free(want);
+        try testing.expect(!std.mem.startsWith(u8, want, "<error"));
+        try testing.expectEqualStrings(want, out);
     }
 }

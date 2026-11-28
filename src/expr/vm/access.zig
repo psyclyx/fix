@@ -75,10 +75,104 @@ pub fn applyBuiltinClosure(self: *VM, callee: Value, arg: Value) !Value {
     return applyBuiltin(self, closure.builtin_id, args[0 .. closure.args.len + 1]);
 }
 
+/// Force `attrs_val` when the caller only projects attribute `name_id` from
+/// the resulting attrset. In non-incremental mode this is a single null check
+/// falling straight through to `force.forceValue` (zero extra work).
+inline fn forceForAttrProj(self: *VM, attrs_val: Value, name_id: InternId) !Value {
+    if (self.incremental == null) return force.forceValue(self, attrs_val);
+    return forceForAttrProjIncremental(self, attrs_val, name_id);
+}
+
+/// Check whether an already-WHNF `attrs_val` came directly from the most recent
+/// thunk force in the active bytecode frame, with no intervening edges and no
+/// duplicate/local alias on the frame stack. If so, consume `last_forced_attrs`
+/// and return the `(thunk_id, edge_pos)` whose edge can be refined to a
+/// key-projected edge.
+const PendingAttrEdge = struct { thunk_id: types.ObjectId, edge_pos: usize };
+
+noinline fn claimLastForcedAttrs(self: *VM, attrs_val: Value) ?PendingAttrEdge {
+    @branchHint(.cold);
+    if (!attrs_val.isAttrs() or self.frames_len == 0) return null;
+    const naming = self.heap.incNaming();
+    const rec = naming.last_forced_attrs;
+    const attrs_id = attrs_val.asObjectId();
+    if (rec.attrs_id != attrs_id) return null;
+    if (rec.frame_depth != self.frames_len or rec.native_depth != self.native_depth) return null;
+    const f = &self.frames[self.frames_len - 1];
+    if (rec.call_depth != f.call_depth or rec.chunk_id != f.chunk_id) return null;
+    const edges = self.heap.incEdges();
+    const pos: usize = rec.edge_pos;
+    if (edges.items.len != pos + 1) return null;
+    const inc_rt = @import("runtime").incremental;
+    switch (inc_rt.decodeEdge(edges.items[pos])) {
+        .thunk => |dep| if (dep.id != rec.thunk_id) return null,
+        else => return null,
+    }
+    // Soundness: ensure `attrs_val` is NOT aliased in any local slot or
+    // duplicated elsewhere on this frame's operand stack (otherwise a later
+    // whole-value operation on that alias would lose its whole-thunk edge).
+    var copies: usize = 0;
+    for (self.stack[f.frame_base..self.sp]) |slot_v| {
+        if (slot_v.bits == attrs_val.bits) {
+            copies += 1;
+            if (copies > 1) return null;
+        }
+    }
+    if (copies != 1) return null;
+    naming.last_forced_attrs.attrs_id = std.math.maxInt(types.ObjectId);
+    return .{ .thunk_id = rec.thunk_id, .edge_pos = pos };
+}
+
+noinline fn forceForAttrProjIncremental(self: *VM, attrs_val: Value, name_id: InternId) !Value {
+    @branchHint(.cold);
+    const inc_rt = @import("runtime").incremental;
+    if (!attrs_val.isThunk()) {
+        if (name_id != inc_rt.whole_edge_name) {
+            if (claimLastForcedAttrs(self, attrs_val)) |_| {
+                self.heap.incRecord(inc_rt.attrProjEdge(name_id));
+            }
+        }
+        return force.forceValue(self, attrs_val);
+    }
+    const thunk_id = attrs_val.asObjectId();
+    const before = self.heap.incEdges().items.len;
+    const attrs = try force.forceValue(self, attrs_val);
+    if (attrs.isAttrs() and name_id != inc_rt.whole_edge_name) {
+        const edges = self.heap.incEdges();
+        if (edges.items.len == before + 1) {
+            switch (inc_rt.decodeEdge(edges.items[before])) {
+                .thunk => |dep| if (dep.id == thunk_id) {
+                    self.heap.incNaming().last_forced_attrs.attrs_id = std.math.maxInt(types.ObjectId);
+                    self.heap.incRecord(inc_rt.attrProjEdge(name_id));
+                },
+                else => {},
+            }
+        }
+    }
+    return attrs;
+}
+
+/// Tag a previously-forced thunk edge at `edge_pos` with `name_id` after a
+/// dynamic attribute name has been evaluated. Safe even when evaluating the
+/// dynamic name appended its own edges (inserts the modifier right after
+/// `edge_pos`).
+noinline fn attachAttrProjAt(self: *VM, thunk_id: types.ObjectId, edge_pos: usize, name_id: InternId) void {
+    const inc_rt = @import("runtime").incremental;
+    if (name_id == inc_rt.whole_edge_name) return;
+    const edges = self.heap.incEdges();
+    if (edge_pos >= edges.items.len) return;
+    switch (inc_rt.decodeEdge(edges.items[edge_pos])) {
+        .thunk => |dep| if (dep.id != thunk_id) return,
+        else => return,
+    }
+    if (edge_pos + 1 < edges.items.len and inc_rt.decodeEdge(edges.items[edge_pos + 1]) == .attr_proj) return;
+    edges.insert(self.heap.allocator, edge_pos + 1, inc_rt.attrProjEdge(name_id)) catch @panic("incremental: dependency buffer exhausted");
+}
+
 pub fn getAttrValue(self: *VM, attrs_val: Value, name_id: InternId) !Value {
     const t = prof.start(.get_attr_value);
     defer prof.end(.get_attr_value, t);
-    const attrs = try force.forceValue(self, attrs_val);
+    const attrs = try forceForAttrProj(self, attrs_val, name_id);
     if (!attrs.isAttrs()) return trace.typeErrorExpected(self, "attrs", attrs);
     return force.forceValue(self, try cachedAttrLookup(self, attrs.asObjectId(), name_id));
 }
@@ -199,36 +293,54 @@ pub fn getAttrPathOrValue(self: *VM, attrs_val: Value, default_val: Value, encod
     // GC: no explicit roots — the op keeps `attrs_val` (and `default_val`) on the
     // operand stack across this whole helper, so every `current` path node is
     // transitively reachable from it (attr thunks resolve in place).
-    var current = try force.forceValue(self, attrs_val);
+    var current = attrs_val;
     var offset: usize = 0;
     const stride: usize = if (wide) 4 else 2;
     while (offset < encoded_names.len) : (offset += stride) {
-        if (!current.isAttrs()) return force.forceValue(self, default_val);
         const name_id = readInternId(encoded_names, offset, wide);
+        current = try forceForAttrProj(self, current, name_id);
+        if (!current.isAttrs()) return force.forceValue(self, default_val);
         current = cachedAttrLookup(self, current.asObjectId(), name_id) catch |err| switch (err) {
             error.MissingAttribute => return force.forceValue(self, default_val),
             else => return err,
         };
-        current = try force.forceValue(self, current);
     }
-    return current;
+    return force.forceValue(self, current);
 }
 
 pub fn getAttrPathDynamicOrValue(self: *VM, attrs_val: Value, dynamic_name: Value, default_val: Value, encoded_names: []const u8, wide: bool) !Value {
     // GC: no explicit roots — the op keeps [attrs, name, default] on the operand
     // stack across this helper, so every `current` is transitively reachable.
-    var current = try force.forceValue(self, attrs_val);
+    var current = attrs_val;
     var offset: usize = 0;
     const stride: usize = if (wide) 4 else 2;
     while (offset < encoded_names.len) : (offset += stride) {
-        if (!current.isAttrs()) return force.forceValue(self, default_val);
         const name_id = readInternId(encoded_names, offset, wide);
+        current = try forceForAttrProj(self, current, name_id);
+        if (!current.isAttrs()) return force.forceValue(self, default_val);
         current = cachedAttrLookup(self, current.asObjectId(), name_id) catch |err| switch (err) {
             error.MissingAttribute => return force.forceValue(self, default_val),
             else => return err,
         };
-        current = try force.forceValue(self, current);
     }
+    const dyn_pending: ?PendingAttrEdge = if (self.incremental != null) blk: {
+        if (current.isThunk()) {
+            const tid = current.asObjectId();
+            const pos = self.heap.incEdges().items.len;
+            current = try force.forceValue(self, current);
+            if (current.isAttrs() and self.heap.incEdges().items.len == pos + 1) {
+                self.heap.incNaming().last_forced_attrs.attrs_id = std.math.maxInt(types.ObjectId);
+                break :blk .{ .thunk_id = tid, .edge_pos = pos };
+            }
+            break :blk null;
+        }
+        const claimed = claimLastForcedAttrs(self, current);
+        current = try force.forceValue(self, current);
+        break :blk claimed;
+    } else blk: {
+        current = try force.forceValue(self, current);
+        break :blk null;
+    };
     const name_val = try force.forceValue(self, dynamic_name);
     if (!current.isAttrs()) {
         _ = vm_strings.selectNameId(self, name_val) catch |err| switch (err) {
@@ -241,6 +353,7 @@ pub fn getAttrPathDynamicOrValue(self: *VM, attrs_val: Value, dynamic_name: Valu
         error.MissingAttribute => return force.forceValue(self, default_val),
         else => return err,
     };
+    if (dyn_pending) |p| attachAttrProjAt(self, p.thunk_id, p.edge_pos, name_id);
     const result = cachedAttrLookup(self, current.asObjectId(), name_id) catch |err| switch (err) {
         error.MissingAttribute => return force.forceValue(self, default_val),
         else => return err,
@@ -251,7 +364,7 @@ pub fn getAttrPathDynamicOrValue(self: *VM, attrs_val: Value, dynamic_name: Valu
 pub fn getAttrPathMixedOrValue(self: *VM, attrs_val: Value, dynamic_names: []const Value, default_val: Value, encoded_segments: []const u8, segment_count: usize) !Value {
     // GC: no explicit roots — the op keeps [attrs, dyn-names…, default] on the
     // operand stack across this helper, so every `current` is transitively reachable.
-    var current = try force.forceValue(self, attrs_val);
+    var current = attrs_val;
     var offset: usize = 0;
     var dynamic_i: usize = 0;
     for (0..segment_count) |_| {
@@ -259,19 +372,40 @@ pub fn getAttrPathMixedOrValue(self: *VM, attrs_val: Value, dynamic_names: []con
         offset += 1;
         const name_id: InternId = switch (tag) {
             @intFromEnum(bytecode_mod.MixedAttrSegmentTag.static) => name: {
-                if (!current.isAttrs()) return force.forceValue(self, default_val);
                 const id = readU32(encoded_segments, offset);
                 offset += 4;
+                current = try forceForAttrProj(self, current, id);
+                if (!current.isAttrs()) return force.forceValue(self, default_val);
                 break :name id;
             },
             @intFromEnum(bytecode_mod.MixedAttrSegmentTag.dynamic) => name: {
+                const dyn_pending: ?PendingAttrEdge = if (self.incremental != null) blk: {
+                    if (current.isThunk()) {
+                        const tid = current.asObjectId();
+                        const pos = self.heap.incEdges().items.len;
+                        current = try force.forceValue(self, current);
+                        if (current.isAttrs() and self.heap.incEdges().items.len == pos + 1) {
+                            self.heap.incNaming().last_forced_attrs.attrs_id = std.math.maxInt(types.ObjectId);
+                            break :blk .{ .thunk_id = tid, .edge_pos = pos };
+                        }
+                        break :blk null;
+                    }
+                    const claimed = claimLastForcedAttrs(self, current);
+                    current = try force.forceValue(self, current);
+                    break :blk claimed;
+                } else blk: {
+                    current = try force.forceValue(self, current);
+                    break :blk null;
+                };
                 const name_val = try force.forceValue(self, dynamic_names[dynamic_i]);
                 dynamic_i += 1;
                 if (!current.isAttrs()) return force.forceValue(self, default_val);
-                break :name vm_strings.selectNameId(self, name_val) catch |err| switch (err) {
+                const id = vm_strings.selectNameId(self, name_val) catch |err| switch (err) {
                     error.MissingAttribute => return force.forceValue(self, default_val),
                     else => return err,
                 };
+                if (dyn_pending) |p| attachAttrProjAt(self, p.thunk_id, p.edge_pos, id);
+                break :name id;
             },
             else => return error.InvalidBytecode,
         };
@@ -279,30 +413,38 @@ pub fn getAttrPathMixedOrValue(self: *VM, attrs_val: Value, dynamic_names: []con
             error.MissingAttribute => return force.forceValue(self, default_val),
             else => return err,
         };
-        current = try force.forceValue(self, current);
     }
-    return current;
+    return force.forceValue(self, current);
 }
 
 pub fn hasAttrPath(self: *VM, attrs_val: Value, encoded_names: []const u8, wide: bool) !bool {
-    var current = try force.forceValue(self, attrs_val);
+    if (encoded_names.len == 0) {
+        _ = try force.forceValue(self, attrs_val);
+        return false;
+    }
+    var current = attrs_val;
     var offset: usize = 0;
     const stride: usize = if (wide) 4 else 2;
     while (offset < encoded_names.len) : (offset += stride) {
-        if (!current.isAttrs()) return false;
         const name_id = readInternId(encoded_names, offset, wide);
+        current = try forceForAttrProj(self, current, name_id);
+        if (!current.isAttrs()) return false;
         const attr = cachedAttrLookup(self, current.asObjectId(), name_id) catch |err| switch (err) {
             error.MissingAttribute => return false,
             else => return err,
         };
         if (offset + stride >= encoded_names.len) return true;
-        current = try force.forceValue(self, attr);
+        current = attr;
     }
     return false;
 }
 
 pub fn hasAttrPathMixed(self: *VM, attrs_val: Value, dynamic_names: []const Value, encoded_segments: []const u8, segment_count: usize) !bool {
-    var current = try force.forceValue(self, attrs_val);
+    if (segment_count == 0) {
+        _ = try force.forceValue(self, attrs_val);
+        return false;
+    }
+    var current = attrs_val;
     var offset: usize = 0;
     var dynamic_i: usize = 0;
     for (0..segment_count) |segment_index| {
@@ -310,19 +452,40 @@ pub fn hasAttrPathMixed(self: *VM, attrs_val: Value, dynamic_names: []const Valu
         offset += 1;
         const name_id: InternId = switch (tag) {
             @intFromEnum(bytecode_mod.MixedAttrSegmentTag.static) => name: {
-                if (!current.isAttrs()) return false;
                 const id = readU32(encoded_segments, offset);
                 offset += 4;
+                current = try forceForAttrProj(self, current, id);
+                if (!current.isAttrs()) return false;
                 break :name id;
             },
             @intFromEnum(bytecode_mod.MixedAttrSegmentTag.dynamic) => name: {
+                const dyn_pending: ?PendingAttrEdge = if (self.incremental != null) blk: {
+                    if (current.isThunk()) {
+                        const tid = current.asObjectId();
+                        const pos = self.heap.incEdges().items.len;
+                        current = try force.forceValue(self, current);
+                        if (current.isAttrs() and self.heap.incEdges().items.len == pos + 1) {
+                            self.heap.incNaming().last_forced_attrs.attrs_id = std.math.maxInt(types.ObjectId);
+                            break :blk .{ .thunk_id = tid, .edge_pos = pos };
+                        }
+                        break :blk null;
+                    }
+                    const claimed = claimLastForcedAttrs(self, current);
+                    current = try force.forceValue(self, current);
+                    break :blk claimed;
+                } else blk: {
+                    current = try force.forceValue(self, current);
+                    break :blk null;
+                };
                 const name_val = try force.forceValue(self, dynamic_names[dynamic_i]);
                 dynamic_i += 1;
                 if (!current.isAttrs()) return false;
-                break :name vm_strings.selectNameId(self, name_val) catch |err| switch (err) {
+                const id = vm_strings.selectNameId(self, name_val) catch |err| switch (err) {
                     error.MissingAttribute => return false,
                     else => return err,
                 };
+                if (dyn_pending) |p| attachAttrProjAt(self, p.thunk_id, p.edge_pos, id);
+                break :name id;
             },
             else => return error.InvalidBytecode,
         };
@@ -331,7 +494,7 @@ pub fn hasAttrPathMixed(self: *VM, attrs_val: Value, dynamic_names: []const Valu
             else => return err,
         };
         if (segment_index + 1 == segment_count) return true;
-        current = try force.forceValue(self, attr);
+        current = attr;
     }
     return false;
 }
@@ -341,7 +504,7 @@ pub fn lookupWith(self: *VM, name_id: InternId, scope_count: u8) !void {
     const scopes = self.stack[start..self.sp];
 
     for (scopes) |scope| {
-        const attrs_val = try force.forceValue(self, scope);
+        const attrs_val = try forceForAttrProj(self, scope, name_id);
         if (!attrs_val.isAttrs()) return error.TypeError;
 
         const attr_val = cachedAttrLookup(self, attrs_val.asObjectId(), name_id) catch |err| switch (err) {

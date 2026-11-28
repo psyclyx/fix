@@ -54,7 +54,7 @@ const page_size: usize = std.heap.page_size_min;
 const magic: [4]u8 = "FIXI".*;
 const footer_magic: [4]u8 = "END!".*;
 pub const checksum_seed: u64 = 0x1a6e_c4ec;
-const format_version: u32 = 15;
+const format_version: u32 = 16;
 
 pub const BaseSegLayout = struct {
     present: bool = false,
@@ -1550,6 +1550,7 @@ fn writeIncremental(
     const t_i6 = if (prof) nowNs() else 0;
     const rev_offsets_off = try sw.writeSlice(u32, save_rev.offsets);
     const rev_sources_off = try sw.writeSlice(u32, save_rev.sources);
+    const rev_source_names_off = try sw.writeSlice(u32, save_rev.source_names);
     const t_i7 = if (prof) nowNs() else 0;
     if (prof) std.debug.print("inc-prof   save.inc breakdown: live={d:.1}ms dense6={d:.1}ms edges={d:.1}ms buildIdx={d:.1}ms writeIdx={d:.1}ms buildRev={d:.1}ms writeRev={d:.1}ms\n", .{
         ms(t_i1 - t_i0),
@@ -1583,6 +1584,8 @@ fn writeIncremental(
     try meta.u64_(rev_offsets_off);
     try meta.u64_(save_rev.sources.len);
     try meta.u64_(rev_sources_off);
+    try meta.u64_(save_rev.source_names.len);
+    try meta.u64_(rev_source_names_off);
 }
 
 fn writeEdges(meta: *MetaOut, heap: *ObjectHeap, inc: *inc_rt.Tables, free: *const std.DynamicBitSetUnmanaged, edges: []const u64) !void {
@@ -2008,6 +2011,8 @@ fn readIncremental(in: *MetaIn, heap: *ObjectHeap, fd: std.posix.fd_t, mapped: [
     const rev_offsets_off = try in.u64_();
     const rev_sources_len: usize = @intCast(try in.u64_());
     const rev_sources_off = try in.u64_();
+    const rev_source_names_len: usize = @intCast(try in.u64_());
+    const rev_source_names_off = try in.u64_();
 
     try inc_rt.Tables.mapSliceFromFile(u64, inc.footprints, fd, fp_off, mapped.len, n);
     try inc_rt.Tables.mapSliceFromFile(u64, inc.names, fd, names_off, mapped.len, n);
@@ -2049,8 +2054,10 @@ fn readIncremental(in: *MetaIn, heap: *ObjectHeap, fd: std.posix.fd_t, mapped: [
 
     const expected_offsets = @as(usize, rev_thunks) + rev_entries + rev_inputs + 1;
     if (rev_thunks != n or rev_offsets_len != expected_offsets) return error.ImageCorrupt;
+    if (rev_source_names_len != 0 and rev_source_names_len != rev_sources_len) return error.ImageCorrupt;
     const rev_offsets = try mappedSlice(u32, mapped, rev_offsets_off, rev_offsets_len);
     const rev_sources = try mappedSlice(u32, mapped, rev_sources_off, rev_sources_len);
+    const rev_source_names = try mappedSlice(u32, mapped, rev_source_names_off, rev_source_names_len);
     if (rev_offsets.len == 0 or rev_offsets[rev_offsets.len - 1] != rev_sources.len) return error.ImageCorrupt;
     inc.base_reverse = .{
         .thunks = rev_thunks,
@@ -2058,6 +2065,7 @@ fn readIncremental(in: *MetaIn, heap: *ObjectHeap, fd: std.posix.fd_t, mapped: [
         .inputs = rev_inputs,
         .offsets = rev_offsets,
         .sources = rev_sources,
+        .source_names = rev_source_names,
         .source_gens = &.{},
         .borrowed = true,
     };

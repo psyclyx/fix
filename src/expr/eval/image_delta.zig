@@ -43,7 +43,7 @@ const inc_rt = runtime.incremental;
 const page_size: usize = std.heap.page_size_min;
 const delta_magic: [4]u8 = "FIXD".*;
 const delta_footer_magic: [4]u8 = "DEND".*;
-const delta_format_version: u32 = 1;
+const delta_format_version: u32 = 2;
 
 /// Compact into a fresh base image if the consolidated delta exceeds 64 MiB.
 const delta_compact_bytes: usize = 64 << 20;
@@ -994,7 +994,10 @@ fn writeIncrementalDelta(
             try out.u64_(kv.key_ptr.*);
             const items = kv.value_ptr.items;
             try out.u32_(@intCast(items.len));
-            for (items) |logged| try out.u32_(logged.id);
+            for (items) |reader| {
+                try out.u32_(reader.id);
+                try out.u32_(reader.proj_name);
+            }
         }
     }
 }
@@ -1078,12 +1081,14 @@ fn applyIncrementalDelta(in: *image.MetaIn, allocator: std.mem.Allocator, heap: 
         while (ti < dr_targets) : (ti += 1) {
             const target = try in.u64_();
             const rlen = try in.u32_();
-            var list: std.ArrayListUnmanaged(inc_rt.Logged) = .empty;
+            var list: std.ArrayListUnmanaged(inc_rt.DeltaReader) = .empty;
             errdefer list.deinit(allocator);
             try list.ensureTotalCapacity(allocator, rlen);
             var ri: u32 = 0;
             while (ri < rlen) : (ri += 1) {
-                list.appendAssumeCapacity(.{ .id = try in.u32_(), .gen = 0 });
+                const rid = try in.u32_();
+                const proj_name = try in.u32_();
+                list.appendAssumeCapacity(.{ .id = rid, .gen = 0, .proj_name = proj_name });
             }
             inc.delta_readers.putAssumeCapacity(target, list);
             total_edges += rlen;

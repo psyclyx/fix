@@ -63,15 +63,23 @@ pub inline fn deltaTargetOfKey(key: u32) u64 {
     return if (isEntryKey(key)) deltaEntryTarget(entryIndex(key)) else deltaThunkTarget(key);
 }
 
+/// Sentinel attribute name indicating a whole-value dependency (not key-projected).
+pub const whole_edge_name: types.InternId = std.math.maxInt(types.InternId);
+
 /// One dependency edge of a computation: something whose value it read.
 /// Thunks are named by slot and slot generation (a recycled slot is a
 /// different node); inputs and import entries by their engine index.
+/// A `.thunk` edge may be immediately followed by an `.attr_proj` modifier word
+/// naming the single attribute key projected from that thunk's attrset value
+/// (keeping the preceding `.thunk` word intact so GC dependency walkers trace
+/// the target thunk without needing to know about projections).
 pub const Edge = u64;
 
 pub const EdgeTarget = union(enum) {
     thunk: struct { id: ObjectId, gen: u32 },
     input: u32,
     import: u32,
+    attr_proj: types.InternId,
 };
 
 const edge_kind_shift: u6 = 62;
@@ -86,25 +94,71 @@ pub fn inputEdge(index: u32) Edge {
 pub fn importEdge(index: u32) Edge {
     return (@as(u64, 2) << edge_kind_shift) | index;
 }
+pub fn attrProjEdge(name_id: types.InternId) Edge {
+    std.debug.assert(name_id != whole_edge_name);
+    return (@as(u64, 3) << edge_kind_shift) | name_id;
+}
 pub fn decodeEdge(edge: Edge) EdgeTarget {
     return switch (edge >> edge_kind_shift) {
         0 => .{ .thunk = .{ .id = @truncate(edge), .gen = @intCast((edge >> 32) & edge_gen_mask) } },
         1 => .{ .input = @truncate(edge) },
-        else => .{ .import = @truncate(edge) },
+        2 => .{ .import = @truncate(edge) },
+        else => .{ .attr_proj = @truncate(edge) },
     };
 }
 
-/// Drop immediately repeated edges (a body reading one thunk in a loop), in
-/// place; returns the kept prefix.
+/// One logical dependency unit decoded from an `Edge` slice: the base edge
+/// plus an optional projected attribute name (`whole_edge_name` for whole reads).
+pub const EdgeEntry = struct {
+    edge: Edge,
+    proj_name: types.InternId,
+    next_index: usize,
+};
+
+pub inline fn readEdgeAt(edges: []const Edge, index: usize) EdgeEntry {
+    const edge = edges[index];
+    if (index + 1 < edges.len) {
+        switch (decodeEdge(edges[index + 1])) {
+            .attr_proj => |name_id| return .{
+                .edge = edge,
+                .proj_name = name_id,
+                .next_index = index + 2,
+            },
+            else => {},
+        }
+    }
+    return .{ .edge = edge, .proj_name = whole_edge_name, .next_index = index + 1 };
+}
+
+/// Drop immediately repeated logical edges (a body reading one thunk or
+/// `(thunk, attr)` projection in a loop), in place; returns the kept prefix.
+/// Preserves distinct whole-value vs key-projected reads of the same thunk.
 pub fn dedupConsecutive(edges: []Edge) []Edge {
     if (edges.len < 2) return edges;
-    var kept: usize = 1;
-    for (edges[1..]) |edge| {
-        if (edge == edges[kept - 1]) continue;
-        edges[kept] = edge;
-        kept += 1;
+    var read_i: usize = 0;
+    var write_i: usize = 0;
+    var have_prev = false;
+    var prev_edge: Edge = 0;
+    var prev_proj: types.InternId = whole_edge_name;
+    while (read_i < edges.len) {
+        if (decodeEdge(edges[read_i]) == .attr_proj) {
+            read_i += 1;
+            continue;
+        }
+        const entry = readEdgeAt(edges, read_i);
+        read_i = entry.next_index;
+        if (have_prev and entry.edge == prev_edge and entry.proj_name == prev_proj) continue;
+        edges[write_i] = entry.edge;
+        write_i += 1;
+        if (entry.proj_name != whole_edge_name) {
+            edges[write_i] = attrProjEdge(entry.proj_name);
+            write_i += 1;
+        }
+        have_prev = true;
+        prev_edge = entry.edge;
+        prev_proj = entry.proj_name;
     }
-    return edges[0..kept];
+    return edges[0..write_i];
 }
 
 /// A thunk's recorded edges: `len` entries from global id `start` of the
@@ -159,6 +213,22 @@ pub const Saved = struct {
 /// back by name when created and compared once bound (`reclaimCell`). This
 /// is what carries a fixpoint such as the module system's `config` across
 /// revisions: every module captures it.
+/// Most recent thunk→attrset force in the active bytecode frame, used by
+/// `expr/vm/access.zig` to refine a just-recorded whole-thunk edge into a
+/// key-projected edge when an op like `up_get; attr_has_path` or
+/// `up_get; thunk(def); attr_get_path_or` forced the attrset immediately
+/// before projecting one attribute from it. Stored inside `Naming` so it is
+/// fiber-local and automatically scoped per `IncFrame`.
+pub const LastForcedAttrs = struct {
+    attrs_id: ObjectId = std.math.maxInt(ObjectId),
+    thunk_id: ObjectId = 0,
+    edge_pos: u32 = 0,
+    frame_depth: u32 = 0,
+    call_depth: u32 = 0,
+    chunk_id: types.ChunkId = 0,
+    native_depth: u32 = 0,
+};
+
 pub const Naming = struct {
     name: u64 = 0,
     /// Open-addressed inline table of `(tag40 << 24) | count24` tracking exact
@@ -175,6 +245,7 @@ pub const Naming = struct {
     /// in place (Adapton's nominal update; see `Tables.in_place`). A
     /// speculative computation never does: it only reuses exact matches.
     update: bool = false,
+    last_forced_attrs: LastForcedAttrs = .{},
 
     const inline_limit: u8 = 26;
     const count_mask: u64 = 0xFF_FFFF;
@@ -246,6 +317,15 @@ pub inline fn mix(h: u64, v: u64) u64 {
 /// A thunk slot named with its generation (the GC may recycle the slot).
 pub const Logged = struct { id: ObjectId, gen: u32 };
 
+/// One reverse-graph reader entry in `Tables.delta_readers`: reader key,
+/// reader generation, and optional projected attribute name (`whole_edge_name`
+/// for whole-value reads).
+pub const DeltaReader = struct {
+    id: ObjectId,
+    gen: u32,
+    proj_name: types.InternId = whole_edge_name,
+};
+
 pub const Tables = struct {
     footprints: []Footprint,
     saved: []Saved,
@@ -291,7 +371,7 @@ pub const Tables = struct {
     dirty_edge_thunks: std.ArrayListUnmanaged(ObjectId) = .empty,
     dirty_edges_mu: @import("base").sync.SpinMutex = .{},
     dirty_edge_overflow: bool = false,
-    delta_readers: std.AutoHashMapUnmanaged(u64, std.ArrayListUnmanaged(Logged)) = .empty,
+    delta_readers: std.AutoHashMapUnmanaged(u64, std.ArrayListUnmanaged(DeltaReader)) = .empty,
     delta_edge_count: usize = 0,
     /// Per-revision overlay for objects created while `in_place` is active
     /// (single-threaded on the verifying fiber): if a fixpoint node runs more
@@ -752,15 +832,17 @@ pub const Tables = struct {
         while (it.next()) |list| {
             const items = list.items;
             if (items.len > 1) {
-                std.mem.sortUnstable(Logged, items, {}, struct {
-                    fn lessThan(_: void, a: Logged, b: Logged) bool {
-                        return if (a.id != b.id) a.id < b.id else a.gen < b.gen;
+                std.mem.sortUnstable(DeltaReader, items, {}, struct {
+                    fn lessThan(_: void, a: DeltaReader, b: DeltaReader) bool {
+                        if (a.id != b.id) return a.id < b.id;
+                        if (a.gen != b.gen) return a.gen < b.gen;
+                        return a.proj_name < b.proj_name;
                     }
                 }.lessThan);
                 var w: usize = 1;
                 for (items[1..]) |item| {
                     const prev = items[w - 1];
-                    if (item.id != prev.id or item.gen != prev.gen) {
+                    if (item.id != prev.id or item.gen != prev.gen or item.proj_name != prev.proj_name) {
                         items[w] = item;
                         w += 1;
                     }
@@ -889,8 +971,15 @@ pub const Tables = struct {
     }
 
     fn addDeltaEdges(self: *Tables, allocator: std.mem.Allocator, reader_key: u32, reader_gen: u32, edges: []const Edge, thunks_count: u32, entries_count: u32, inputs_count: u32) !void {
-        for (edges) |edge| {
-            const target: u64 = switch (decodeEdge(edge)) {
+        var i: usize = 0;
+        while (i < edges.len) {
+            if (decodeEdge(edges[i]) == .attr_proj) {
+                i += 1;
+                continue;
+            }
+            const entry = readEdgeAt(edges, i);
+            i = entry.next_index;
+            const target: u64 = switch (decodeEdge(entry.edge)) {
                 .thunk => |dep| blk: {
                     if (dep.id >= thunks_count or (self.gens[dep.id] & edge_gen_mask) != dep.gen) continue;
                     break :blk deltaThunkTarget(dep.id);
@@ -903,10 +992,11 @@ pub const Tables = struct {
                     if (index >= inputs_count) continue;
                     break :blk deltaInputTarget(index);
                 },
+                .attr_proj => continue,
             };
             const gop = try self.delta_readers.getOrPut(allocator, target);
             if (!gop.found_existing) gop.value_ptr.* = .empty;
-            try gop.value_ptr.append(allocator, .{ .id = reader_key, .gen = reader_gen });
+            try gop.value_ptr.append(allocator, .{ .id = reader_key, .gen = reader_gen, .proj_name = entry.proj_name });
             self.delta_edge_count += 1;
         }
     }
@@ -945,12 +1035,12 @@ pub const Tables = struct {
         return self.stale_base_readers.count() != 0 and self.stale_base_readers.contains(reader_key);
     }
 
-    pub inline fn deltaReadersOfKey(self: *const Tables, key: u32) []const Logged {
+    pub inline fn deltaReadersOfKey(self: *const Tables, key: u32) []const DeltaReader {
         if (self.delta_edge_count == 0) return &.{};
         return if (self.delta_readers.get(deltaTargetOfKey(key))) |list| list.items else &.{};
     }
 
-    pub inline fn deltaReadersOfInput(self: *const Tables, index: u32) []const Logged {
+    pub inline fn deltaReadersOfInput(self: *const Tables, index: u32) []const DeltaReader {
         if (self.delta_edge_count == 0) return &.{};
         return if (self.delta_readers.get(deltaInputTarget(index))) |list| list.items else &.{};
     }
@@ -1044,7 +1134,7 @@ pub const Tables = struct {
         for (edges) |edge| switch (decodeEdge(edge)) {
             .thunk => |dep| level = @max(level, self.levels[dep.id]),
             .import => |index| level = @max(level, self.entryLevel(index)),
-            .input => {},
+            .input, .attr_proj => {},
         };
         return level +| 1;
     }
@@ -1097,14 +1187,22 @@ pub const Reverse = struct {
     inputs: u32 = 0,
     offsets: []u32 = &.{},
     sources: []u32 = &.{},
+    /// Parallel to `sources`: projected attribute `InternId`, or `whole_edge_name`
+    /// for whole-value reads. Empty when no projected edges exist in the snapshot.
+    source_names: []u32 = &.{},
     /// Each thunk source's slot generation at build time (empty when all are 0).
     source_gens: []u32 = &.{},
-    /// True when `offsets` and `sources` borrow a retained image mapping.
+    /// True when `offsets`, `sources`, and `source_names` borrow a retained image mapping.
     borrowed: bool = false,
 
     fn slotReaders(self: *const Reverse, slot: usize) []const u32 {
         if (slot + 1 >= self.offsets.len) return &.{};
         return self.sources[self.offsets[slot]..self.offsets[slot + 1]];
+    }
+
+    fn slotNames(self: *const Reverse, slot: usize) ?[]const u32 {
+        if (self.source_names.len == 0 or slot + 1 >= self.offsets.len) return null;
+        return self.source_names[self.offsets[slot]..self.offsets[slot + 1]];
     }
 
     fn slotGens(self: *const Reverse, slot: usize) ?[]const u32 {
@@ -1115,6 +1213,11 @@ pub const Reverse = struct {
     pub fn readersOfThunk(self: *const Reverse, id: ObjectId) []const u32 {
         if (id >= self.thunks) return &.{};
         return self.slotReaders(id);
+    }
+
+    pub fn readerNamesOfThunk(self: *const Reverse, id: ObjectId) ?[]const u32 {
+        if (id >= self.thunks) return null;
+        return self.slotNames(id);
     }
 
     pub fn readerGensOfThunk(self: *const Reverse, id: ObjectId) ?[]const u32 {
@@ -1160,6 +1263,7 @@ pub const Reverse = struct {
             },
             .import => |index| if (index < self.entries) @as(usize, self.thunks) + index else null,
             .input => |index| if (index < self.inputs) @as(usize, self.thunks) + self.entries + index else null,
+            .attr_proj => null,
         };
     }
 
@@ -1184,40 +1288,79 @@ pub const Reverse = struct {
         @memset(offsets, 0);
         self.offsets = offsets;
         const counts: []std.atomic.Value(u32) = @ptrCast(offsets);
+        var has_proj: std.atomic.Value(bool) = .init(false);
 
         const Pass = struct {
             rev: *const Reverse,
             tables: *const Tables,
             counts: []std.atomic.Value(u32),
             live_thunks: ?*const std.DynamicBitSetUnmanaged,
+            has_proj: *std.atomic.Value(bool),
             sources: []u32 = &.{},
+            names: []u32 = &.{},
             gens: []u32 = &.{},
             fn count(ctx: *const @This(), lo: u32, hi: u32) void {
+                var local_proj = false;
                 var id = lo;
                 while (id < hi) : (id += 1) {
                     if (ctx.live_thunks) |lt| if (!lt.isSet(id)) continue;
-                    for (ctx.tables.edgesOf(id)) |edge| if (ctx.rev.targetSlot(ctx.tables, edge, ctx.live_thunks)) |k| {
-                        _ = ctx.counts[k + 1].fetchAdd(1, .monotonic);
-                    };
+                    const edges = ctx.tables.edgesOf(id);
+                    var ei: usize = 0;
+                    while (ei < edges.len) {
+                        if (decodeEdge(edges[ei]) == .attr_proj) {
+                            ei += 1;
+                            continue;
+                        }
+                        const entry = readEdgeAt(edges, ei);
+                        ei = entry.next_index;
+                        if (ctx.rev.targetSlot(ctx.tables, entry.edge, ctx.live_thunks)) |k| {
+                            _ = ctx.counts[k + 1].fetchAdd(1, .monotonic);
+                            if (entry.proj_name != whole_edge_name) local_proj = true;
+                        }
+                    }
                 }
+                if (local_proj) ctx.has_proj.store(true, .monotonic);
             }
             fn fill(ctx: *const @This(), lo: u32, hi: u32) void {
                 var id = lo;
                 while (id < hi) : (id += 1) {
                     if (ctx.live_thunks) |lt| if (!lt.isSet(id)) continue;
-                    for (ctx.tables.edgesOf(id)) |edge| if (ctx.rev.targetSlot(ctx.tables, edge, ctx.live_thunks)) |k| {
-                        const at = ctx.counts[k + 1].fetchSub(1, .monotonic) - 1;
-                        ctx.sources[at] = thunkReaderKey(id);
-                        if (ctx.gens.len != 0) ctx.gens[at] = @intCast(ctx.tables.gens[id] & edge_gen_mask);
-                    };
+                    const edges = ctx.tables.edgesOf(id);
+                    var ei: usize = 0;
+                    while (ei < edges.len) {
+                        if (decodeEdge(edges[ei]) == .attr_proj) {
+                            ei += 1;
+                            continue;
+                        }
+                        const entry = readEdgeAt(edges, ei);
+                        ei = entry.next_index;
+                        if (ctx.rev.targetSlot(ctx.tables, entry.edge, ctx.live_thunks)) |k| {
+                            const at = ctx.counts[k + 1].fetchSub(1, .monotonic) - 1;
+                            ctx.sources[at] = thunkReaderKey(id);
+                            if (ctx.names.len != 0) ctx.names[at] = entry.proj_name;
+                            if (ctx.gens.len != 0) ctx.gens[at] = @intCast(ctx.tables.gens[id] & edge_gen_mask);
+                        }
+                    }
                 }
             }
         };
-        var ctx: Pass = .{ .rev = &self, .tables = tables, .counts = counts, .live_thunks = live_thunks };
+        var ctx: Pass = .{ .rev = &self, .tables = tables, .counts = counts, .live_thunks = live_thunks, .has_proj = &has_proj };
         parallelRanges(thunks, &ctx, Pass.count);
-        for (entry_edges) |edges| for (edges) |edge| if (self.targetSlot(tables, edge, live_thunks)) |k| {
-            offsets[k + 1] += 1;
-        };
+        for (entry_edges) |edges| {
+            var ei: usize = 0;
+            while (ei < edges.len) {
+                if (decodeEdge(edges[ei]) == .attr_proj) {
+                    ei += 1;
+                    continue;
+                }
+                const entry = readEdgeAt(edges, ei);
+                ei = entry.next_index;
+                if (self.targetSlot(tables, entry.edge, live_thunks)) |k| {
+                    offsets[k + 1] += 1;
+                    if (entry.proj_name != whole_edge_name) has_proj.store(true, .monotonic);
+                }
+            }
+        }
         var total: u32 = 0;
         for (offsets) |*o| {
             total += o.*;
@@ -1227,6 +1370,12 @@ pub const Reverse = struct {
         errdefer allocator.free(sources);
         self.sources = sources;
         ctx.sources = sources;
+        if (has_proj.load(.monotonic) and total != 0) {
+            const names = try allocator.alloc(u32, total);
+            self.source_names = names;
+            ctx.names = names;
+        }
+        errdefer if (self.source_names.len != 0) allocator.free(self.source_names);
         if (record_gens) {
             const gens = try allocator.alloc(u32, total);
             self.source_gens = gens;
@@ -1234,11 +1383,23 @@ pub const Reverse = struct {
         }
         // Fill each run from its end, so `offsets[k + 1]` ends at run k's
         // start; then shift into CSR form.
-        for (entry_edges, 0..) |edges, e| for (edges) |edge| if (self.targetSlot(tables, edge, live_thunks)) |k| {
-            offsets[k + 1] -= 1;
-            sources[offsets[k + 1]] = entryReaderKey(@intCast(e));
-            if (self.source_gens.len != 0) self.source_gens[offsets[k + 1]] = 0;
-        };
+        for (entry_edges, 0..) |edges, e| {
+            var ei: usize = 0;
+            while (ei < edges.len) {
+                if (decodeEdge(edges[ei]) == .attr_proj) {
+                    ei += 1;
+                    continue;
+                }
+                const entry = readEdgeAt(edges, ei);
+                ei = entry.next_index;
+                if (self.targetSlot(tables, entry.edge, live_thunks)) |k| {
+                    offsets[k + 1] -= 1;
+                    sources[offsets[k + 1]] = entryReaderKey(@intCast(e));
+                    if (self.source_names.len != 0) self.source_names[offsets[k + 1]] = entry.proj_name;
+                    if (self.source_gens.len != 0) self.source_gens[offsets[k + 1]] = 0;
+                }
+            }
+        }
         parallelRanges(thunks, &ctx, Pass.fill);
         var i: usize = 0;
         while (i < keys) : (i += 1) offsets[i] = offsets[i + 1];
@@ -1250,6 +1411,7 @@ pub const Reverse = struct {
         if (!self.borrowed) {
             if (self.offsets.len != 0) allocator.free(self.offsets);
             if (self.sources.len != 0) allocator.free(self.sources);
+            if (self.source_names.len != 0) allocator.free(self.source_names);
         }
         if (self.source_gens.len != 0) allocator.free(self.source_gens);
         self.* = .{};
@@ -1482,6 +1644,28 @@ test "edges round-trip their encoding" {
     try std.testing.expectEqual(@as(u32, 7), t.thunk.gen);
     try std.testing.expectEqual(@as(u32, 9), decodeEdge(inputEdge(9)).input);
     try std.testing.expectEqual(@as(u32, 3), decodeEdge(importEdge(3)).import);
+    try std.testing.expectEqual(@as(types.InternId, 42), decodeEdge(attrProjEdge(42)).attr_proj);
+
+    // dedupConsecutive must deduplicate identical (edge, proj) units without
+    // collapsing a whole-value edge followed by a projected edge on the same thunk.
+    var buf = [_]Edge{
+        thunkEdge(5, 0),
+        thunkEdge(5, 0),
+        attrProjEdge(10),
+        thunkEdge(5, 0),
+        attrProjEdge(10),
+        thunkEdge(5, 0),
+        attrProjEdge(11),
+    };
+    const kept = dedupConsecutive(&buf);
+    try std.testing.expectEqual(@as(usize, 5), kept.len);
+    const e0 = readEdgeAt(kept, 0);
+    try std.testing.expectEqual(whole_edge_name, e0.proj_name);
+    const e1 = readEdgeAt(kept, e0.next_index);
+    try std.testing.expectEqual(@as(types.InternId, 10), e1.proj_name);
+    const e2 = readEdgeAt(kept, e1.next_index);
+    try std.testing.expectEqual(@as(types.InternId, 11), e2.proj_name);
+    try std.testing.expectEqual(kept.len, e2.next_index);
 }
 
 test "tables start zeroed" {

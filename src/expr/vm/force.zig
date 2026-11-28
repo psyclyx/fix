@@ -329,7 +329,8 @@ pub fn verifySuspect(self: *VM, thunk_id: types.ObjectId) !bool {
 /// Cold half of the resolved fast path: charge the outcome's footprint
 /// (incremental evaluation) and commit or propagate its effect group.
 noinline fn observeOutcomeFlags(self: *VM, thunk_id: types.ObjectId, raw_state: u64, demand: bool) !void {
-    if (raw_state & future_mod.flag_footprint != 0) incObserve(self, thunk_id);
+    if (raw_state & future_mod.flag_footprint != 0)
+        incObserveResult(self, thunk_id, self.heap.getThunkAssumeValid(thunk_id).payload.result);
     if (raw_state & future_mod.flag_has_effects != 0)
         try observeEffectGroup(self, self.heap.effect_groups.of(thunk_id), demand);
 }
@@ -726,6 +727,34 @@ pub inline fn incObserve(self: *VM, thunk_id: types.ObjectId) void {
     self.heap.incRecord(incremental_rt.thunkEdge(thunk_id, inc.gens[thunk_id]));
 }
 
+inline fn incNoteLastForcedAttrs(self: *VM, attrs_id: types.ObjectId, thunk_id: types.ObjectId, edge_pos: usize) void {
+    if (self.frames_len == 0) return;
+    const f = &self.frames[self.frames_len - 1];
+    self.heap.incNaming().last_forced_attrs = .{
+        .attrs_id = attrs_id,
+        .thunk_id = thunk_id,
+        .edge_pos = @intCast(edge_pos),
+        .frame_depth = @intCast(self.frames_len),
+        .call_depth = f.call_depth,
+        .chunk_id = f.chunk_id,
+        .native_depth = self.native_depth,
+    };
+}
+
+/// Like `incObserve`, also noting when the observed thunk resolved directly to
+/// an attrset so an immediately-following `hasAttr`/`or`/`getAttr` op can
+/// refine the recorded edge into a key-projected dependency.
+inline fn incObserveResult(self: *VM, thunk_id: types.ObjectId, result: Value) void {
+    const inc = self.incremental orelse return;
+    const fp = inc.footprint(thunk_id);
+    if (fp == 0) return;
+    self.heap.incAcc().* |= fp;
+    const edges = self.heap.incEdges();
+    const edge_pos = edges.items.len;
+    edges.append(self.heap.allocator, incremental_rt.thunkEdge(thunk_id, inc.gens[thunk_id])) catch @panic("incremental: dependency buffer exhausted");
+    if (result.isAttrs()) incNoteLastForcedAttrs(self, result.asObjectId(), thunk_id, edge_pos);
+}
+
 const incremental_rt = @import("runtime").incremental;
 
 /// One claimed thunk body's footprint scope. The accumulator lives in the
@@ -783,14 +812,17 @@ const IncFrame = struct {
     /// Pop this body's edges and charge the enclosing computation with
     /// having read this thunk (only an outcome that read a mutable input can
     /// change, so only then is the edge worth keeping).
-    inline fn leave(frame: IncFrame) void {
+    inline fn leave(frame: IncFrame, self: *VM, result: ?Value) void {
         frame.naming.* = frame.outer_naming;
+        frame.naming.last_forced_attrs.attrs_id = std.math.maxInt(ObjectId);
         const own = frame.acc.* | frame.birth;
         frame.acc.* = own | frame.outer;
         frame.edges.items.len = frame.edges_start;
         if (own != 0) {
+            const edge_pos = frame.edges.items.len;
             const edge = incremental_rt.thunkEdge(frame.thunk_id, frame.inc.gens[frame.thunk_id]);
             frame.edges.append(frame.allocator, edge) catch @panic("incremental: dependency buffer exhausted");
+            if (result) |r| if (r.isAttrs()) incNoteLastForcedAttrs(self, r.asObjectId(), frame.thunk_id, edge_pos);
         }
     }
 };
@@ -840,7 +872,7 @@ pub fn forceThunkImpl(self: *VM, thunk_val: Value, demand: bool) anyerror!Value 
             .already_resolved => |v| {
                 if (self.incremental) |inc| {
                     if (inc.isSuspect(thunk_id)) if (try verifySuspect(self, thunk_id)) continue;
-                    incObserve(self, thunk_id);
+                    incObserveResult(self, thunk_id, v);
                 }
                 if (thunk.hasEffects()) try observeEffectGroup(self, self.heap.effect_groups.of(thunk_id), real_demand);
                 if (real_demand) {
@@ -958,8 +990,8 @@ fn forceClaimedThunkAs(comptime tracked: bool, self: *VM, thunk: *Thunk, thunk_i
 
     // Incremental evaluation: this body accumulates its own footprint, which
     // the forcer inherits.
-    const inc_frame: ?IncFrame = if (tracked) IncFrame.enter(self, thunk, thunk_id) else null;
-    defer if (tracked) if (inc_frame) |frame| frame.leave();
+    var inc_frame: ?IncFrame = if (tracked) IncFrame.enter(self, thunk, thunk_id) else null;
+    defer if (tracked) if (inc_frame) |frame| frame.leave(self, null);
 
     const effect_checkpoint = self.effect_journal.items.len;
     const effect_epoch = self.effect_epoch;
@@ -1060,6 +1092,10 @@ fn forceClaimedThunkAs(comptime tracked: bool, self: *VM, thunk: *Thunk, thunk_i
     }
     recordResolve(self, thunk_id, whnf);
     trace_log.forceExit(self.vm_trace, self.workerId(), thunk_id, true);
+    if (tracked) if (inc_frame) |frame| {
+        frame.leave(self, whnf);
+        inc_frame = null;
+    };
     return whnf;
 }
 

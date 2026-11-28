@@ -53,6 +53,9 @@ pub const Stats = struct {
     green: u64 = 0,
     recomputed: u64 = 0,
     cut_off: u64 = 0,
+    /// Key-projected attrset edges whose projected attribute stayed equal when
+    /// the enclosing attrset changed on another key (skipped invalidation).
+    attr_cut_off: u64 = 0,
     /// Equality checks run, value pairs they visited, and checks that ran
     /// out of budget (answered "differs").
     compared: u64 = 0,
@@ -74,6 +77,13 @@ pub const Pass = struct {
     engine: *Engine,
     /// Thunk slots whose value changed in this revision.
     changed: std.DynamicBitSetUnmanaged = .{},
+    /// Thunk slots whose value changed more than once in this pass (e.g.
+    /// fixpoint iterations): pull verification treats them conservatively as
+    /// whole-value changed rather than consulting `unchanged_proj`.
+    multi_changed: std.DynamicBitSetUnmanaged = .{},
+    /// `(thunk_id << 32) | name_id` pairs proven unchanged on `thunk_id`'s
+    /// first attrset-to-attrset change in this pass (used by pull `scan`).
+    unchanged_proj: std.AutoHashMapUnmanaged(u64, void) = .empty,
     stats: Stats = .{},
     /// `same`'s worklist (parallel slices still to compare), reused.
     work: std.ArrayListUnmanaged(Work) = .empty,
@@ -161,6 +171,8 @@ pub const Pass = struct {
     pub fn deinit(self: *Pass) void {
         const allocator = self.engine.allocator;
         self.changed.deinit(allocator);
+        self.multi_changed.deinit(allocator);
+        self.unchanged_proj.deinit(allocator);
         self.work.deinit(allocator);
         self.assumed.deinit(allocator);
         self.proven.deinit(allocator);
@@ -528,7 +540,7 @@ pub const Pass = struct {
                 for (edges[lo..hi]) |edge| switch (inc_rt.decodeEdge(edge)) {
                     .thunk => |dep| if (!want_entry and dep.id == want_id) return false,
                     .import => |eidx| if (want_entry and eidx == want_id) return false,
-                    .input => {},
+                    .input, .attr_proj => {},
                 };
             }
             return true;
@@ -558,6 +570,131 @@ pub const Pass = struct {
         if (!self.engine.heap.incremental.?.base_reverse_valid) return;
         try self.raiseReaders(key, self.levelOfKey(key));
         try self.enqueueReadersOfKey(key);
+    }
+
+    fn projCacheKey(id: types.ObjectId, name_id: types.InternId) u64 {
+        return (@as(u64, id) << 32) | name_id;
+    }
+
+    /// Thunk `id` changed from attrset `old` to attrset `new`: enqueue all
+    /// whole-value readers and only those key-projected readers whose projected
+    /// attribute actually changed (added, removed, or value differs under
+    /// `sameProjectedValue`). Readers cut off on unchanged keys keep their
+    /// previous state, so any newly acquired footprint bits on `id` are widened
+    /// onto its readers and levels stay strictly ordered.
+    fn pushReadersProjected(
+        self: *Pass,
+        id: types.ObjectId,
+        old: Value,
+        new: Value,
+        added_fp: inc_rt.Footprint,
+        record_unchanged: bool,
+    ) !void {
+        const inc = self.engine.heap.incremental.?;
+        if (!inc.base_reverse_valid) return;
+        const base = inc.base_reverse.readersOfThunk(id);
+        const base_names = inc.base_reverse.readerNamesOfThunk(id);
+        const base_gens = inc.base_reverse.readerGensOfThunk(id);
+        const delta = inc.deltaReadersOfKey(id);
+
+        var has_proj = base_names != null;
+        if (!has_proj) {
+            for (delta) |r| if (r.proj_name != inc_rt.whole_edge_name) {
+                has_proj = true;
+                break;
+            };
+        }
+        if (!has_proj) {
+            try self.pushReaders(id);
+            return;
+        }
+
+        try self.raiseReaders(id, inc.levels[id]);
+
+        var key_changed: std.AutoHashMapUnmanaged(types.InternId, bool) = .empty;
+        defer key_changed.deinit(self.engine.allocator);
+        var any_cut_off = false;
+
+        for (base, 0..) |reader, idx| {
+            if (inc.isBaseReaderStale(reader)) continue;
+            const proj = if (base_names) |names| names[idx] else inc_rt.whole_edge_name;
+            const gen = if (base_gens) |gens| gens[idx] else 0;
+            if (proj == inc_rt.whole_edge_name) {
+                if (!self.shouldSkipActiveReader(reader, id)) try self.enqueue(reader, gen);
+            } else {
+                const changed = try self.isProjectedKeyChanged(&key_changed, id, old, new, proj, record_unchanged);
+                if (!changed) {
+                    any_cut_off = true;
+                    self.stats.attr_cut_off += 1;
+                } else if (!self.shouldSkipActiveReader(reader, id)) {
+                    try self.enqueue(reader, gen);
+                }
+            }
+        }
+        for (delta) |reader| {
+            if (reader.proj_name == inc_rt.whole_edge_name) {
+                if (!self.shouldSkipActiveReader(reader.id, id)) try self.enqueue(reader.id, reader.gen);
+            } else {
+                const changed = try self.isProjectedKeyChanged(&key_changed, id, old, new, reader.proj_name, record_unchanged);
+                if (!changed) {
+                    any_cut_off = true;
+                    self.stats.attr_cut_off += 1;
+                } else if (!self.shouldSkipActiveReader(reader.id, id)) {
+                    try self.enqueue(reader.id, reader.gen);
+                }
+            }
+        }
+
+        if (any_cut_off and added_fp != 0) {
+            try self.widenFootprints(id, added_fp);
+        }
+    }
+
+    fn isProjectedKeyChanged(
+        self: *Pass,
+        cache: *std.AutoHashMapUnmanaged(types.InternId, bool),
+        id: types.ObjectId,
+        old: Value,
+        new: Value,
+        name_id: types.InternId,
+        record_unchanged: bool,
+    ) !bool {
+        const gop = try cache.getOrPut(self.engine.allocator, name_id);
+        if (gop.found_existing) return gop.value_ptr.*;
+        const heap = &self.engine.heap;
+        const old_opt = heap.getAttrValueOpt(old.asObjectId(), name_id) catch {
+            gop.value_ptr.* = true;
+            return true;
+        };
+        const new_opt = heap.getAttrValueOpt(new.asObjectId(), name_id) catch {
+            gop.value_ptr.* = true;
+            return true;
+        };
+        const unchanged = self.sameProjectedOpt(old_opt, new_opt);
+        const changed = !unchanged;
+        gop.value_ptr.* = changed;
+        if (unchanged and record_unchanged) {
+            try self.unchanged_proj.put(self.engine.allocator, projCacheKey(id, name_id), {});
+        }
+        return changed;
+    }
+
+    fn sameProjectedOpt(self: *Pass, old_opt: ?Value, new_opt: ?Value) bool {
+        const ov = old_opt orelse return new_opt == null;
+        const nv = new_opt orelse return false;
+        return self.sameProjectedValue(ov, nv);
+    }
+
+    fn sameProjectedValue(self: *Pass, ov: Value, nv: Value) bool {
+        if (ov.bits == nv.bits) {
+            if (ov.isThunk()) {
+                const tid = ov.asObjectId();
+                const inc = self.engine.heap.incremental.?;
+                if (inc.footprints[tid] == 0 and (inc.isUpdated(tid) or self.isChanged(tid))) return false;
+            }
+            return true;
+        }
+        return self.sameWithMode(ov, nv, false);
     }
 
     fn drainUpdated(self: *Pass) !void {
@@ -636,13 +773,14 @@ pub const Pass = struct {
         self.keepUnreached();
         const t2 = if (inc_prof) clock_mod.monotonicNs() else 0;
         if (inc_prof) {
-            std.debug.print("inc-prof propagate: loop={d:.1}ms keepUnreached={d:.1}ms pops={d}(nested={d}) rec={d} cut={d} pulled={d} broken={} cmp={d} pairs={d} exh={d} upd={d} reused={d}\n", .{
+            std.debug.print("inc-prof propagate: loop={d:.1}ms keepUnreached={d:.1}ms pops={d}(nested={d}) rec={d} cut={d} attr_cut={d} pulled={d} broken={} cmp={d} pairs={d} exh={d} upd={d} reused={d}\n", .{
                 @as(f64, @floatFromInt(t1 - t0)) / 1e6,
                 @as(f64, @floatFromInt(t2 - t1)) / 1e6,
                 pops,
                 self.nested_pops,
                 self.stats.recomputed,
                 self.stats.cut_off,
+                self.stats.attr_cut_off,
                 self.stats.pulled,
                 self.level_order_broken,
                 self.stats.compared,
@@ -847,6 +985,10 @@ pub const Pass = struct {
     }
 
     fn markChanged(self: *Pass, id: types.ObjectId) !void {
+        if (self.isChanged(id)) {
+            try markIn(self.engine.allocator, &self.multi_changed, id);
+            return;
+        }
         if (id >= self.changed.bit_length) try self.changed.resize(self.engine.allocator, @max(id + 1, self.changed.bit_length * 2), false);
         self.changed.set(id);
     }
@@ -1019,28 +1161,32 @@ pub const Pass = struct {
                 .entry => {},
             }
             if (frame.cursor == frame.end) return false;
-            const edge = self.edge_buf.items[frame.cursor];
-            switch (inc_rt.decodeEdge(edge)) {
+            if (inc_rt.decodeEdge(self.edge_buf.items[frame.cursor]) == .attr_proj) {
+                self.frames.items[index].cursor += 1;
+                continue;
+            }
+            const entry = inc_rt.readEdgeAt(self.edge_buf.items[0..frame.end], frame.cursor);
+            switch (inc_rt.decodeEdge(entry.edge)) {
                 .input => |input| if (inputs.changedNow(input)) return true,
                 .import => |import_index| {
-                    const entry = imports.entryAt(import_index) orelse return true;
-                    if (entry.suspect and self.propagating and !self.level_order_broken and entry.index < self.pass_entries) {
+                    const imp_entry = imports.entryAt(import_index) orelse return true;
+                    if (imp_entry.suspect and self.propagating and !self.level_order_broken and imp_entry.index < self.pass_entries) {
                         try self.drainUpdated();
-                        const ekey = inc_rt.entryReaderKey(entry.index);
+                        const ekey = inc_rt.entryReaderKey(imp_entry.index);
                         if (!self.isQueued(ekey)) try self.drainBeforeClean(vm, self.levelOfKey(ekey));
                     }
-                    if (entry.suspect and self.cleanEntryByLevel(entry)) {
-                        entry.suspect = false;
+                    if (imp_entry.suspect and self.cleanEntryByLevel(imp_entry)) {
+                        imp_entry.suspect = false;
                         self.stats.green += 1;
                         self.settledOne();
                     }
-                    if (entry.suspect) {
+                    if (imp_entry.suspect) {
                         // In progress further down: can't vouch for it.
-                        if (!try self.claimEntry(entry)) return true;
-                        try self.pushFrame(.{ .entry = entry });
+                        if (!try self.claimEntry(imp_entry)) return true;
+                        try self.pushFrame(.{ .entry = imp_entry });
                         return null;
                     }
-                    if (entry.changed) return true;
+                    if (imp_entry.changed) return true;
                 },
                 .thunk => |dep| {
                     // A collected dependency (slot recycled) can't be checked.
@@ -1069,10 +1215,19 @@ pub const Pass = struct {
                         try self.pushFrame(.{ .thunk = .{ .id = dep.id, .gen = dep.gen } });
                         return null;
                     }
-                    if (self.isChanged(dep.id)) return true;
+                    if (self.isChanged(dep.id)) {
+                        if (entry.proj_name == inc_rt.whole_edge_name or
+                            isIn(&self.multi_changed, dep.id) or
+                            !self.unchanged_proj.contains(projCacheKey(dep.id, entry.proj_name)))
+                        {
+                            return true;
+                        }
+                        self.stats.attr_cut_off += 1;
+                    }
                 },
+                .attr_proj => {},
             }
-            self.frames.items[index].cursor += 1;
+            self.frames.items[index].cursor = @intCast(entry.next_index);
         }
     }
 
@@ -1125,7 +1280,7 @@ pub const Pass = struct {
             .import => |index| if (self.engine.sources.imports.entryAt(index)) |entry| {
                 fp |= entry.footprint;
             },
-            .input => {},
+            .input, .attr_proj => {},
         };
         return fp;
     }
@@ -1220,8 +1375,13 @@ pub const Pass = struct {
             try self.raiseReaders(id, inc.levels[id]);
             return;
         }
+        const was_changed_before = self.isChanged(id);
         try self.markChanged(id);
-        try self.pushReaders(id);
+        if (was_resolved and old.isAttrs() and new.isAttrs()) {
+            try self.pushReadersProjected(id, old, new, inc.footprints[id] & ~old_fp, !was_changed_before);
+        } else {
+            try self.pushReaders(id);
+        }
     }
 
     /// Re-import red entry `entry`, keeping the old value when equal.
@@ -1300,6 +1460,10 @@ pub const Pass = struct {
     /// visited pair equal, and those proofs are reused for the rest of the
     /// pass. Past `budget` pairs the answer is a conservative "differs".
     fn same(self: *Pass, a: Value, b: Value) bool {
+        return self.sameWithMode(a, b, true);
+    }
+
+    fn sameWithMode(self: *Pass, a: Value, b: Value, allow_distinct_thunks: bool) bool {
         if (a.bits == b.bits) return true;
         const allocator = self.engine.allocator;
         self.stats.compared += 1;
@@ -1314,15 +1478,15 @@ pub const Pass = struct {
             self.proven_epoch = collections;
             self.proven_updates = updates;
         }
-        const equal = self.sameWork(a, b) catch false;
-        if (equal) {
+        const equal = self.sameWork(a, b, allow_distinct_thunks) catch false;
+        if (equal and allow_distinct_thunks) {
             var it = self.assumed.keyIterator();
             while (it.next()) |key| self.proven.put(allocator, key.*, {}) catch break;
         }
         return equal;
     }
 
-    fn sameWork(self: *Pass, a: Value, b: Value) !bool {
+    fn sameWork(self: *Pass, a: Value, b: Value, allow_distinct_thunks: bool) !bool {
         const allocator = self.engine.allocator;
         try self.work.append(allocator, .{ .a = (&a)[0..1], .b = (&b)[0..1] });
         var budget: u32 = 1 << 12;
@@ -1336,9 +1500,16 @@ pub const Pass = struct {
             const y = top.b[0];
             top.a = top.a[1..];
             top.b = top.b[1..];
-            if (x.bits == y.bits) continue;
+            if (x.bits == y.bits) {
+                if (!allow_distinct_thunks and x.isThunk()) {
+                    const tid = x.asObjectId();
+                    const inc = self.engine.heap.incremental.?;
+                    if (inc.footprints[tid] == 0 and (inc.isUpdated(tid) or self.isChanged(tid))) return false;
+                }
+                continue;
+            }
             const key: [2]u64 = .{ x.bits, y.bits };
-            if (self.proven.contains(key)) continue;
+            if (allow_distinct_thunks and self.proven.contains(key)) continue;
             const seen = try self.assumed.getOrPut(allocator, key);
             if (seen.found_existing) continue;
             if (budget == 0) {
@@ -1347,7 +1518,7 @@ pub const Pass = struct {
             }
             budget -= 1;
             self.stats.pairs += 1;
-            if (!try self.samePair(x, y)) return false;
+            if (!try self.samePair(x, y, allow_distinct_thunks)) return false;
         }
         return true;
     }
@@ -1363,7 +1534,7 @@ pub const Pass = struct {
         while (cur.isThunk() and hops < 64) : (hops += 1) {
             const t = &heap.rawObject(cur.asObjectId()).thunk;
             if (t.future.stateField(.acquire) != .resolved) return cur;
-            if (t.hasFootprint()) return cur;
+            if (t.hasFootprint() or t.hasEffects()) return cur;
             cur = t.payload.result;
         }
         return cur;
@@ -1382,11 +1553,18 @@ pub const Pass = struct {
 
     /// Compare one pair's top level; queue its children. False on a
     /// definite difference.
-    fn samePair(self: *Pass, a_in: Value, b_in: Value) !bool {
+    fn samePair(self: *Pass, a_in: Value, b_in: Value, allow_distinct_thunks: bool) !bool {
         const heap = &self.engine.heap;
         const a = settled(heap, a_in);
         const b = settled(heap, b_in);
-        if (a.bits == b.bits) return true;
+        if (a.bits == b.bits) {
+            if (!allow_distinct_thunks and a.isThunk()) {
+                const tid = a.asObjectId();
+                const inc = heap.incremental.?;
+                if (inc.footprints[tid] == 0 and (inc.isUpdated(tid) or self.isChanged(tid))) return false;
+            }
+            return true;
+        }
         if (a.kind() != b.kind()) return false;
         if (!isObject(a) or !isObject(b)) return false;
         const oa = heap.rawObject(a.asObjectId());
@@ -1410,7 +1588,7 @@ pub const Pass = struct {
                 const sb = heap.getHeapString(b.asObjectId()) catch break :blk false;
                 break :blk std.mem.eql(u8, sa, sb);
             },
-            .thunk => if (tb == .thunk) self.sameThunks(a.asObjectId(), &oa.thunk, b.asObjectId(), &ob.thunk) else false,
+            .thunk => if (tb == .thunk and allow_distinct_thunks) self.sameThunks(a.asObjectId(), &oa.thunk, b.asObjectId(), &ob.thunk) else false,
         };
     }
 
