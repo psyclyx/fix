@@ -28,16 +28,22 @@ pub fn builtinCatAttrs(self: *VM, name_arg: Value, list_arg: Value) !Value {
     defer values.deinit(self.allocator);
 
     const list_id = list.asObjectId();
-    const n = try self.heap.getListLen(list_id);
+    const items = try self.heap.getList(list_id);
+    // Demand-only fan-out: module-system `catAttrs "unmatchedDefns"` walks
+    // large attrValues lists on the critical path, while speculative helpers
+    // stay serial to avoid cascading into undemanded subtrees.
+    if (!self.speculation.active) vm_force.forceListAccelerate(self, list_id, items);
+    const maybe_name_id: ?InternId = vm_strings.selectNameId(self, name) catch |err| switch (err) {
+        error.MissingAttribute => null,
+        else => return err,
+    };
+    const n = items.len;
     var i: usize = 0;
     while (i < n) : (i += 1) {
         const item = try self.heap.getListItem(list_id, i);
         const attrs = try vm_force.forceValue(self, item);
         if (!attrs.isAttrs()) return error.TypeError;
-        const name_id = vm_strings.selectNameId(self, name) catch |err| switch (err) {
-            error.MissingAttribute => continue,
-            else => return err,
-        };
+        const name_id = maybe_name_id orelse continue;
         const value = self.heap.getAttrValue(attrs.asObjectId(), name_id) catch |err| switch (err) {
             error.MissingAttribute => continue,
             else => return err,
@@ -279,9 +285,14 @@ pub fn builtinRemoveAttrs(self: *VM, attrs_arg: Value, names_arg: Value) !Value 
     defer entries.deinit(self.allocator);
 
     // Resolve names into a prefix cache at most once. Stop extending the
-    // prefix after a match so unused later names remain lazy.
+    // prefix after a match so unused later names remain lazy. Switch from
+    // linear scan to an O(1) hash set once the resolved prefix grows past
+    // `linear_limit` so large module-system removals stay O(N + M).
+    const linear_limit = 16;
     var resolved: std.ArrayListUnmanaged(InternId) = .empty;
     defer resolved.deinit(self.allocator);
+    var resolved_set: std.AutoHashMapUnmanaged(InternId, void) = .empty;
+    defer resolved_set.deinit(self.allocator);
 
     const attrs_id = attrs.asObjectId();
     const names_id = names.asObjectId();
@@ -290,8 +301,12 @@ pub fn builtinRemoveAttrs(self: *VM, attrs_arg: Value, names_arg: Value) !Value 
     var i: usize = 0;
     outer: while (i < n) : (i += 1) {
         const entry_name = (try self.heap.materializeAttrs(attrs_id)).names[i];
-        for (resolved.items) |name_id| {
-            if (name_id == entry_name) continue :outer;
+        if (resolved_set.count() > 0) {
+            if (resolved_set.contains(entry_name)) continue :outer;
+        } else {
+            for (resolved.items) |name_id| {
+                if (name_id == entry_name) continue :outer;
+            }
         }
         while (resolved.items.len < names_len) {
             const item = try self.heap.getListItem(names_id, resolved.items.len);
@@ -302,6 +317,12 @@ pub fn builtinRemoveAttrs(self: *VM, attrs_arg: Value, names_arg: Value) !Value 
             // with the list without interning the miss.
             const name_id = (try vm_strings.lookupNameId(self, value)) orelse std.math.maxInt(InternId);
             try resolved.append(self.allocator, name_id);
+            if (resolved_set.count() > 0) {
+                try resolved_set.put(self.allocator, name_id, {});
+            } else if (resolved.items.len == linear_limit) {
+                try resolved_set.ensureTotalCapacity(self.allocator, @intCast(@min(names_len, 1024)));
+                for (resolved.items) |prev_id| resolved_set.putAssumeCapacity(prev_id, {});
+            }
             if (name_id == entry_name) continue :outer;
         }
         const src = try self.heap.materializeAttrs(attrs_id);
