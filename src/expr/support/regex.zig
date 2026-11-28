@@ -1,8 +1,27 @@
-//! Small POSIX-ERE-style matcher for Nix regex builtins.
+//! Compiled POSIX-ERE automata matcher for Nix regex builtins (`builtins.match`, `builtins.split`).
+//!
+//! Architecture:
+//! 1. `regex/parser.zig`: POSIX ERE parser preserving Nix bracket/interval/error semantics.
+//! 2. `regex/nfa.zig`: Flat immutable Thompson/Pike NFA instruction array (`[]const Inst`)
+//!    with AST depth annotations, byte equivalence classes, literal prefix, and empty-match flags.
+//! 3. `regex/dfa.zig`: Immutable bounded DFAs (`FullDfa` and unanchored `SearchDfa`, capped at
+//!    256 states / 16 Ki entries) built once at `Pattern.compile` time for zero-allocation O(n)
+//!    matching and fast rejection.
+//! 4. `regex/pike_vm.zig`: Linear-time POSIX leftmost-longest Pike VM (Okui-Suzuki AST-depth
+//!    precedence tracking) for exact submatch capture extraction and DFA-budget fallback, plus
+//!    a linear-time unanchored Leftmost-Start NFA.
+//!
+//! All compiled structures inside `Pattern` are strictly immutable after `Pattern.compile`,
+//! allowing lock-free concurrent sharing across evaluator worker threads via `PatternCache`.
 
 const std = @import("std");
 const arena = @import("base").arena;
 const SpinMutex = @import("base").sync.SpinMutex;
+
+const parser = @import("regex/parser.zig");
+const nfa = @import("regex/nfa.zig");
+const dfa = @import("regex/dfa.zig");
+const pike_vm = @import("regex/pike_vm.zig");
 
 pub const Match = struct {
     start: usize,
@@ -10,28 +29,41 @@ pub const Match = struct {
     captures: []?[]const u8,
 
     pub fn deinit(self: Match, allocator: std.mem.Allocator) void {
-        allocator.free(self.captures);
+        if (self.captures.len > 0) allocator.free(self.captures);
     }
 };
 
 pub const Pattern = struct {
     arena: arena.ArenaAllocator,
-    root: *Node,
+    compiled: nfa.CompiledNfa,
+    full_dfa: ?dfa.FullDfa,
+    search_dfa: ?dfa.SearchDfa,
+    onepass_dfa: ?dfa.OnePassDfa,
     capture_count: usize,
 
     pub fn compile(allocator: std.mem.Allocator, source: []const u8) !Pattern {
         var pattern_arena = arena.ArenaAllocator.init(allocator);
         errdefer pattern_arena.deinit();
 
-        var parser = Parser{
-            .source = source,
-            .allocator = pattern_arena.allocator(),
-        };
-        const root = try parser.parse();
+        // Parse AST and build DFA subset tables in a temporary scratch arena so
+        // the cached `Pattern` retains only compact, flat, immutable automata tables.
+        var compile_scratch = arena.ArenaAllocator.init(allocator);
+        defer compile_scratch.deinit();
+        const scratch = compile_scratch.allocator();
+
+        const parsed = try parser.parse(scratch, source);
+        const compiled = try nfa.compile(pattern_arena.allocator(), scratch, parsed.root, parsed.capture_count);
+        const full_dfa = try dfa.buildFull(pattern_arena.allocator(), scratch, &compiled);
+        const search_dfa = try dfa.buildSearch(pattern_arena.allocator(), scratch, &compiled);
+        const onepass_dfa = try dfa.buildOnePass(pattern_arena.allocator(), scratch, &compiled);
+
         return .{
             .arena = pattern_arena,
-            .root = root,
-            .capture_count = parser.capture_count,
+            .compiled = compiled,
+            .full_dfa = full_dfa,
+            .search_dfa = search_dfa,
+            .onepass_dfa = onepass_dfa,
+            .capture_count = parsed.capture_count,
         };
     }
 
@@ -40,490 +72,162 @@ pub const Pattern = struct {
     }
 
     pub fn matchFull(self: *const Pattern, allocator: std.mem.Allocator, text: []const u8) !?Match {
-        return self.matchAt(allocator, text, 0, true);
+        if (self.compiled.literal_prefix.len > 0 and !std.mem.startsWith(u8, text, self.compiled.literal_prefix)) {
+            return null;
+        }
+
+        // Single-pass zero-scratch DFA + capture extraction when pattern is strictly one-pass.
+        if (self.onepass_dfa) |*op| {
+            var stack_slots: [32]usize = undefined;
+            const slots = stack_slots[0 .. self.capture_count * 2];
+            if (!op.matchSpan(&self.compiled, text, 0, text.len, slots)) return null;
+            return try self.materializeMatch(allocator, text, 0, text.len, slots);
+        }
+
+        if (self.full_dfa) |*fd| {
+            if (!fd.matchesFull(&self.compiled, text)) return null;
+            if (self.capture_count == 0) {
+                return .{
+                    .start = 0,
+                    .end = text.len,
+                    .captures = &.{},
+                };
+            }
+            return try self.extractCapturesMatch(allocator, text, 0, text.len);
+        }
+
+        // Pattern exceeded DFA state budget: run linear-time POSIX Pike VM directly.
+        if (self.capture_count == 0) {
+            var empty_slots: [0]usize = .{};
+            if (!try pike_vm.matchSpanCaptures(allocator, &self.compiled, text, 0, text.len, &empty_slots)) {
+                return null;
+            }
+            return .{
+                .start = 0,
+                .end = text.len,
+                .captures = &.{},
+            };
+        }
+        return try self.extractCapturesMatch(allocator, text, 0, text.len);
     }
 
     pub fn find(self: *const Pattern, allocator: std.mem.Allocator, text: []const u8, start: usize) !?Match {
-        var index = start;
-        while (index <= text.len) : (index += 1) {
-            if (try self.matchAt(allocator, text, index, false)) |result| return result;
+        if (start > text.len) return null;
+
+        const span = (try self.findSpan(allocator, text, start)) orelse return null;
+        if (self.capture_count == 0) {
+            return .{
+                .start = span.start,
+                .end = span.end,
+                .captures = &.{},
+            };
         }
-        return null;
+        return try self.extractCapturesMatch(allocator, text, span.start, span.end);
     }
 
-    fn matchAt(self: *const Pattern, allocator: std.mem.Allocator, text: []const u8, start: usize, require_end: bool) !?Match {
-        var scratch_arena = arena.ArenaAllocator.init(allocator);
-        defer scratch_arena.deinit();
-        const scratch = scratch_arena.allocator();
+    fn findSpan(self: *const Pattern, allocator: std.mem.Allocator, text: []const u8, start: usize) !?pike_vm.Span {
+        if (self.full_dfa) |*fd| {
+            // Case 1: Pattern can only match starting at byte 0 (`^...`).
+            if (self.compiled.must_start_at_zero) {
+                if (start > 0) return null;
+                const end = fd.longestMatchAt(&self.compiled, text, 0) orelse return null;
+                return .{ .start = 0, .end = end };
+            }
 
-        const captures = try scratch.alloc(CaptureRange, self.capture_count);
-        @memset(captures, .{});
+            // Case 2: Pattern matches empty at any mid position (`a*`, `.*`, `(a|b)?`).
+            // The leftmost match always begins right at `start`.
+            if (self.compiled.matchesEmpty(false, false)) {
+                const end = fd.longestMatchAt(&self.compiled, text, start) orelse return null;
+                return .{ .start = start, .end = end };
+            }
 
-        var states: std.ArrayListUnmanaged(State) = .empty;
-        defer states.deinit(scratch);
+            // Case 3: General unanchored search.
+            var search_pos = start;
+            if (search_pos == 0 and (self.compiled.has_start_anchor or self.compiled.matchesEmpty(true, text.len == 0))) {
+                if (fd.longestMatchAt(&self.compiled, text, 0)) |end| {
+                    return .{ .start = 0, .end = end };
+                }
+                if (text.len == 0) return null;
+                search_pos = 1;
+            }
 
-        var ctx = MatchContext{
-            .text = text,
-            .scratch = scratch,
-        };
-        try ctx.matchNode(self.root, .{ .pos = start, .captures = captures }, &states);
-
-        var best: ?State = null;
-        for (states.items) |state| {
-            if (require_end and state.pos != text.len) continue;
-            if (best == null or state.pos >= best.?.pos) best = state;
+            if (self.search_dfa) |*sd| {
+                if (sd.scan(&self.compiled, text, search_pos)) |hit| {
+                    // Common case: the leftmost match starts at `hit.earliest_start`.
+                    if (fd.longestMatchAt(&self.compiled, text, hit.earliest_start)) |end| {
+                        return .{ .start = hit.earliest_start, .end = end };
+                    }
+                    // Rare case (e.g. `a+b|c` on `"aaac"` where `a+b` started early and died):
+                    // resolve exact leftmost-longest span in O(|NFA| * n) without quadratic rescanning.
+                    if (try pike_vm.findSpan(allocator, &self.compiled, text, hit.earliest_start + 1)) |s| {
+                        return s;
+                    }
+                }
+                // Check zero-length end-anchored match (`$`) at `pos == text.len`.
+                if (self.compiled.matchesEmpty(text.len == 0, true)) {
+                    return .{ .start = text.len, .end = text.len };
+                }
+                return null;
+            }
         }
-        const chosen = best orelse return null;
 
+        // DFA unavailable (budget exceeded or pure `$` pattern): linear-time Leftmost-Start NFA.
+        return pike_vm.findSpan(allocator, &self.compiled, text, start);
+    }
+
+    fn extractCapturesMatch(
+        self: *const Pattern,
+        allocator: std.mem.Allocator,
+        text: []const u8,
+        start: usize,
+        end: usize,
+    ) !?Match {
+        const slot_count = self.capture_count * 2;
+        var stack_slots: [32]usize = undefined;
+        const slots = if (slot_count <= stack_slots.len)
+            stack_slots[0..slot_count]
+        else
+            try allocator.alloc(usize, slot_count);
+        defer if (slot_count > stack_slots.len) allocator.free(slots);
+
+        const matched = if (self.onepass_dfa) |*op|
+            op.matchSpan(&self.compiled, text, start, end, slots)
+        else
+            try pike_vm.matchSpanCaptures(allocator, &self.compiled, text, start, end, slots);
+        if (!matched) return null;
+
+        return try self.materializeMatch(allocator, text, start, end, slots);
+    }
+
+    fn materializeMatch(
+        self: *const Pattern,
+        allocator: std.mem.Allocator,
+        text: []const u8,
+        start: usize,
+        end: usize,
+        slots: []const usize,
+    ) !Match {
         const out_captures = try allocator.alloc(?[]const u8, self.capture_count);
         errdefer allocator.free(out_captures);
-        for (chosen.captures, out_captures) |capture, *out| {
-            out.* = if (capture.start) |capture_start|
-                text[capture_start..capture.end.?]
-            else
-                null;
+        for (0..self.capture_count) |g| {
+            const s = slots[g * 2];
+            const e = slots[g * 2 + 1];
+            std.debug.assert((s == pike_vm.no_offset) == (e == pike_vm.no_offset));
+            out_captures[g] = if (s != pike_vm.no_offset) text[s..e] else null;
         }
         return .{
             .start = start,
-            .end = chosen.pos,
+            .end = end,
             .captures = out_captures,
         };
     }
 };
 
-const NodeTag = enum {
-    empty,
-    literal,
-    dot,
-    char_class,
-    anchor_start,
-    anchor_end,
-    sequence,
-    alternate,
-    repeat,
-    group,
-};
-
-const Repeat = struct {
-    min: usize,
-    max: ?usize,
-};
-
-const PosixClass = enum {
-    alnum,
-    alpha,
-    digit,
-    space,
-    lower,
-    upper,
-};
-
-const ClassItemTag = enum { char, range, posix };
-
-const ClassItem = struct {
-    tag: ClassItemTag,
-    char: u8 = 0,
-    range_start: u8 = 0,
-    range_end: u8 = 0,
-    posix: PosixClass = .alnum,
-};
-
-const CharClass = struct {
-    negated: bool,
-    items: []const ClassItem,
-};
-
-const Node = struct {
-    tag: NodeTag,
-    literal: u8 = 0,
-    class: CharClass = .{ .negated = false, .items = &.{} },
-    children: []const *Node = &.{},
-    child: ?*Node = null,
-    repeat: Repeat = .{ .min = 0, .max = null },
-    group_index: usize = 0,
-};
-
-const Parser = struct {
-    source: []const u8,
-    index: usize = 0,
-    allocator: std.mem.Allocator,
-    capture_count: usize = 0,
-
-    fn parse(self: *Parser) anyerror!*Node {
-        const root = try self.parseAlternation();
-        if (!self.atEnd()) return error.InvalidRegex;
-        return root;
-    }
-
-    fn parseAlternation(self: *Parser) anyerror!*Node {
-        var branches: std.ArrayListUnmanaged(*Node) = .empty;
-        defer branches.deinit(self.allocator);
-
-        try branches.append(self.allocator, try self.parseSequence());
-        while (self.peek() == '|') {
-            self.index += 1;
-            try branches.append(self.allocator, try self.parseSequence());
-        }
-        if (branches.items.len == 1) return branches.items[0];
-        return self.node(.{
-            .tag = .alternate,
-            .children = try self.allocator.dupe(*Node, branches.items),
-        });
-    }
-
-    fn parseSequence(self: *Parser) anyerror!*Node {
-        var nodes: std.ArrayListUnmanaged(*Node) = .empty;
-        defer nodes.deinit(self.allocator);
-
-        while (!self.atEnd()) {
-            switch (self.peek()) {
-                ')', '|' => break,
-                else => try nodes.append(self.allocator, try self.parseRepeat()),
-            }
-        }
-        if (nodes.items.len == 0) return self.node(.{ .tag = .empty });
-        if (nodes.items.len == 1) return nodes.items[0];
-        return self.node(.{
-            .tag = .sequence,
-            .children = try self.allocator.dupe(*Node, nodes.items),
-        });
-    }
-
-    fn parseRepeat(self: *Parser) anyerror!*Node {
-        const atom = try self.parseAtom();
-        const repeat = try self.parseRepeatSuffix() orelse return atom;
-        return self.node(.{
-            .tag = .repeat,
-            .child = atom,
-            .repeat = repeat,
-        });
-    }
-
-    fn parseRepeatSuffix(self: *Parser) anyerror!?Repeat {
-        if (self.atEnd()) return null;
-        const repeat: ?Repeat = switch (self.peek()) {
-            '*' => .{ .min = 0, .max = null },
-            '+' => .{ .min = 1, .max = null },
-            '?' => .{ .min = 0, .max = 1 },
-            '{' => return self.parseIntervalRepeat(),
-            else => null,
-        };
-        const r = repeat orelse return null;
-        self.index += 1;
-        return r;
-    }
-
-    fn parseIntervalRepeat(self: *Parser) anyerror!?Repeat {
-        const start = self.index;
-        self.index += 1;
-
-        const min = self.parseDecimal() orelse {
-            self.index = start;
-            return null;
-        };
-
-        if (self.peek() == '}') {
-            self.index += 1;
-            return .{ .min = min, .max = min };
-        }
-
-        if (self.peek() != ',') {
-            self.index = start;
-            return null;
-        }
-        self.index += 1;
-
-        const max = self.parseDecimal();
-        if (self.peek() != '}') {
-            self.index = start;
-            return null;
-        }
-        self.index += 1;
-
-        if (max) |limit| {
-            if (limit < min) return error.InvalidRegex;
-        }
-        return .{ .min = min, .max = max };
-    }
-
-    fn parseDecimal(self: *Parser) ?usize {
-        const start = self.index;
-        var value: usize = 0;
-        while (!self.atEnd() and std.ascii.isDigit(self.peek())) {
-            value = value * 10 + (self.advance() - '0');
-        }
-        if (self.index == start) return null;
-        return value;
-    }
-
-    fn parseAtom(self: *Parser) anyerror!*Node {
-        if (self.atEnd()) return error.InvalidRegex;
-        const c = self.advance();
-        return switch (c) {
-            '(' => self.parseGroup(),
-            '[' => self.parseCharClass(),
-            '.' => self.node(.{ .tag = .dot }),
-            '^' => self.node(.{ .tag = .anchor_start }),
-            '$' => self.node(.{ .tag = .anchor_end }),
-            '\\' => self.node(.{ .tag = .literal, .literal = try self.escapedByte() }),
-            '*', '+', '?' => error.InvalidRegex,
-            else => self.node(.{ .tag = .literal, .literal = c }),
-        };
-    }
-
-    fn parseGroup(self: *Parser) anyerror!*Node {
-        const group_index = self.capture_count;
-        self.capture_count += 1;
-        const child = try self.parseAlternation();
-        if (self.atEnd() or self.advance() != ')') return error.InvalidRegex;
-        return self.node(.{
-            .tag = .group,
-            .child = child,
-            .group_index = group_index,
-        });
-    }
-
-    fn parseCharClass(self: *Parser) anyerror!*Node {
-        const negated = if (self.peek() == '^') negated: {
-            self.index += 1;
-            break :negated true;
-        } else false;
-
-        var items: std.ArrayListUnmanaged(ClassItem) = .empty;
-        defer items.deinit(self.allocator);
-
-        while (!self.atEnd()) {
-            if (self.peek() == ']' and items.items.len > 0) {
-                self.index += 1;
-                return self.node(.{
-                    .tag = .char_class,
-                    .class = .{
-                        .negated = negated,
-                        .items = try self.allocator.dupe(ClassItem, items.items),
-                    },
-                });
-            }
-
-            if (try self.parsePosixClass()) |posix| {
-                try items.append(self.allocator, .{ .tag = .posix, .posix = posix });
-                continue;
-            }
-
-            const first = try self.classByte();
-            if (self.peek() == '-' and self.index + 1 < self.source.len and self.source[self.index + 1] != ']') {
-                self.index += 1;
-                const last = try self.classByte();
-                try items.append(self.allocator, .{
-                    .tag = .range,
-                    .range_start = @min(first, last),
-                    .range_end = @max(first, last),
-                });
-            } else {
-                try items.append(self.allocator, .{ .tag = .char, .char = first });
-            }
-        }
-        return error.InvalidRegex;
-    }
-
-    fn parsePosixClass(self: *Parser) anyerror!?PosixClass {
-        if (self.index + 3 > self.source.len) return null;
-        if (self.source[self.index] != '[' or self.source[self.index + 1] != ':') return null;
-        const start = self.index + 2;
-        var end = start;
-        while (end + 1 < self.source.len) : (end += 1) {
-            if (self.source[end] == ':' and self.source[end + 1] == ']') {
-                const name = self.source[start..end];
-                self.index = end + 2;
-                if (std.mem.eql(u8, name, "alnum")) return .alnum;
-                if (std.mem.eql(u8, name, "alpha")) return .alpha;
-                if (std.mem.eql(u8, name, "digit")) return .digit;
-                if (std.mem.eql(u8, name, "space")) return .space;
-                if (std.mem.eql(u8, name, "lower")) return .lower;
-                if (std.mem.eql(u8, name, "upper")) return .upper;
-                return error.InvalidRegex;
-            }
-        }
-        return null;
-    }
-
-    fn escapedByte(self: *Parser) anyerror!u8 {
-        if (self.atEnd()) return error.InvalidRegex;
-        return self.advance();
-    }
-
-    /// Next byte of a bracket expression body.
-    ///
-    /// POSIX ERE: inside `[...]`, `.` `*` `[` and `\` lose their special
-    /// meaning — a backslash is a literal class member, not an escape.
-    /// (Nix `builtins.match` follows this; PCRE-style `[\-]` → only `-`
-    /// would reject systemd unit names that embed `\xNN` escapes, e.g.
-    /// nixpkgs wireguard peer units ending in `\x3d` for base64 `=`.)
-    fn classByte(self: *Parser) anyerror!u8 {
-        if (self.atEnd()) return error.InvalidRegex;
-        return self.advance();
-    }
-
-    fn node(self: *Parser, value: Node) anyerror!*Node {
-        const out = try self.allocator.create(Node);
-        out.* = value;
-        return out;
-    }
-
-    fn atEnd(self: *const Parser) bool {
-        return self.index >= self.source.len;
-    }
-
-    fn peek(self: *const Parser) u8 {
-        return if (self.atEnd()) 0 else self.source[self.index];
-    }
-
-    fn advance(self: *Parser) u8 {
-        const c = self.source[self.index];
-        self.index += 1;
-        return c;
-    }
-};
-
-const CaptureRange = struct {
-    start: ?usize = null,
-    end: ?usize = null,
-};
-
-const State = struct {
-    pos: usize,
-    captures: []CaptureRange,
-};
-
-const MatchContext = struct {
-    text: []const u8,
-    scratch: std.mem.Allocator,
-
-    fn matchNode(self: *MatchContext, node: *const Node, state: State, out: *std.ArrayListUnmanaged(State)) anyerror!void {
-        switch (node.tag) {
-            .empty => try self.appendState(out, state.pos, state.captures),
-            .literal => {
-                if (state.pos < self.text.len and self.text[state.pos] == node.literal) {
-                    try self.appendState(out, state.pos + 1, state.captures);
-                }
-            },
-            .dot => {
-                if (state.pos < self.text.len) try self.appendState(out, state.pos + 1, state.captures);
-            },
-            .char_class => {
-                if (state.pos < self.text.len and matchesClass(node.class, self.text[state.pos])) {
-                    try self.appendState(out, state.pos + 1, state.captures);
-                }
-            },
-            .anchor_start => {
-                if (state.pos == 0) try self.appendState(out, state.pos, state.captures);
-            },
-            .anchor_end => {
-                if (state.pos == self.text.len) try self.appendState(out, state.pos, state.captures);
-            },
-            .sequence => try self.matchSequence(node.children, state, out),
-            .alternate => {
-                for (node.children) |child| try self.matchNode(child, state, out);
-            },
-            .repeat => try self.matchRepeat(node.child.?, node.repeat, 0, state, out),
-            .group => try self.matchGroup(node, state, out),
-        }
-    }
-
-    fn matchSequence(self: *MatchContext, children: []const *Node, state: State, out: *std.ArrayListUnmanaged(State)) anyerror!void {
-        var current: std.ArrayListUnmanaged(State) = .empty;
-        defer current.deinit(self.scratch);
-        try self.appendState(&current, state.pos, state.captures);
-
-        for (children) |child| {
-            var next: std.ArrayListUnmanaged(State) = .empty;
-            defer next.deinit(self.scratch);
-            for (current.items) |item| try self.matchNode(child, item, &next);
-            current.clearRetainingCapacity();
-            try current.appendSlice(self.scratch, next.items);
-            if (current.items.len == 0) break;
-        }
-
-        for (current.items) |item| try self.appendState(out, item.pos, item.captures);
-    }
-
-    fn matchRepeat(
-        self: *MatchContext,
-        child: *const Node,
-        repeat: Repeat,
-        count: usize,
-        state: State,
-        out: *std.ArrayListUnmanaged(State),
-    ) anyerror!void {
-        if (count >= repeat.min) try self.appendState(out, state.pos, state.captures);
-        if (repeat.max) |max| {
-            if (count >= max) return;
-        }
-
-        var next: std.ArrayListUnmanaged(State) = .empty;
-        defer next.deinit(self.scratch);
-        try self.matchNode(child, state, &next);
-
-        for (next.items) |item| {
-            if (item.pos == state.pos) continue;
-            try self.matchRepeat(child, repeat, count + 1, item, out);
-        }
-    }
-
-    fn matchGroup(self: *MatchContext, node: *const Node, state: State, out: *std.ArrayListUnmanaged(State)) anyerror!void {
-        var child_states: std.ArrayListUnmanaged(State) = .empty;
-        defer child_states.deinit(self.scratch);
-        try self.matchNode(node.child.?, state, &child_states);
-
-        for (child_states.items) |child_state| {
-            const captures = try self.scratch.dupe(CaptureRange, child_state.captures);
-            captures[node.group_index] = .{
-                .start = state.pos,
-                .end = child_state.pos,
-            };
-            try out.append(self.scratch, .{
-                .pos = child_state.pos,
-                .captures = captures,
-            });
-        }
-    }
-
-    fn appendState(self: *MatchContext, out: *std.ArrayListUnmanaged(State), pos: usize, captures: []const CaptureRange) anyerror!void {
-        try out.append(self.scratch, .{
-            .pos = pos,
-            .captures = try self.scratch.dupe(CaptureRange, captures),
-        });
-    }
-};
-
-fn matchesClass(class: CharClass, c: u8) bool {
-    for (class.items) |item| {
-        const matched = switch (item.tag) {
-            .char => c == item.char,
-            .range => c >= item.range_start and c <= item.range_end,
-            .posix => matchesPosixClass(item.posix, c),
-        };
-        if (matched) return !class.negated;
-    }
-    return class.negated;
-}
-
-fn matchesPosixClass(class: PosixClass, c: u8) bool {
-    return switch (class) {
-        .alnum => std.ascii.isAlphanumeric(c),
-        .alpha => std.ascii.isAlphabetic(c),
-        .digit => std.ascii.isDigit(c),
-        .space => std.ascii.isWhitespace(c),
-        .lower => std.ascii.isLower(c),
-        .upper => std.ascii.isUpper(c),
-    };
-}
-
 /// Compiled-pattern cache for `builtins.match` and `builtins.split`.
-/// Keyed by the pattern text's InternId (the
-/// intern table dedupes by content, and its byte storage is stable, so
-/// compiled nodes may reference the source slice safely). Entries live
-/// until `deinit`. A compiled `Pattern` is immutable after `compile`
-/// (matching uses per-call scratch), so concurrent workers share them.
+/// Keyed by the pattern text's InternId (the intern table dedupes by content).
+/// Entries live until `deinit`. A compiled `Pattern` is strictly immutable after
+/// `compile` (matching uses stack/per-call scratch), so concurrent workers share
+/// them without locking on match or find.
 pub const PatternCache = struct {
     allocator: std.mem.Allocator,
     mu: SpinMutex = .{},
@@ -560,6 +264,31 @@ pub const PatternCache = struct {
     }
 };
 
+test {
+    _ = parser;
+    _ = nfa;
+    _ = dfa;
+    _ = pike_vm;
+}
+
+fn expectMatchCaptures(pattern_src: []const u8, text: []const u8, expected: []const ?[]const u8) !void {
+    var pat = try Pattern.compile(std.testing.allocator, pattern_src);
+    defer pat.deinit();
+    const res = (try pat.matchFull(std.testing.allocator, text)) orelse return error.TestUnexpectedNull;
+    defer res.deinit(std.testing.allocator);
+    try std.testing.expectEqual(@as(usize, 0), res.start);
+    try std.testing.expectEqual(text.len, res.end);
+    try std.testing.expectEqual(expected.len, res.captures.len);
+    for (expected, res.captures) |exp, act| {
+        if (exp) |e| {
+            try std.testing.expect(act != null);
+            try std.testing.expectEqualStrings(e, act.?);
+        } else {
+            try std.testing.expect(act == null);
+        }
+    }
+}
+
 test "PatternCache returns the same compiled pattern for repeated keys" {
     var cache = PatternCache.init(std.testing.allocator);
     defer cache.deinit();
@@ -573,25 +302,15 @@ test "PatternCache returns the same compiled pattern for repeated keys" {
 
     const matched = (try a.matchFull(std.testing.allocator, "abcb")).?;
     defer matched.deinit(std.testing.allocator);
+    try std.testing.expectEqualStrings("b", matched.captures[0].?);
 }
 
 test "regex match returns captures for full matches" {
-    var pattern = try Pattern.compile(std.testing.allocator, "(.*)e?abi.*");
-    defer pattern.deinit();
-
-    const result = (try pattern.matchFull(std.testing.allocator, "gnueabihf")).?;
-    defer result.deinit(std.testing.allocator);
-    try std.testing.expectEqual(@as(usize, 1), result.captures.len);
-    try std.testing.expectEqualStrings("gnue", result.captures[0].?);
+    try expectMatchCaptures("(.*)e?abi.*", "gnueabihf", &.{"gnue"});
 }
 
 test "regex supports posix classes alternation and search" {
-    var pattern = try Pattern.compile(std.testing.allocator, "[[:space:]]*(-?[[:digit:]]+)[[:space:]]*");
-    defer pattern.deinit();
-
-    const result = (try pattern.matchFull(std.testing.allocator, " -42 ")).?;
-    defer result.deinit(std.testing.allocator);
-    try std.testing.expectEqualStrings("-42", result.captures[0].?);
+    try expectMatchCaptures("[[:space:]]*(-?[[:digit:]]+)[[:space:]]*", " -42 ", &.{"-42"});
 
     var split_pattern = try Pattern.compile(std.testing.allocator, "[^[:alnum:]+._?=-]+");
     defer split_pattern.deinit();
@@ -600,11 +319,8 @@ test "regex supports posix classes alternation and search" {
     try std.testing.expectEqual(@as(usize, 3), found.start);
     try std.testing.expectEqual(@as(usize, 6), found.end);
 
-    var hostname_pattern = try Pattern.compile(std.testing.allocator, "^$|^[[:alnum:]]([[:alnum:]_-]{0,61}[[:alnum:]])?$");
-    defer hostname_pattern.deinit();
-    const hostname = (try hostname_pattern.matchFull(std.testing.allocator, "nixos")).?;
-    defer hostname.deinit(std.testing.allocator);
-    try std.testing.expectEqualStrings("ixos", hostname.captures[0].?);
+    try expectMatchCaptures("^$|^[[:alnum:]]([[:alnum:]_-]{0,61}[[:alnum:]])?$", "nixos", &.{"ixos"});
+    try expectMatchCaptures("^$|^[[:alnum:]]([[:alnum:]_-]{0,61}[[:alnum:]])?$", "", &.{null});
 }
 
 // POSIX bracket expressions treat `\` as a literal member. The class `[\-]`
@@ -626,15 +342,407 @@ test "regex char class treats backslash as literal (POSIX ERE)" {
     // nixpkgs nixos/lib/systemd-lib.nix unitNameType (pattern text as the
     // Nix string produces it after `\\` → `\`).
     const unit_pat = "[a-zA-Z0-9@%:_.\\-]+[.](service|socket|device|mount|automount|swap|target|path|timer|scope|slice)";
-    var unit = try Pattern.compile(std.testing.allocator, unit_pat);
-    defer unit.deinit();
+    try expectMatchCaptures(
+        unit_pat,
+        "wireguard-mullvad0-peer-q8TC-ILZWlaydPdkJLkL-pWB8qrK0dWkKtZMGqEElh8\\x3d.service",
+        &.{"service"},
+    );
+    try expectMatchCaptures(unit_pat, "sshd.service", &.{"service"});
+}
 
-    // Minimal repro: wireguard peer unit with trailing base64 `=` escaped as `\x3d`.
-    const peer = "wireguard-mullvad0-peer-q8TC-ILZWlaydPdkJLkL-pWB8qrK0dWkKtZMGqEElh8\\x3d.service";
-    const peer_match = (try unit.matchFull(std.testing.allocator, peer)).?;
-    defer peer_match.deinit(std.testing.allocator);
-    try std.testing.expectEqualStrings("service", peer_match.captures[0].?);
+test "POSIX leftmost-longest alternation and submatch disambiguation" {
+    // Whole-match longest on alternation (`find` and `matchFull`).
+    var alt1 = try Pattern.compile(std.testing.allocator, "(a|ab)");
+    defer alt1.deinit();
+    const f1 = (try alt1.find(std.testing.allocator, "ab", 0)).?;
+    defer f1.deinit(std.testing.allocator);
+    try std.testing.expectEqual(@as(usize, 0), f1.start);
+    try std.testing.expectEqual(@as(usize, 2), f1.end);
+    try std.testing.expectEqualStrings("ab", f1.captures[0].?);
 
-    const plain = (try unit.matchFull(std.testing.allocator, "sshd.service")).?;
-    defer plain.deinit(std.testing.allocator);
+    var alt2 = try Pattern.compile(std.testing.allocator, "(ab|a)");
+    defer alt2.deinit();
+    const f2 = (try alt2.find(std.testing.allocator, "ab", 0)).?;
+    defer f2.deinit(std.testing.allocator);
+    try std.testing.expectEqual(@as(usize, 2), f2.end);
+    try std.testing.expectEqualStrings("ab", f2.captures[0].?);
+
+    // Classic POSIX ERE subpattern leftmost-longest (differs from PCRE leftmost-first!):
+    // Group 1 must maximize its length ("ab" > "a") regardless of branch order.
+    try expectMatchCaptures("(a|ab)(bc|c)", "abc", &.{ "ab", "c" });
+    try expectMatchCaptures("(ab|a)(c|bc)", "abc", &.{ "ab", "c" });
+    try expectMatchCaptures("(a|ab)(c|bc)", "abc", &.{ "ab", "c" });
+    try expectMatchCaptures("(ab|a)(bc|c)", "abc", &.{ "ab", "c" });
+
+    // Non-capturing greedy subexpression to the left of a capturing group must still be maximized.
+    try expectMatchCaptures(".*([0-9]+)", "foo123", &.{"3"});
+    try expectMatchCaptures("a*(a|aa)", "aaa", &.{"a"});
+    try expectMatchCaptures("(a|b)*(a|aa)", "aaa", &.{ "a", "a" });
+
+    // Equal-length alternation tie-break favors leftmost branch.
+    try expectMatchCaptures("((a)(b)|(ab))(c|)", "abc", &.{ "ab", "a", "b", null, "c" });
+    try expectMatchCaptures("((a)(bc)|(ab)(c))", "abc", &.{ "abc", "a", "bc", null, null });
+    try expectMatchCaptures("(a|ab)(b|bc)d|a(bb|bbc)d", "abbcd", &.{ "ab", "bc", null });
+
+    // Iteration-by-iteration leftmost-longest inside repetitions.
+    try expectMatchCaptures("(a|aa)*", "aaa", &.{"a"});
+    try expectMatchCaptures("(a|aa|aaa)*", "aaaaa", &.{"aa"});
+    try expectMatchCaptures("(a?|ab)b?", "ab", &.{"ab"});
+}
+
+test "captures on repeated optional nested and empty-matching groups" {
+    // Repeated groups record their last match.
+    try expectMatchCaptures("(a|b)*", "abba", &.{"a"});
+    try expectMatchCaptures("(a(b)?)*", "aba", &.{ "a", "b" });
+    try expectMatchCaptures("(a(b)?)*", "aa", &.{ "a", null });
+    try expectMatchCaptures("(a)(b)?", "a", &.{ "a", null });
+    try expectMatchCaptures("(a|b)?", "", &.{null});
+    try expectMatchCaptures("(a?)(a?)", "a", &.{ "a", "" });
+    try expectMatchCaptures("((a)(b))", "ab", &.{ "ab", "a", "b" });
+    try expectMatchCaptures("(a){0}", "", &.{null});
+
+    // Empty-matching quantifiers: no infinite loop, no quadratic blowup, POSIX empty rules.
+    try expectMatchCaptures("(a*)*", "", &.{""});
+    try expectMatchCaptures("(a*)*", "aa", &.{"aa"});
+    try expectMatchCaptures("((a*)*)*", "", &.{ "", "" });
+    try expectMatchCaptures("((a*)*)*", "aaa", &.{ "aaa", "aaa" });
+    try expectMatchCaptures("(a?)*", "", &.{""});
+    try expectMatchCaptures("(a?)*", "aa", &.{"a"});
+    try expectMatchCaptures("(a?)+", "", &.{""});
+    try expectMatchCaptures("(|a)*", "", &.{""});
+    try expectMatchCaptures("(|a)*", "a", &.{"a"});
+    try expectMatchCaptures("(|a)*a", "a", &.{""});
+    try expectMatchCaptures("(|a)*a?", "a", &.{"a"});
+    try expectMatchCaptures("(a|)*", "aa", &.{"a"});
+    try expectMatchCaptures("(a?){2,3}", "a", &.{""});
+    try expectMatchCaptures("(a?){0,3}", "a", &.{"a"});
+    try expectMatchCaptures("(a?){0,3}", "", &.{""});
+    try expectMatchCaptures("(a|ab|abc)(d|cd|bcd)", "abcd", &.{ "abc", "d" });
+    try expectMatchCaptures("([0-9]+|[0-9]+\\.[0-9]+)(.*)", "12.34foo", &.{ "12.34", "foo" });
+}
+
+test "multiline dot anchors bracket quirks and invalid regex errors" {
+    // Dot matches newline; `^` and `$` anchor strictly to full string bounds.
+    try expectMatchCaptures("(.*)", "a\nb", &.{"a\nb"});
+    {
+        var start_b = try Pattern.compile(std.testing.allocator, "^b");
+        defer start_b.deinit();
+        try std.testing.expect((try start_b.find(std.testing.allocator, "a\nb", 0)) == null);
+
+        var end_a = try Pattern.compile(std.testing.allocator, "a$");
+        defer end_a.deinit();
+        try std.testing.expect((try end_a.find(std.testing.allocator, "a\nb", 0)) == null);
+    }
+
+    // Leading `]` and trailing `-` inside `[...]`, plus malformed `{...}` fallback to literal.
+    try expectMatchCaptures("([]a-]+)", "]a-]", &.{"]a-]"});
+    try expectMatchCaptures("(a{foo})", "a{foo}", &.{"a{foo}"});
+    try expectMatchCaptures("(a{})", "a{}", &.{"a{}"});
+
+    // Invalid ERE syntax errors.
+    const invalid_patterns = [_][]const u8{
+        "a(b))c",
+        "(abc",
+        "[abc",
+        "*a",
+        "+a",
+        "?a",
+        "a\\",
+        "a{3,2}",
+        "[[:bogus:]]",
+        "a{999999999999999999999999}",
+        "a{100000}",
+    };
+    for (invalid_patterns) |bad| {
+        try std.testing.expectError(error.InvalidRegex, Pattern.compile(std.testing.allocator, bad));
+    }
+}
+
+test "Pike VM spills cleanly to heap for large capture counts active threads and nesting" {
+    // > 16 capture groups (spills work_slots, best_slots, and active slot buffers).
+    try expectMatchCaptures(
+        "(a)(b)(c)(d)(e)(f)(g)(h)(i)(j)(k)(l)(m)(n)(o)(p)(q)(r)(s)(t)",
+        "abcdefghijklmnopqrst",
+        &.{ "a", "b", "c", "d", "e", "f", "g", "h", "i", "j", "k", "l", "m", "n", "o", "p", "q", "r", "s", "t" },
+    );
+
+    // > 16 simultaneously active threads (spills active_cap and precedence matrices via growActive).
+    try expectMatchCaptures(
+        "(a0|a1|a2|a3|a4|a5|a6|a7|a8|a9|aa|ab|ac|ad|ae|af|ag|ah|ai|aj)(x)",
+        "ahx",
+        &.{ "ah", "x" },
+    );
+
+    // > 128 byte states and > 64 epsilon splits (spills next_slot_map, vis, dfs_frames, undo).
+    try expectMatchCaptures("([a-z]{0,160})(x)", "abcdefghijx", &.{ "abcdefghij", "x" });
+    try expectMatchCaptures("a{0,80}(b)", "aaaab", &.{"b"});
+}
+
+test "OnePassDfa matches FastVm and PosixPikeVm identically on capturing patterns" {
+    const cases = [_]struct { pat: []const u8, text: []const u8, expected: []const ?[]const u8 }{
+        .{ .pat = "/nix/store/([0-9a-df-np-sv-z]{32})-(.*)", .text = "/nix/store/4g4g9i669dl63abpww0djbl2jxl6bwiz-hello-1.0", .expected = &.{ "4g4g9i669dl63abpww0djbl2jxl6bwiz", "hello-1.0" } },
+        .{ .pat = "/nix/store/([0-9a-df-np-sv-z]{32})-(.*)", .text = "/nix/store/4g4g9i669dl63abpww0djbl2jxl6bwiz-", .expected = &.{ "4g4g9i669dl63abpww0djbl2jxl6bwiz", "" } },
+        .{ .pat = "([a-z]+)", .text = "abc", .expected = &.{"abc"} },
+        .{ .pat = "([a-z])+", .text = "abc", .expected = &.{"c"} },
+        .{ .pat = "(a)(b)*", .text = "a", .expected = &.{ "a", null } },
+        .{ .pat = "(a)(b)*", .text = "abb", .expected = &.{ "a", "b" } },
+        .{ .pat = "(a(b)?)+", .text = "aba", .expected = &.{ "a", "b" } },
+        .{ .pat = "([a-z]*)([0-9]*)", .text = "a1", .expected = &.{ "a", "1" } },
+        .{ .pat = "([a-z]*)([0-9]*)", .text = "a", .expected = &.{ "a", "" } },
+        .{ .pat = "([a-z]*)([0-9]*)", .text = "1", .expected = &.{ "", "1" } },
+        .{ .pat = "([a-z]*)([0-9]*)", .text = "", .expected = &.{ "", "" } },
+        .{ .pat = "(a)|b", .text = "a", .expected = &.{"a"} },
+        .{ .pat = "(a)|b", .text = "b", .expected = &.{null} },
+        .{ .pat = "()a", .text = "a", .expected = &.{""} },
+        .{ .pat = "^(a)$", .text = "a", .expected = &.{"a"} },
+    };
+
+    for (cases) |c| {
+        var pat = try Pattern.compile(std.testing.allocator, c.pat);
+        defer pat.deinit();
+        try std.testing.expect(pat.onepass_dfa != null);
+
+        // Verify OnePassDfa matchFull result.
+        const m = (try pat.matchFull(std.testing.allocator, c.text)).?;
+        defer m.deinit(std.testing.allocator);
+        try std.testing.expectEqual(c.expected.len, m.captures.len);
+
+        // Cross-check directly against pike_vm.matchSpanCaptures on the same compiled NFA.
+        const vm_slots = try std.testing.allocator.alloc(usize, pat.capture_count * 2);
+        defer std.testing.allocator.free(vm_slots);
+        try std.testing.expect(try pike_vm.matchSpanCaptures(
+            std.testing.allocator,
+            &pat.compiled,
+            c.text,
+            0,
+            c.text.len,
+            vm_slots,
+        ));
+
+        for (c.expected, m.captures, 0..) |exp, act, g| {
+            const vm_s = vm_slots[g * 2];
+            const vm_e = vm_slots[g * 2 + 1];
+            const vm_cap: ?[]const u8 = if (vm_s != pike_vm.no_offset) c.text[vm_s..vm_e] else null;
+            if (exp) |e| {
+                try std.testing.expectEqualStrings(e, act.?);
+                try std.testing.expectEqualStrings(e, vm_cap.?);
+            } else {
+                try std.testing.expect(act == null);
+                try std.testing.expect(vm_cap == null);
+            }
+        }
+    }
+}
+
+test "find edge cases: zero-length matches anchors and tricky leftmost overlaps" {
+    // Zero-length matches and stepping (`builtins.split` protocol).
+    {
+        var pat = try Pattern.compile(std.testing.allocator, "(a*)");
+        defer pat.deinit();
+        const m0 = (try pat.find(std.testing.allocator, "b", 0)).?;
+        defer m0.deinit(std.testing.allocator);
+        try std.testing.expectEqual(@as(usize, 0), m0.start);
+        try std.testing.expectEqual(@as(usize, 0), m0.end);
+        try std.testing.expectEqualStrings("", m0.captures[0].?);
+
+        const m1 = (try pat.find(std.testing.allocator, "b", 1)).?;
+        defer m1.deinit(std.testing.allocator);
+        try std.testing.expectEqual(@as(usize, 1), m1.start);
+        try std.testing.expectEqual(@as(usize, 1), m1.end);
+        try std.testing.expectEqualStrings("", m1.captures[0].?);
+
+        try std.testing.expect((try pat.find(std.testing.allocator, "b", 2)) == null);
+    }
+
+    // Start anchor `^` only matches at position 0 of full text, never at `start > 0`.
+    {
+        var pat = try Pattern.compile(std.testing.allocator, "^(a)");
+        defer pat.deinit();
+        const m0 = (try pat.find(std.testing.allocator, "aa", 0)).?;
+        defer m0.deinit(std.testing.allocator);
+        try std.testing.expectEqual(@as(usize, 0), m0.start);
+        try std.testing.expectEqual(@as(usize, 1), m0.end);
+        try std.testing.expectEqualStrings("a", m0.captures[0].?);
+
+        try std.testing.expect((try pat.find(std.testing.allocator, "aa", 1)) == null);
+        try std.testing.expect((try pat.find(std.testing.allocator, "ba", 0)) == null);
+    }
+
+    // End anchor `$` only matches at `text.len` (including standalone `$` and `a|$`).
+    {
+        var dollar = try Pattern.compile(std.testing.allocator, "$");
+        defer dollar.deinit();
+        const m = (try dollar.find(std.testing.allocator, "abc", 0)).?;
+        defer m.deinit(std.testing.allocator);
+        try std.testing.expectEqual(@as(usize, 3), m.start);
+        try std.testing.expectEqual(@as(usize, 3), m.end);
+
+        var end_a = try Pattern.compile(std.testing.allocator, "(a)$");
+        defer end_a.deinit();
+        const ma = (try end_a.find(std.testing.allocator, "aba", 0)).?;
+        defer ma.deinit(std.testing.allocator);
+        try std.testing.expectEqual(@as(usize, 2), ma.start);
+        try std.testing.expectEqual(@as(usize, 3), ma.end);
+        try std.testing.expectEqualStrings("a", ma.captures[0].?);
+    }
+
+    // Tricky unanchored leftmost cases where naive forward-only DFA fails:
+    // 1. `a.*b|c` on `"xxxxacxb"` must find `"acxb"` at [4,8], NOT `"c"` at [5,6].
+    {
+        var pat = try Pattern.compile(std.testing.allocator, "(a.*b|c)");
+        defer pat.deinit();
+        const m = (try pat.find(std.testing.allocator, "xxxxacxb", 0)).?;
+        defer m.deinit(std.testing.allocator);
+        try std.testing.expectEqual(@as(usize, 4), m.start);
+        try std.testing.expectEqual(@as(usize, 8), m.end);
+        try std.testing.expectEqualStrings("acxb", m.captures[0].?);
+    }
+
+    // 2. `a+b|c` on `"aaac"` starts early on `'a'` (fails) and must still find `"c"` at [3,4].
+    {
+        var pat = try Pattern.compile(std.testing.allocator, "(a+b|c)");
+        defer pat.deinit();
+        const m = (try pat.find(std.testing.allocator, "aaac", 0)).?;
+        defer m.deinit(std.testing.allocator);
+        try std.testing.expectEqual(@as(usize, 3), m.start);
+        try std.testing.expectEqual(@as(usize, 4), m.end);
+        try std.testing.expectEqualStrings("c", m.captures[0].?);
+    }
+
+    // 3. `^a|b` on `"xb"` must skip `^a` and find `"b"` at [1,2].
+    {
+        var pat = try Pattern.compile(std.testing.allocator, "(^a)|(b)");
+        defer pat.deinit();
+        const m = (try pat.find(std.testing.allocator, "xb", 0)).?;
+        defer m.deinit(std.testing.allocator);
+        try std.testing.expectEqual(@as(usize, 1), m.start);
+        try std.testing.expectEqual(@as(usize, 2), m.end);
+        try std.testing.expect(m.captures[0] == null);
+        try std.testing.expectEqualStrings("b", m.captures[1].?);
+    }
+}
+
+test "zero-capture DFA matchFull and find perform zero heap allocations" {
+    var pat = try Pattern.compile(std.testing.allocator, "[a-zA-Z0-9._-]+");
+    defer pat.deinit();
+    try std.testing.expect(pat.full_dfa != null);
+    try std.testing.expect(pat.search_dfa != null);
+
+    // Passing `std.testing.failing_allocator` proves the zero-capture DFA path never allocates!
+    const fail_alloc = std.testing.failing_allocator;
+    const m1 = (try pat.matchFull(fail_alloc, "hello-world_1.2")).?;
+    defer m1.deinit(fail_alloc);
+    try std.testing.expectEqual(@as(usize, 0), m1.start);
+    try std.testing.expectEqual(@as(usize, 15), m1.end);
+
+    try std.testing.expect((try pat.matchFull(fail_alloc, "no spaces!")) == null);
+
+    const f1 = (try pat.find(fail_alloc, "///abc-1///", 0)).?;
+    defer f1.deinit(fail_alloc);
+    try std.testing.expectEqual(@as(usize, 3), f1.start);
+    try std.testing.expectEqual(@as(usize, 8), f1.end);
+
+    // Rejecting a capturing pattern via DFA also performs zero heap allocations!
+    var cap_pat = try Pattern.compile(std.testing.allocator, "/nix/store/([0-9a-df-np-sv-z]{32})-(.*)");
+    defer cap_pat.deinit();
+    try std.testing.expect(cap_pat.full_dfa != null);
+    try std.testing.expect((try cap_pat.matchFull(fail_alloc, "/nix/store/short-pkg")) == null);
+    try std.testing.expect((try cap_pat.matchFull(fail_alloc, "/etc/passwd")) == null);
+}
+
+test "patterns exceeding DFA state budget fall back cleanly to linear-time Pike VM" {
+    // `(a|b)*a(a|b){9}` requires 2^10 = 1024 DFA states (> 256 cap).
+    var pat = try Pattern.compile(std.testing.allocator, "((a|b)*)a((a|b){9})");
+    defer pat.deinit();
+    try std.testing.expect(pat.full_dfa == null);
+    try std.testing.expect(pat.search_dfa == null);
+
+    const ok = (try pat.matchFull(std.testing.allocator, "bbbabbbbbbbbb")).?;
+    defer ok.deinit(std.testing.allocator);
+    try std.testing.expectEqualStrings("bbb", ok.captures[0].?);
+    try std.testing.expectEqualStrings("bbbbbbbbb", ok.captures[2].?);
+
+    try std.testing.expect((try pat.matchFull(std.testing.allocator, "bbbbbbbbbbbbb")) == null);
+
+    const found = (try pat.find(std.testing.allocator, "xxxbbabbbbbbbbbzzz", 0)).?;
+    defer found.deinit(std.testing.allocator);
+    try std.testing.expectEqual(@as(usize, 3), found.start);
+    try std.testing.expectEqual(@as(usize, 15), found.end);
+    try std.testing.expectEqualStrings("bb", found.captures[0].?);
+
+    // Classic backtracking-killer `a?{25}a{25}` completes in linear time.
+    var pathological = try Pattern.compile(std.testing.allocator, "(a?){25}a{25}");
+    defer pathological.deinit();
+    const res = (try pathological.matchFull(std.testing.allocator, "aaaaaaaaaaaaaaaaaaaaaaaaa")).?;
+    defer res.deinit(std.testing.allocator);
+    try std.testing.expectEqualStrings("", res.captures[0].?);
+}
+
+test "concurrency: shared PatternCache supports parallel matchFull and find across threads" {
+    var cache = PatternCache.init(std.testing.allocator);
+    defer cache.deinit();
+
+    const patterns = [_][]const u8{
+        "/nix/store/([0-9a-df-np-sv-z]{32})-(.*)",
+        "^$|^[[:alnum:]]([[:alnum:]_-]{0,61}[[:alnum:]])?$",
+        "[a-zA-Z0-9@%:_.\\-]+[.](service|socket|target|timer)",
+        "[^[:alnum:]+._?=-]+",
+        "(a|ab)(bc|c)",
+        "((a|b)*)a((a|b){9})",
+    };
+
+    const Worker = struct {
+        fn run(c: *PatternCache, pats: []const []const u8, tid: usize) !void {
+            var gpa: std.heap.DebugAllocator(.{}) = .init;
+            defer std.debug.assert(gpa.deinit() == .ok);
+            const alloc = gpa.allocator();
+
+            for (0..200) |iter| {
+                const idx = (iter + tid) % pats.len;
+                const pat = try c.get(@intCast(idx + 1), pats[idx]);
+                switch (idx) {
+                    0 => {
+                        const m = (try pat.matchFull(alloc, "/nix/store/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa-hello-1.0")).?;
+                        defer m.deinit(alloc);
+                        try std.testing.expectEqualStrings("hello-1.0", m.captures[1].?);
+                        try std.testing.expect((try pat.matchFull(alloc, "/tmp/not-store")) == null);
+                    },
+                    1 => {
+                        const m = (try pat.matchFull(alloc, "nixos-host")).?;
+                        defer m.deinit(alloc);
+                        try std.testing.expectEqualStrings("ixos-host", m.captures[0].?);
+                    },
+                    2 => {
+                        const m = (try pat.matchFull(alloc, "sshd.service")).?;
+                        defer m.deinit(alloc);
+                        try std.testing.expectEqualStrings("service", m.captures[0].?);
+                    },
+                    3 => {
+                        const f = (try pat.find(alloc, "abc///def", 0)).?;
+                        defer f.deinit(alloc);
+                        try std.testing.expectEqual(@as(usize, 3), f.start);
+                        try std.testing.expectEqual(@as(usize, 6), f.end);
+                    },
+                    4 => {
+                        const m = (try pat.matchFull(alloc, "abc")).?;
+                        defer m.deinit(alloc);
+                        try std.testing.expectEqualStrings("ab", m.captures[0].?);
+                        try std.testing.expectEqualStrings("c", m.captures[1].?);
+                    },
+                    5 => {
+                        const m = (try pat.matchFull(alloc, "bbabbbbbbbbb")).?;
+                        defer m.deinit(alloc);
+                        try std.testing.expectEqualStrings("bb", m.captures[0].?);
+                    },
+                    else => unreachable,
+                }
+            }
+        }
+    };
+
+    var threads: [6]std.Thread = undefined;
+    for (&threads, 0..) |*t, tid| {
+        t.* = try std.Thread.spawn(.{}, Worker.run, .{ &cache, &patterns, tid });
+    }
+    for (threads) |t| t.join();
 }
