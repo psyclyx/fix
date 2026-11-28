@@ -174,7 +174,25 @@ pub fn getAttrValue(self: *VM, attrs_val: Value, name_id: InternId) !Value {
     defer prof.end(.get_attr_value, t);
     const attrs = try forceForAttrProj(self, attrs_val, name_id);
     if (!attrs.isAttrs()) return trace.typeErrorExpected(self, "attrs", attrs);
-    return force.forceValue(self, try cachedAttrLookup(self, attrs.asObjectId(), name_id));
+    return cachedAttrLookupForced(self, attrs.asObjectId(), name_id);
+}
+
+/// Look up `(obj_id, name_id)` via the per-worker attr cache and force it to
+/// WHNF. When non-incremental and no GC occurred during forcing, writes the
+/// WHNF back into the thread-local cache slot so subsequent hits skip
+/// `forceValue` and thunk dereferencing completely.
+inline fn cachedAttrLookupForced(self: *VM, obj_id: types.ObjectId, name_id: InternId) !Value {
+    const raw = try cachedAttrLookup(self, obj_id, name_id);
+    if (!raw.isThunk()) return raw;
+    const token = self.heap.token;
+    const forced = try force.forceValue(self, raw);
+    if (self.incremental == null and self.heap.token == token) {
+        const slot = &thread_caches.getForToken(self.allocator, token).attr_cache[attrCacheIndex(obj_id, name_id)];
+        slot.obj_id_plus1 = obj_id + 1;
+        slot.name_id = name_id;
+        slot.value = forced;
+    }
+    return forced;
 }
 
 /// Per-worker-thread inline cache: (heap_token, obj_id, name_id) → raw
@@ -515,12 +533,10 @@ pub fn lookupWith(self: *VM, name_id: InternId, scope_count: u8) !void {
         const attrs_val = try forceForAttrProj(self, scope, name_id);
         if (!attrs_val.isAttrs()) return error.TypeError;
 
-        const attr_val = cachedAttrLookup(self, attrs_val.asObjectId(), name_id) catch |err| switch (err) {
+        const result = cachedAttrLookupForced(self, attrs_val.asObjectId(), name_id) catch |err| switch (err) {
             error.MissingAttribute => continue,
             else => return err,
         };
-
-        const result = try force.forceValue(self, attr_val);
         self.sp = start;
         try stack.push(self, result);
         return;
