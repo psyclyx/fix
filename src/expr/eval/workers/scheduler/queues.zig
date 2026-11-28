@@ -12,16 +12,27 @@ pub const ReadyQueue = struct {
     mu: sync.SpinMutex align(std.atomic.cache_line),
     head: std.atomic.Value(?*ReadyNode),
     tail: ?*ReadyNode,
+    idx: u8,
 
     comptime {
         std.debug.assert(@sizeOf(ReadyQueue) % std.atomic.cache_line == 0);
     }
 
-    pub fn init() ReadyQueue {
-        return .{ .mu = .{}, .head = .init(null), .tail = null };
+    pub fn init(idx: u8) ReadyQueue {
+        return .{ .mu = .{}, .head = .init(null), .tail = null, .idx = idx };
     }
 
-    pub fn push(self: *ReadyQueue, node: *ReadyNode) void {
+    fn maskSet(self: *const ReadyQueue, lane_mask: *std.atomic.Value(u64)) void {
+        if (self.idx < 64)
+            _ = lane_mask.fetchOr(@as(u64, 1) << @intCast(self.idx), .release);
+    }
+
+    fn maskClear(self: *const ReadyQueue, lane_mask: *std.atomic.Value(u64)) void {
+        if (self.idx < 64)
+            _ = lane_mask.fetchAnd(~(@as(u64, 1) << @intCast(self.idx)), .release);
+    }
+
+    pub fn push(self: *ReadyQueue, node: *ReadyNode, lane_mask: *std.atomic.Value(u64)) void {
         node.next = null;
         self.mu.lock();
         defer self.mu.unlock();
@@ -29,17 +40,21 @@ pub const ReadyQueue = struct {
             tail.next = node;
         } else {
             self.head.store(node, .monotonic);
+            self.maskSet(lane_mask);
         }
         self.tail = node;
     }
 
-    pub fn pop(self: *ReadyQueue) ?*ReadyNode {
+    pub fn pop(self: *ReadyQueue, lane_mask: *std.atomic.Value(u64)) ?*ReadyNode {
         if (self.head.load(.monotonic) == null) return null;
         self.mu.lock();
         defer self.mu.unlock();
         const node = self.head.load(.monotonic) orelse return null;
         self.head.store(node.next, .monotonic);
-        if (node.next == null) self.tail = null;
+        if (node.next == null) {
+            self.tail = null;
+            self.maskClear(lane_mask);
+        }
         node.next = null;
         node.queued.store(0, .release);
         return node;

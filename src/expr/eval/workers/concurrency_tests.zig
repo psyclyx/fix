@@ -221,3 +221,100 @@ test "concurrency: back-to-back GC generations wait for every peer release" {
         peer2.join();
     }
 }
+
+test "concurrency: elastic spawning scales on urgent demand and serializes with GC" {
+    var sched = try Scheduler.init(std.testing.allocator, 8);
+    defer sched.deinit();
+
+    const Ctx = struct {
+        hold: std.atomic.Value(bool) = .init(true),
+        claimed: std.atomic.Value(u32) = .init(0),
+        done: std.atomic.Value(u32) = .init(0),
+    };
+    var ctx: Ctx = .{};
+
+    const Worker = struct {
+        fn run(worker_id: u8, s: *Scheduler, c: *Ctx) void {
+            while (!s.isShutdown()) {
+                if (s.gcStopRequested()) s.gcSafepointPark(worker_id);
+                if (s.pop(worker_id) orelse s.stealAny(worker_id)) |_| {
+                    _ = c.claimed.fetchAdd(1, .acq_rel);
+                    while (c.hold.load(.acquire) and !s.isShutdown()) {
+                        if (s.gcStopRequested()) s.gcSafepointPark(worker_id);
+                        std.Thread.yield() catch {};
+                    }
+                    _ = c.done.fetchAdd(1, .acq_rel);
+                } else {
+                    if (s.isShutdown()) break;
+                    s.parkWorker(worker_id);
+                }
+            }
+            s.awaitHelpersQuiescent();
+        }
+    };
+
+    try sched.start(Worker.run, &ctx);
+    // No helpers spawned before work arrives.
+    try std.testing.expectEqual(@as(u8, 1), sched.activeWorkerCount());
+
+    // Submit 7 blocking urgent tasks -> must ramp up helpers on demand.
+    var i: u32 = 0;
+    while (i < 7) : (i += 1) {
+        try std.testing.expect(sched.submitUrgent(.{ .force_thunk = i }, 0));
+    }
+    try waitFor(&ctx.claimed, 7);
+    try std.testing.expectEqual(@as(u8, 8), sched.activeWorkerCount());
+
+    // Stop-the-world GC must park all 7 live helpers and release them cleanly.
+    var cycle: usize = 0;
+    while (cycle < 10) : (cycle += 1) {
+        try std.testing.expect(sched.gcTryBeginCollection());
+        sched.gcWaitAllParked(0);
+        sched.gcEndCollection(0);
+    }
+
+    ctx.hold.store(false, .release);
+    try waitFor(&ctx.done, 7);
+}
+
+test "concurrency: Tier-2 wide demand expands past spec_helper_cap" {
+    var sched = try Scheduler.init(std.testing.allocator, 8);
+    defer sched.deinit();
+    sched.configure(.{ .spec_helper_cap = 2 }); // Tier-1 = 3 workers (main + helpers 1..2)
+
+    const Ctx = struct {
+        hold: std.atomic.Value(bool) = .init(true),
+        claimed: std.atomic.Value(u32) = .init(0),
+        done: std.atomic.Value(u32) = .init(0),
+    };
+    var ctx: Ctx = .{};
+
+    const Worker = struct {
+        fn run(worker_id: u8, s: *Scheduler, c: *Ctx) void {
+            while (!s.isShutdown()) {
+                if (s.pop(worker_id) orelse s.stealAny(worker_id)) |_| {
+                    _ = c.claimed.fetchAdd(1, .acq_rel);
+                    // Simulate a heavy urgent quantum that triggers Tier-2 scaling.
+                    if (worker_id <= 2) s.maybeScaleWideFromBusy();
+                    while (c.hold.load(.acquire) and !s.isShutdown()) std.Thread.yield() catch {};
+                    _ = c.done.fetchAdd(1, .acq_rel);
+                } else {
+                    if (s.isShutdown()) break;
+                    s.parkWorker(worker_id);
+                }
+            }
+            s.awaitHelpersQuiescent();
+        }
+    };
+
+    try sched.start(Worker.run, &ctx);
+    var i: u32 = 0;
+    while (i < 7) : (i += 1) {
+        try std.testing.expect(sched.submitUrgent(.{ .force_thunk = i }, 0));
+    }
+    try waitFor(&ctx.claimed, 7);
+    try std.testing.expectEqual(@as(u8, 8), sched.activeWorkerCount());
+
+    ctx.hold.store(false, .release);
+    try waitFor(&ctx.done, 7);
+}

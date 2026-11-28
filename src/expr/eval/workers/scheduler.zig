@@ -257,14 +257,47 @@ const monotonicNs = clock.monotonicNs;
 // back onto the critical path at 32 workers.
 const urgent_queue_capacity: u32 = 4096;
 const spec_queue_capacity: u32 = 4096;
-const burst_wake_budget: u32 = 4;
+
+/// Thread-local steal-start rotation. Avoids bouncing a global atomic counter
+/// across cores on every steal probe while keeping victim selection fair.
+threadlocal var steal_cursor: u32 = 0;
+
+inline fn nextStealStart(worker_id: u8, bound: u8) u8 {
+    if (bound <= 1) return 0;
+    var s = steal_cursor;
+    if (s == 0) s = (@as(u32, worker_id) +% 1) *% 0x9e37_79b1;
+    s +%= 0x9e37_79b9;
+    steal_cursor = s;
+    return @intCast((s >> 16) % bound);
+}
+
+inline fn taskQueueHasItems(q: *const TaskQueue) bool {
+    const t = q.top.v.load(.acquire);
+    const b = q.bottom.v.load(.acquire);
+    return @as(i64, @bitCast(b -% t)) > 0;
+}
+
+inline fn taskQueueLen(q: *const TaskQueue) u32 {
+    const t = q.top.v.load(.monotonic);
+    const b = q.bottom.v.load(.monotonic);
+    const diff = @as(i64, @bitCast(b -% t));
+    return if (diff > 0) @intCast(@min(diff, @as(i64, urgent_queue_capacity))) else 0;
+}
 
 /// Cap on helpers concurrently in the idle spin-rescan loop (see
-/// `Scheduler.spinners`). Small pools may all spin; larger pools bound the
-/// number of concurrent queue scans.
-inline fn maxSpinners(worker_count: u8) u32 {
-    return @max(7, @as(u32, worker_count) / 4);
+/// `Scheduler.spinning_mask`). Warm spinners absorb microsecond inter-task
+/// gaps without paying futex wait/wake pairs, while excess helpers past the
+/// cap park in `parked_mask` at zero CPU cost.
+inline fn maxSpinners(active_workers: u8) u32 {
+    return @min(@as(u32, 7), @as(u32, active_workers -| 1));
 }
+
+/// Continuous demand-originated urgent work duration (ns) required before
+/// elastic Tier-2 scaling expands past the Tier-1 core crew (`spec_helper_cap + 1`)
+/// into wider / SMT sibling cores. Filters out sub-4ms option-merge and micro-
+/// batch waves while engaging all host cores on genuinely wide parallel workloads.
+pub const wide_saturation_ns: u64 = 4_000_000;
+const burst_wake_budget: u32 = 4;
 
 pub const Scheduler = struct {
     /// Per-worker, cache-line-padded activity counters. A worker only
@@ -372,11 +405,42 @@ pub const Scheduler = struct {
         start_fn: *const fn (context: *anyopaque) bool,
     };
 
+    const HelperFn = *const fn (worker_id: u8, sched: *Scheduler, raw_ctx: *anyopaque) void;
+
+    fn runHelperEntry(fn_ptr: HelperFn, worker_id: u8, sched: *Scheduler, ctx: *anyopaque) void {
+        _ = sched.controls.booting_helpers.fetchSub(1, .release);
+        fn_ptr(worker_id, sched, ctx);
+    }
+
     const Controls = struct {
         shutdown_flag: std.atomic.Value(bool) = .init(false),
         /// Helpers that have stopped forcing during shutdown.
         stopped_helpers: std.atomic.Value(u32) = .init(0),
         started: std.atomic.Value(bool) = .init(false),
+        /// True once `start()` has armed elastic helper spawning. Allows
+        /// `awaitHelpersQuiescent` to distinguish elastic schedulers from unit
+        /// tests that spawn manual helper threads without calling `start()`.
+        started_once: std.atomic.Value(bool) = .init(false),
+        /// Live worker count (`1` = main only; `1 + k` = main plus helpers `1..k`).
+        /// Frozen across every GC cycle and across shutdown by `spawn_mu`.
+        active_workers: std.atomic.Value(u8) = .init(1),
+        /// Helpers spawned via `std.Thread.spawn` that have not yet entered
+        /// their thread entry. Prevents tight submit/steal bursts from
+        /// over-spawning threads before already-spawned helpers boot.
+        booting_helpers: std.atomic.Value(u32) = .init(0),
+        /// Monotonic timestamp (ns) of the most recent elastic spawn. Bounds
+        /// submitter-side spawns so worker 0 never stalls on repeated thread
+        /// creation during a short burst.
+        last_spawn_ns: std.atomic.Value(u64) = .init(0),
+        /// Monotonic timestamp (ns) when all active helpers first became
+        /// continuously saturated with unclaimed urgent work (0 = not
+        /// saturated; cleared whenever any helper enters spin or park).
+        saturated_since_ns: std.atomic.Value(u64) = .init(0),
+        /// Serializes elastic helper spawning against GC barrier entry and
+        /// shutdown so `active_workers` is invariant while the world is stopped.
+        spawn_mu: sync.BlockingMutex = .{},
+        helper_fn: ?HelperFn = null,
+        helper_ctx: ?*anyopaque = null,
         /// Prevent workers from starting background tasks after demand finishes.
         suppress_background: std.atomic.Value(bool) = .init(false),
         /// Temporarily serialize evaluation while the debugger is active.
@@ -401,17 +465,15 @@ pub const Scheduler = struct {
     };
 
     allocator: std.mem.Allocator,
-    /// Total number of workers, including worker 0 (main). Every
-    /// worker owns a queue, a wake word, and a ready-fiber stack. The
-    /// only structural difference: worker 0 runs on the calling OS
-    /// thread (it's the one delivering the result), so we spawn
-    /// `worker_count - 1` helper threads in `start()`.
+    /// Maximum number of workers, including worker 0 (main). Every worker
+    /// slot owns a queue, a wake word, and a ready-fiber queue; worker 0 runs
+    /// on the calling OS thread, and helpers `1..worker_count-1` spawn
+    /// elastically on demand after `start()`.
     worker_count: u8,
     resources: Resources,
     controls: Controls = .{},
     // Globally hot counters use isolated interference blocks; the comptime
     // check below ensures no neighboring field shares one.
-    next_victim: containers.Isolated(u32),
     /// Monotonic counter handing out fresh fiber ids at allocation.
     /// Fiber ids are scheduler-global so a fiber's identity doesn't
     /// change when it migrates across workers. Used to
@@ -419,26 +481,33 @@ pub const Scheduler = struct {
     next_fiber_id: containers.Isolated(u32),
     /// Total tasks currently pending across all helper queues. Used to
     /// (a) skip submissions when the backlog already saturates helpers
-    /// and (b) skip futex_wake syscalls when at least one helper has
-    /// work to do and is therefore not parked.
+    /// and (b) synchronize pre-park checks against `parked_mask`.
     pending_tasks: containers.Isolated(u32),
-    /// Number of helpers currently in the idle spin-rescan loop
-    /// (parkAndAccount's pre-park spin + immediate rescan). Capped at
-    /// `max_spinners` so at high worker counts the idle scan churn
-    /// (O(N) queue probes per rescan, from every idle worker, burning
-    /// the SMT siblings of busy workers) stays bounded: workers past
-    /// the cap park on their futex immediately and are re-engaged by
-    /// submit-side wakes. Worker 0 is exempt (it's the demand thread).
-    spinners: containers.Isolated(u32),
+    /// Bit `i` (`1 <= i < 64`) is set iff helper `i` is currently in its
+    /// pre-park spin loop (warm and actively polling for work). Lets
+    /// `nudgeHelper` skip futex wakes when enough warm spinners are already
+    /// polling, while respecting the `spec_helper_cap` lane eligibility mask.
+    /// Worker 0 is exempt (it's the demand thread).
+    spinning_mask: containers.Isolated(u64),
     /// Per-lane task counts let idle workers skip empty queue classes.
     /// Increments happen after the queue push
     /// and decrements AFTER the take (same lag discipline as
     /// `pending_tasks`), so a zero is only ever transiently stale — the
     /// spin/wake protocol re-runs the scan within the same pass window.
-    /// Purely advisory: a stale zero skips one scan pass, never a park
-    /// decision (`pending_tasks` still gates those).
     ready_pending: containers.Isolated(u32),
     urgent_pending: containers.Isolated(u32),
+    /// Bit `i` (`1 <= i < 64`) is set iff helper `i` is parked on
+    /// `wake_words[i]`. Submitters wake `@ctz(parked_mask)` (lowest ID first)
+    /// so active work packs densely onto warm cores while excess helpers stay
+    /// asleep at zero CPU cost; `0` means every active helper is busy.
+    parked_mask: containers.Isolated(u64),
+    /// Non-empty victim mask for `ready_queues`: bit `i` set ⇔ `ready_queues[i]`
+    /// holds at least one woken fiber (maintained under each queue's mutex).
+    ready_mask: containers.Isolated(u64),
+    /// Non-empty victim hint for `urgent_queues`: bit `i` set when
+    /// `urgent_queues[i]` has tasks; set lazily on `pushOwn` and cleared lazily
+    /// by stealers with a seq_cst recheck so `stealExcluding` stays O(non-empty).
+    urgent_mask: containers.Isolated(u64),
     /// Non-empty VICTIM masks for the two mutexed spec-ring lanes: bit i
     /// set ⇔ ring i holds at least one task. Stronger than a count — the
     /// steal scan jumps straight to a non-empty victim instead of
@@ -500,7 +569,7 @@ pub const Scheduler = struct {
 
         const ready_queues = try allocator.alloc(ReadyQueue, safe_worker_count);
         errdefer allocator.free(ready_queues);
-        for (ready_queues) |*r| r.* = ReadyQueue.init();
+        for (ready_queues, 0..) |*r, i| r.* = ReadyQueue.init(@intCast(i));
 
         const helper_thread_count: u8 = if (safe_worker_count > 1) safe_worker_count - 1 else 0;
         const threads = try allocator.alloc(std.Thread, helper_thread_count);
@@ -536,12 +605,14 @@ pub const Scheduler = struct {
                 .worker_counters = worker_counters,
                 .fiber_rescue = fiber_rescue,
             },
-            .next_victim = .init(0),
             .next_fiber_id = .init(0),
             .pending_tasks = .init(0),
-            .spinners = .init(0),
+            .spinning_mask = .init(0),
             .ready_pending = .init(0),
             .urgent_pending = .init(0),
+            .parked_mask = .init(0),
+            .ready_mask = .init(0),
+            .urgent_mask = .init(0),
             .novel_mask = .init(0),
             .spec_mask = .init(0),
             .gc_barrier = gc_barrier,
@@ -559,6 +630,43 @@ pub const Scheduler = struct {
 
     pub fn isStarted(self: *const Scheduler) bool {
         return self.controls.started.load(.acquire);
+    }
+
+    /// Number of currently live workers (`1` = main only; `1 + k` = main plus
+    /// helpers `1..k` spawned so far). Frozen across STW GC and shutdown.
+    pub inline fn activeWorkerCount(self: *const Scheduler) u8 {
+        return self.controls.active_workers.load(.acquire);
+    }
+
+    /// Ensure at least `min(target, worker_count)` workers are active (spawned).
+    /// Returns the resulting active worker count (`>= 1`). Used by multi-entry
+    /// `runTopLevels` so independent demanded roots start in parallel immediately.
+    pub fn ensureActiveWorkers(self: *Scheduler, target: u8) u8 {
+        const want: u8 = @max(@as(u8, 1), @min(target, self.worker_count));
+        const cur = self.controls.active_workers.load(.acquire);
+        if (cur >= want) return cur;
+        return self.ensureActiveWorkersSlow(want);
+    }
+
+    noinline fn ensureActiveWorkersSlow(self: *Scheduler, want: u8) u8 {
+        self.controls.spawn_mu.lock();
+        defer self.controls.spawn_mu.unlock();
+        var active = self.controls.active_workers.load(.monotonic);
+        if (self.controls.shutdown_flag.load(.acquire) or !self.controls.started.load(.acquire)) return active;
+        if (!self.gc_barrier.isIdle()) return active;
+        const fn_ptr = self.controls.helper_fn orelse return active;
+        const ctx = self.controls.helper_ctx orelse return active;
+        while (active < want) {
+            _ = self.controls.booting_helpers.fetchAdd(1, .acq_rel);
+            const t = std.Thread.spawn(.{}, runHelperEntry, .{ fn_ptr, active, self, ctx }) catch {
+                _ = self.controls.booting_helpers.fetchSub(1, .release);
+                break;
+            };
+            self.resources.threads[active - 1] = t;
+            active += 1;
+            self.controls.active_workers.store(active, .release);
+        }
+        return active;
     }
 
     pub fn setLazyStart(self: *Scheduler, starter: ?LazyStart) void {
@@ -725,15 +833,34 @@ pub const Scheduler = struct {
         if (node.queued.cmpxchgStrong(0, 1, .acq_rel, .monotonic) != null) {
             return;
         }
-        self.resources.ready_queues[target_worker_id].push(node);
-        _ = self.ready_pending.v.fetchAdd(1, .release);
-        self.wakeWorker(target_worker_id);
+        self.resources.ready_queues[target_worker_id].push(node, &self.ready_mask.v);
+        _ = self.ready_pending.v.fetchAdd(1, .seq_cst);
+        if (target_worker_id == 0) {
+            // Worker 0 (main) is not tracked in `parked_mask`; always wake it.
+            self.wakeWorker(0);
+        } else if (target_worker_id < 64) {
+            const bit: u64 = @as(u64, 1) << @intCast(target_worker_id);
+            if ((self.parked_mask.v.load(.seq_cst) & bit) != 0) {
+                if ((self.parked_mask.v.fetchAnd(~bit, .acq_rel) & bit) != 0) {
+                    self.wakeWorker(target_worker_id);
+                    return;
+                }
+            }
+            // Preferred owner is busy; if no warm spinner is already polling,
+            // wake the lowest-ID parked helper so the woken fiber does not
+            // wait behind the owner's quantum.
+            if (self.spinning_mask.v.load(.seq_cst) == 0) {
+                _ = self.nudgeParkedHelper(self.worker_count);
+            }
+        } else {
+            self.wakeWorker(target_worker_id);
+        }
     }
 
     /// Pop from the given worker's own ready queue.
     pub fn popReady(self: *Scheduler, worker_id: u8) ?*ReadyNode {
         const t0 = rdtscScan();
-        const n = self.resources.ready_queues[worker_id].pop();
+        const n = self.resources.ready_queues[worker_id].pop(&self.ready_mask.v);
         scanEnd("ready_pop", t0, n != null);
         if (n != null) _ = self.ready_pending.v.fetchSub(1, .monotonic);
         return n;
@@ -745,55 +872,62 @@ pub const Scheduler = struct {
     pub fn stealReady(self: *Scheduler, my_worker_id: u8) ?*ReadyNode {
         if (self.worker_count < 2) return null;
         // Stealable-work summary: no woken fiber is sitting anywhere —
-        // skip the O(N) per-peer queue walk (see `ready_pending`).
+        // skip the queue walk (see `ready_pending`).
         if (self.ready_pending.v.load(.monotonic) == 0) return null;
         const t0 = rdtscScan();
-        const start_idx: u8 = @intCast(self.next_victim.v.fetchAdd(1, .monotonic) % self.worker_count);
-        var i: u8 = 0;
-        while (i < self.worker_count) : (i += 1) {
-            const idx = (start_idx + i) % self.worker_count;
-            if (idx == my_worker_id) continue;
-            if (self.resources.ready_queues[idx].pop()) |n| {
+        const bound = @max(self.controls.active_workers.load(.monotonic), @as(u8, 1));
+        const start_idx = nextStealStart(my_worker_id, bound);
+        var m: u64 = self.ready_mask.v.load(.acquire);
+        if (my_worker_id < 64) m &= ~(@as(u64, 1) << @intCast(my_worker_id));
+        while (m != 0) {
+            const hi = m & (~@as(u64, 0) << @intCast(@min(start_idx, 63)));
+            const idx: u8 = @intCast(@ctz(if (hi != 0) hi else m));
+            m &= ~(@as(u64, 1) << @intCast(idx));
+            if (self.resources.ready_queues[idx].pop(&self.ready_mask.v)) |n| {
                 _ = self.ready_pending.v.fetchSub(1, .monotonic);
                 scanEnd("ready_steal", t0, true);
                 return n;
+            }
+        }
+        if (self.worker_count > 64) {
+            var i: u8 = 64;
+            while (i < self.worker_count) : (i += 1) {
+                if (i == my_worker_id) continue;
+                if (self.resources.ready_queues[i].pop(&self.ready_mask.v)) |n| {
+                    _ = self.ready_pending.v.fetchSub(1, .monotonic);
+                    scanEnd("ready_steal", t0, true);
+                    return n;
+                }
             }
         }
         scanEnd("ready_steal", t0, false);
         return null;
     }
 
-    /// Spawn helper threads. Each runs `workerFn(worker_id, sched, ctx)`
-    /// where worker_id ∈ 1..worker_count-1. Worker 0 runs on the
-    /// calling thread and is not spawned here.
+    /// Arm elastic helper spawning. Records `workerFn(worker_id, sched, ctx)`
+    /// without eagerly creating OS threads: helpers `1..worker_count-1` spawn
+    /// on demand as parallel backlog outgrows the currently active workers.
     /// Idempotent: subsequent calls return immediately.
     pub fn start(self: *Scheduler, comptime workerFn: anytype, ctx: anytype) !void {
-        if (self.controls.started.cmpxchgStrong(false, true, .acq_rel, .monotonic) != null) return;
-        if (self.resources.threads.len == 0) return;
-
-        var spawned: usize = 0;
-        errdefer {
-            self.controls.shutdown_flag.store(true, .release);
-            var i: usize = 0;
-            while (i < spawned) : (i += 1) self.wakeWorker(@intCast(i + 1));
-            for (self.resources.threads[0..spawned]) |t| t.join();
-            self.controls.started.store(false, .release);
+        const Ctx = @TypeOf(ctx);
+        comptime {
+            const info = @typeInfo(Ctx);
+            std.debug.assert(info == .pointer and info.pointer.size == .one);
         }
-
-        const Worker = struct {
-            fn run(worker_id: u8, sched: *Scheduler, c: @TypeOf(ctx)) void {
-                workerFn(worker_id, sched, c);
+        const Trampoline = struct {
+            fn run(worker_id: u8, sched: *Scheduler, raw: *anyopaque) void {
+                const typed: Ctx = @ptrCast(@alignCast(raw));
+                workerFn(worker_id, sched, typed);
             }
         };
 
-        for (self.resources.threads, 0..) |*t, i| {
-            t.* = try std.Thread.spawn(.{}, Worker.run, .{
-                @as(u8, @intCast(i + 1)),
-                self,
-                ctx,
-            });
-            spawned += 1;
-        }
+        self.controls.spawn_mu.lock();
+        defer self.controls.spawn_mu.unlock();
+        if (self.controls.started.load(.acquire) or self.controls.shutdown_flag.load(.acquire)) return;
+        self.controls.helper_fn = Trampoline.run;
+        self.controls.helper_ctx = @ptrCast(ctx);
+        self.controls.started_once.store(true, .release);
+        self.controls.started.store(true, .release);
     }
 
     /// Quiescence barrier for shutdown: each helper calls this AFTER its
@@ -806,7 +940,11 @@ pub const Scheduler = struct {
     /// dangling waiters are never walked.
     pub fn awaitHelpersQuiescent(self: *Scheduler) void {
         if (comptime scan_census_on) scanFlush();
-        const helpers: u32 = self.worker_count - 1;
+        const live_workers: u8 = if (self.controls.started_once.load(.acquire))
+            self.controls.active_workers.load(.acquire)
+        else
+            self.worker_count;
+        const helpers: u32 = if (live_workers > 1) live_workers - 1 else 0;
         if (helpers != 0) {
             _ = self.controls.stopped_helpers.fetchAdd(1, .acq_rel);
             while (self.controls.stopped_helpers.load(.acquire) < helpers) std.atomic.spinLoopHint();
@@ -838,10 +976,19 @@ pub const Scheduler = struct {
         // — otherwise shutdown blocks on a helper finishing dead work the
         // result never needed (see force.zig SpeculativeBail).
         self.setSuppressBackground(true);
-        self.controls.shutdown_flag.store(true, .release);
+        // Publish `shutdown_flag` and snapshot `active_workers` under
+        // `spawn_mu` so no elastic spawn can race teardown and every spawned
+        // helper observes the exact final helper count in `awaitHelpersQuiescent`.
+        const spawned: u8 = blk: {
+            self.controls.spawn_mu.lock();
+            defer self.controls.spawn_mu.unlock();
+            self.controls.shutdown_flag.store(true, .release);
+            const active = self.controls.active_workers.load(.acquire);
+            break :blk if (active > 1) active - 1 else 0;
+        };
         var i: u8 = 1;
-        while (i < self.worker_count) : (i += 1) self.wakeWorker(i);
-        for (self.resources.threads) |t| t.join();
+        while (i <= spawned) : (i += 1) self.wakeWorker(i);
+        for (self.resources.threads[0..spawned]) |t| t.join();
     }
 
     /// Enable push-time stamping for the work-stealing flow arrows. Called
@@ -875,22 +1022,234 @@ pub const Scheduler = struct {
         }
     }
 
-    /// Try to become one of the `max_spinners` idle spinners. Returns
+    /// Try to become one of the `maxSpinners` warm spinners. Returns
     /// false when the quota is taken — the caller should park directly
     /// instead of spin-rescanning.
-    pub fn tryBeginSpin(self: *Scheduler) bool {
-        const cap = maxSpinners(self.worker_count);
-        var cur = self.spinners.v.load(.monotonic);
-        while (cur < cap) {
-            if (self.spinners.v.cmpxchgWeak(cur, cur + 1, .acquire, .monotonic)) |actual| {
+    pub fn tryBeginSpin(self: *Scheduler, worker_id: u8) bool {
+        if (worker_id == 0 or worker_id >= 64) return false;
+        if (self.controls.saturated_since_ns.load(.monotonic) != 0)
+            self.controls.saturated_since_ns.store(0, .monotonic);
+        const cap = maxSpinners(self.activeWorkerCount());
+        const bit: u64 = @as(u64, 1) << @intCast(worker_id);
+        var cur = self.spinning_mask.v.load(.monotonic);
+        while (@popCount(cur) < cap) {
+            if (self.spinning_mask.v.cmpxchgWeak(cur, cur | bit, .acq_rel, .monotonic)) |actual| {
                 cur = actual;
             } else return true;
         }
         return false;
     }
 
-    pub fn endSpin(self: *Scheduler) void {
-        _ = self.spinners.v.fetchSub(1, .release);
+    pub fn endSpin(self: *Scheduler, worker_id: u8) void {
+        if (worker_id == 0 or worker_id >= 64) return;
+        const bit: u64 = @as(u64, 1) << @intCast(worker_id);
+        _ = self.spinning_mask.v.fetchAnd(~bit, .seq_cst);
+    }
+
+    /// Eligible bitmask of helpers `1..max_allowed-1` (up to bit 63).
+    inline fn eligibleHelperMask(max_allowed: u8) u64 {
+        if (max_allowed <= 1) return 0;
+        const all: u64 = if (max_allowed >= 64) ~@as(u64, 0) else (@as(u64, 1) << @intCast(max_allowed)) - 1;
+        return all & ~@as(u64, 1);
+    }
+
+    /// Tier-1 fast-ramp ceiling: scales quickly up to the speculative/core
+    /// crew; scaling wider into Tier-2 (`base_cap..worker_count`) requires
+    /// sustained saturation on demand-driven (`urgent`) work.
+    inline fn tier1Cap(self: *const Scheduler) u8 {
+        return @min(self.worker_count, self.config.spec_helper_cap +| 1);
+    }
+
+    /// Wake the lowest-ID parked helper in `1..max_allowed-1`. Packing wakes
+    /// toward low worker IDs keeps active threads on warm cores while excess
+    /// helpers stay asleep on their futex at zero CPU cost.
+    inline fn nudgeParkedHelper(self: *Scheduler, max_allowed: u8) bool {
+        const eligible = eligibleHelperMask(max_allowed);
+        if (eligible != 0) {
+            var parked = self.parked_mask.v.load(.seq_cst) & eligible;
+            while (parked != 0) {
+                const target: u8 = @intCast(@ctz(parked));
+                const bit: u64 = @as(u64, 1) << @intCast(target);
+                const prev = self.parked_mask.v.fetchAnd(~bit, .acq_rel);
+                if (prev & bit != 0) {
+                    self.wakeWorker(target);
+                    return true;
+                }
+                parked = prev & eligible;
+            }
+        }
+        const active = self.controls.active_workers.load(.monotonic);
+        const limit = @min(active, max_allowed);
+        if (limit > 64) {
+            const overflow_n: u8 = limit - 64;
+            self.wakeWorker(64 + nextStealStart(0, overflow_n));
+            return true;
+        }
+        return false;
+    }
+
+    /// Wake up to `max_wakes` lowest-ID parked helpers in `1..max_allowed-1`.
+    fn nudgeParkedHelpers(self: *Scheduler, max_allowed: u8, max_wakes: u32) u32 {
+        var woken: u32 = 0;
+        while (woken < max_wakes) : (woken += 1) {
+            if (!self.nudgeParkedHelper(max_allowed)) break;
+        }
+        return woken;
+    }
+
+    /// Cold wake/elastic-scale check called ONLY on burst start (`prev < 4`)
+    /// or periodically (`(prev & 63) == 0`, or `(urgent_prev & 15) == 0` for
+    /// demand fan-out), keeping the fast push path free of mask/spawn traffic.
+    noinline fn nudgeHelper(self: *Scheduler, allow_wide: bool, backlog: u32) void {
+        const tier1 = self.tier1Cap();
+        const max_allowed: u8 = if (allow_wide) self.worker_count else tier1;
+        if (max_allowed <= 1) return;
+        const tier1_eligible = eligibleHelperMask(tier1);
+
+        // Warm Tier-1 spinners catch tasks in ~50 ns without futex syscalls.
+        const tier1_spinning: u32 = @popCount(self.spinning_mask.v.load(.seq_cst) & tier1_eligible);
+        if (tier1_spinning > 0 and backlog <= tier1_spinning) return;
+
+        // Always prefer waking a parked Tier-1 helper (`1..spec_helper_cap`)
+        // first so narrow bursts stay packed on low-ID physical cores.
+        if (self.nudgeParkedHelper(tier1)) return;
+
+        const active = self.controls.active_workers.load(.monotonic);
+        if (active < tier1) {
+            if (tier1_spinning != 0) return;
+            const threshold: u32 = if (allow_wide or active == 1) 1 else @as(u32, active) * 2;
+            if (backlog < threshold) return;
+            if (active == 1) {
+                self.maybeSpawnHelpers(tier1, 1);
+            } else if (self.controls.booting_helpers.load(.acquire) == 0) {
+                self.maybeSpawnFromSubmit(tier1);
+            }
+            return;
+        }
+
+        // Tier-2 wide wake / scaling (`tier1..worker_count`, genuine demand
+        // fan-out from worker 0 only): only wake parked Tier-2 workers or
+        // expand past `tier1` when worker 0's own demand queue actually holds
+        // a wide wave (`>= tier1` unclaimed tasks).
+        if (!allow_wide or self.worker_count <= tier1) return;
+        const demand_backlog = taskQueueLen(&self.resources.urgent_queues[0]);
+        if (demand_backlog < tier1) return;
+        if (active > tier1) {
+            const wake_n = @min(demand_backlog - tier1 + 1, @as(u32, active - tier1));
+            if (self.nudgeParkedHelpers(self.worker_count, wake_n) != 0) return;
+        }
+        if (active >= self.worker_count) return;
+        const all_eligible = eligibleHelperMask(self.worker_count);
+        if ((self.spinning_mask.v.load(.seq_cst) & all_eligible) != 0) return;
+        self.checkWideSaturation(demand_backlog);
+    }
+
+    noinline fn maybeSpawnFromSubmit(self: *Scheduler, max_allowed: u8) void {
+        const now = monotonicNs();
+        const last = self.controls.last_spawn_ns.load(.monotonic);
+        if (now -| last < 250_000) return;
+        self.maybeSpawnHelpers(max_allowed, 1);
+    }
+
+    inline fn clearWideSaturation(self: *Scheduler) void {
+        if (self.controls.saturated_since_ns.load(.monotonic) != 0)
+            self.controls.saturated_since_ns.store(0, .monotonic);
+    }
+
+    noinline fn checkWideSaturation(self: *Scheduler, _: u32) void {
+        const demand_backlog = taskQueueLen(&self.resources.urgent_queues[0]);
+        const active = self.controls.active_workers.load(.monotonic);
+        if (active >= self.worker_count or demand_backlog < active) return;
+        const now = monotonicNs();
+        const since = self.controls.saturated_since_ns.load(.monotonic);
+        if (since == 0) {
+            _ = self.controls.saturated_since_ns.cmpxchgStrong(0, now, .monotonic, .monotonic);
+            return;
+        }
+        if (now -| since < wide_saturation_ns) return;
+        const booting = self.controls.booting_helpers.load(.monotonic);
+        if (demand_backlog <= booting) return;
+        const want: u8 = @intCast(@min(@as(u32, self.worker_count - active), demand_backlog - booting));
+        self.controls.saturated_since_ns.store(now, .monotonic);
+        self.maybeSpawnHelpers(self.worker_count, want);
+    }
+
+    /// Called by a helper after finishing a demand-originated URGENT quantum
+    /// when its continuous non-idle `urgent_busy_ns` exceeds `wide_saturation_ns`
+    /// (reusing the worker's existing quantum timer — zero extra clock reads!).
+    /// Expands Tier-2 only when worker 0's own demand queue still holds at least
+    /// `active` unclaimed tasks and zero active helpers are idle.
+    pub inline fn maybeScaleWideFromBusy(self: *Scheduler) void {
+        const active = self.controls.active_workers.load(.monotonic);
+        if (active >= self.worker_count) return;
+        if (taskQueueLen(&self.resources.urgent_queues[0]) < active) return;
+        self.maybeScaleWideFromBusySlow();
+    }
+
+    noinline fn maybeScaleWideFromBusySlow(self: *Scheduler) void {
+        const active = self.controls.active_workers.load(.monotonic);
+        if (active >= self.worker_count) return;
+        const demand_backlog = taskQueueLen(&self.resources.urgent_queues[0]);
+        if (demand_backlog < active) return;
+        const eligible = eligibleHelperMask(self.worker_count);
+        if ((self.parked_mask.v.load(.monotonic) & eligible) != 0) return;
+        if ((self.spinning_mask.v.load(.monotonic) & eligible) != 0) return;
+        const booting = self.controls.booting_helpers.load(.monotonic);
+        if (demand_backlog <= booting) return;
+        const want: u8 = @intCast(@min(@as(u32, self.worker_count - active), demand_backlog - booting));
+        self.maybeSpawnHelpers(self.worker_count, want);
+    }
+
+    /// Tier-1 helper-cascade ramp: while `active < tier1Cap`, a helper that
+    /// just stole a task checks whether unclaimed backlog still remains with
+    /// zero idle eligible helpers and binary-doubles up to `tier1Cap` off
+    /// worker 0's critical path. Once `active >= tier1Cap`, steady-state
+    /// steals pay a single L1 read and exit immediately.
+    inline fn maybeCascadeAfterSteal(self: *Scheduler, stealer_id: u8, allow_wide: bool) void {
+        if (stealer_id == 0) return;
+        const tier1 = self.tier1Cap();
+        const active = self.controls.active_workers.load(.monotonic);
+        if (active >= tier1) return;
+        const remaining: u32 = if (allow_wide)
+            self.urgent_pending.v.load(.monotonic)
+        else
+            self.pending_tasks.v.load(.monotonic);
+        const threshold: u32 = if (allow_wide) 1 else @as(u32, active) * 2;
+        if (remaining < threshold) return;
+        const eligible = eligibleHelperMask(tier1);
+        if ((self.parked_mask.v.load(.monotonic) & eligible) != 0) return;
+        if ((self.spinning_mask.v.load(.monotonic) & eligible) != 0) return;
+        const booting = self.controls.booting_helpers.load(.monotonic);
+        if (remaining <= booting) return;
+        const want_new: u8 = @intCast(@min(@as(u32, 2), remaining - booting));
+        self.maybeSpawnHelpers(tier1, want_new);
+    }
+
+    noinline fn maybeSpawnHelpers(self: *Scheduler, max_allowed: u8, count: u8) void {
+        if (!self.controls.spawn_mu.tryLock()) return;
+        defer self.controls.spawn_mu.unlock();
+        if (self.controls.shutdown_flag.load(.acquire) or !self.controls.started.load(.acquire)) return;
+        if (!self.gc_barrier.isIdle()) return;
+        const eligible = eligibleHelperMask(max_allowed);
+        if ((self.spinning_mask.v.load(.acquire) & eligible) != 0) return;
+        // A helper may have parked between our fast-path check and acquiring
+        // `spawn_mu`; wake it instead of spawning another thread.
+        if (self.nudgeParkedHelper(max_allowed)) return;
+        const fn_ptr = self.controls.helper_fn orelse return;
+        const ctx = self.controls.helper_ctx orelse return;
+        var active = self.controls.active_workers.load(.monotonic);
+        var spawned: u8 = 0;
+        while (spawned < count and active < max_allowed and active < self.worker_count) : (spawned += 1) {
+            _ = self.controls.booting_helpers.fetchAdd(1, .acq_rel);
+            const t = std.Thread.spawn(.{}, runHelperEntry, .{ fn_ptr, active, self, ctx }) catch {
+                _ = self.controls.booting_helpers.fetchSub(1, .release);
+                break;
+            };
+            self.resources.threads[active - 1] = t;
+            active += 1;
+            self.controls.active_workers.store(active, .release);
+        }
+        if (spawned != 0) self.controls.last_spawn_ns.store(monotonicNs(), .monotonic);
     }
 
     /// Submit speculative work to the submitter's queue. Idle helpers steal it.
@@ -899,7 +1258,8 @@ pub const Scheduler = struct {
         if (self.config.disable_speculation or self.controls.debug_serial.load(.acquire) or self.controls.no_fanout.load(.acquire)) return false;
         if (submitter_id >= self.worker_count) return false;
         if (!self.ensureStartedForSubmit()) return false;
-        const cap: u32 = @as(u32, self.worker_count - 1) * self.config.spec_backlog_per_helper;
+        const spec_helpers: u32 = @min(@as(u32, self.worker_count - 1), @as(u32, self.config.spec_helper_cap));
+        const cap: u32 = spec_helpers * self.config.spec_backlog_per_helper;
         if (self.pending_tasks.v.load(.monotonic) >= cap) {
             self.bump(submitter_id, "spec_rej");
             return false;
@@ -914,20 +1274,16 @@ pub const Scheduler = struct {
                 self.bump(submitter_id, "spec_rej");
                 return false;
             },
-            .pushed => self.pending_tasks.v.fetchAdd(1, .release),
+            .pushed => self.pending_tasks.v.fetchAdd(1, .seq_cst),
             // Ring overwrite inside our own queue: one task dropped, one
             // added — pending count is unchanged.
             .pushed_evicted => blk: {
                 self.bump(submitter_id, "evicts");
-                break :blk self.pending_tasks.v.load(.monotonic);
+                break :blk self.pending_tasks.v.load(.seq_cst);
             },
         };
-        // Same burst-ramp + periodic re-wake as `pushOwn` (see there).
-        const wake_budget = @min(@as(u32, self.worker_count - 1), burst_wake_budget);
-        if (prev < wake_budget or (prev & 63) == 0) {
-            const wake_idx: u8 = @intCast(self.next_victim.v.fetchAdd(1, .monotonic) % self.worker_count);
-            const target = if (wake_idx == submitter_id) (wake_idx + 1) % self.worker_count else wake_idx;
-            self.wakeWorker(target);
+        if (prev < burst_wake_budget or (prev & 63) == 0) {
+            self.nudgeHelper(false, prev + 1);
         }
         self.bump(submitter_id, "spec_ok");
         return true;
@@ -950,17 +1306,14 @@ pub const Scheduler = struct {
             &self.novel_mask.v,
         )) {
             .full => unreachable, // evicting push never reports full
-            .pushed => self.pending_tasks.v.fetchAdd(1, .release),
+            .pushed => self.pending_tasks.v.fetchAdd(1, .seq_cst),
             .pushed_evicted => blk: {
                 self.bump(submitter_id, "evicts");
-                break :blk self.pending_tasks.v.load(.monotonic);
+                break :blk self.pending_tasks.v.load(.seq_cst);
             },
         };
-        const wake_budget = @min(@as(u32, self.worker_count - 1), burst_wake_budget);
-        if (prev < wake_budget or (prev & 63) == 0) {
-            const wake_idx: u8 = @intCast(self.next_victim.v.fetchAdd(1, .monotonic) % self.worker_count);
-            const target = if (wake_idx == submitter_id) (wake_idx + 1) % self.worker_count else wake_idx;
-            self.wakeWorker(target);
+        if (prev < burst_wake_budget or (prev & 63) == 0) {
+            self.nudgeHelper(false, prev + 1);
         }
         self.bump(submitter_id, "novel_ok");
         return true;
@@ -992,24 +1345,27 @@ pub const Scheduler = struct {
         // submitter's open span and the arrow binds cleanly.
         const push_ts: u64 = if (self.config.trace_flows) monotonicNs() else 0;
         if (!queues[submitter_id].push(.{ .task = task, .push_ts = push_ts })) return false;
-        _ = self.urgent_pending.v.fetchAdd(1, .release);
-        // Ramp worker wakeups at the start of a burst. A single submit
-        // only needs one wake, but fanout submits dozens or thousands of
-        // tasks back-to-back; waking only on 0 -> 1 leaves the burst at
-        // the mercy of whichever helpers happened to be awake already.
-        //
-        // Bound this so steady backlog does not turn every submit into
-        // a futex wake. These wake words also pre-signal workers that
-        // are between the pre-park spin and the futex call.
-        const prev = self.pending_tasks.v.fetchAdd(1, .release);
-        const wake_budget = @min(@as(u32, self.worker_count - 1), burst_wake_budget);
-        // Burst ramp (prev < budget) plus a periodic re-wake under steady
-        // backlog. Every 64th submit into standing work nudges one parked
-        // helper without turning every submit into a futex wake.
-        if (prev < wake_budget or (prev & 63) == 0) {
-            const wake_idx: u8 = @intCast(self.next_victim.v.fetchAdd(1, .monotonic) % self.worker_count);
-            const target = if (wake_idx == submitter_id) (wake_idx + 1) % self.worker_count else wake_idx;
-            self.wakeWorker(target);
+        // `urgent_pending.fetchAdd(.seq_cst)` orders `queues[id].bottom` before
+        // the `urgent_mask` load so a concurrent stealer's seq_cst clear-and-
+        // recheck cannot strand this item.
+        const urgent_prev = self.urgent_pending.v.fetchAdd(1, .seq_cst);
+        if (submitter_id < 64) {
+            const bit: u64 = @as(u64, 1) << @intCast(submitter_id);
+            if ((self.urgent_mask.v.load(.seq_cst) & bit) == 0)
+                _ = self.urgent_mask.v.fetchOr(bit, .release);
+        }
+        // `pending_tasks.fetchAdd(.seq_cst)` orders publication before
+        // `nudgeHelper`'s `parked_mask.load(.seq_cst)` (zero lost wakeups).
+        _ = self.pending_tasks.v.fetchAdd(1, .seq_cst);
+        // Only demand-originated non-sweep tasks (`submitter_id == 0`, not
+        // speculative `force_attrs_sweep`) may wake or expand Tier-2 wide
+        // workers past `spec_helper_cap`. Speculative helper cascades and
+        // sibling sweeps keep urgent priority within Tier-1 without pulling
+        // extra cores into speculative thrash.
+        const allow_wide = submitter_id == 0 and task != .force_attrs_sweep;
+        const wake_step: u32 = if (allow_wide) 15 else 63;
+        if (urgent_prev < burst_wake_budget or (urgent_prev & wake_step) == 0) {
+            self.nudgeHelper(allow_wide, urgent_prev + 1);
         }
         return true;
     }
@@ -1038,7 +1394,9 @@ pub const Scheduler = struct {
             // cache miss. Own-bit test is exact (maintained under the
             // ring's mutex) modulo a racing steal, which the pop re-checks.
             const own_bit: u64 = if (worker_id < 64) @as(u64, 1) << @intCast(worker_id) else 0;
-            if (worker_id >= 64 or self.novel_mask.v.load(.monotonic) & own_bit != 0) {
+            if (worker_id <= self.config.spec_helper_cap and
+                (worker_id >= 64 or self.novel_mask.v.load(.monotonic) & own_bit != 0))
+            {
                 if (self.resources.novel_queues[worker_id].popNewest(&self.novel_mask.v)) |t| {
                     if (lane) |l| l.* = .novel;
                     break :blk t;
@@ -1096,16 +1454,23 @@ pub const Scheduler = struct {
                 _ = self.urgent_pending.v.fetchSub(1, .monotonic);
                 scanEnd("urgent_steal", t0, true);
                 if (lane) |l| l.* = .urgent;
+                self.maybeCascadeAfterSteal(worker_id, true);
                 return t;
             }
             scanEnd("urgent_steal", t0, false);
         }
-        // Novel lane before the bulk backlog; always newest-first.
-        if (self.novel_mask.v.load(.monotonic) != 0 or self.worker_count > 64) {
+        // Novel lane before the bulk backlog; always newest-first. Restricted
+        // to the speculative crew (`worker_id <= spec_helper_cap`) so wide
+        // Tier-2 demand workers stay strictly out of speculative work.
+        if (worker_id <= self.config.spec_helper_cap and
+            (self.novel_mask.v.load(.monotonic) != 0 or self.worker_count > 64))
+        {
             const t1 = rdtscScan();
             if (self.stealSpecExcluding(self.resources.novel_queues, &self.novel_mask.v, worker_id, true, victim, push_ts)) |t| {
                 scanEnd("novel_steal", t1, true);
                 if (lane) |l| l.* = .novel;
+                self.clearWideSaturation();
+                self.maybeCascadeAfterSteal(worker_id, false);
                 return t;
             }
             scanEnd("novel_steal", t1, false);
@@ -1117,6 +1482,8 @@ pub const Scheduler = struct {
             if (self.stealSpecExcluding(self.resources.spec_queues, &self.spec_mask.v, worker_id, false, victim, push_ts)) |t| {
                 scanEnd("spec_steal", t2, true);
                 if (lane) |l| l.* = .spec;
+                self.clearWideSaturation();
+                self.maybeCascadeAfterSteal(worker_id, false);
                 return t;
             }
             scanEnd("spec_steal", t2, false);
@@ -1125,13 +1492,22 @@ pub const Scheduler = struct {
     }
 
     /// Lane-aware pre-park spin probe: is there any work THIS worker is
-    /// allowed to take? Workers past the bulk-spec cap ignore backlog they
-    /// cannot drain.
+    /// allowed to take? Workers past `spec_helper_cap` ignore speculative
+    /// lanes (bulk, novel, and helper cascades) and only take worker 0's
+    /// demand-originated urgent work.
     pub inline fn takableWork(self: *const Scheduler, worker_id: u8) bool {
         if (worker_id <= self.config.spec_helper_cap)
             return self.pending_tasks.v.load(.monotonic) > 0;
-        return self.urgent_pending.v.load(.monotonic) != 0 or
-            self.novel_mask.v.load(.monotonic) != 0;
+        return taskQueueHasItems(&self.resources.urgent_queues[0]);
+    }
+
+    inline fn takableWorkSeqCst(self: *const Scheduler, worker_id: u8) bool {
+        if (worker_id <= self.config.spec_helper_cap)
+            return self.pending_tasks.v.load(.seq_cst) > 0;
+        const q = &self.resources.urgent_queues[0];
+        const t = q.top.v.load(.seq_cst);
+        const b = q.bottom.v.load(.seq_cst);
+        return @as(i64, @bitCast(b -% t)) > 0;
     }
 
     /// Spec-lane steal: newest-first when `lifo` (demand-head-adjacent
@@ -1140,7 +1516,8 @@ pub const Scheduler = struct {
     /// every peer's ring), rotating the start for fairness. Rings past bit 63
     /// use a full-walk tail.
     fn stealSpecExcluding(self: *Scheduler, queues: []SpecQueue, lane_mask: *std.atomic.Value(u64), exclude: u8, lifo: bool, victim: ?*u8, push_ts: ?*u64) ?Task {
-        const start_idx: u8 = @intCast(self.next_victim.v.fetchAdd(1, .monotonic) % self.worker_count);
+        const bound = @max(self.controls.active_workers.load(.monotonic), @as(u8, 1));
+        const start_idx = nextStealStart(exclude, bound);
         var m: u64 = lane_mask.load(.monotonic);
         if (exclude < 64) m &= ~(@as(u64, 1) << @intCast(exclude));
         while (m != 0) {
@@ -1174,17 +1551,55 @@ pub const Scheduler = struct {
     }
 
     fn stealExcluding(self: *Scheduler, queues: []TaskQueue, exclude: u8, victim: ?*u8, push_ts: ?*u64) ?Task {
-        const start_idx: u8 = @intCast(self.next_victim.v.fetchAdd(1, .monotonic) % self.worker_count);
-        var i: u8 = 0;
-        while (i < self.worker_count) : (i += 1) {
-            const idx = (start_idx + i) % self.worker_count;
-            if (idx == exclude) continue;
+        // Tier-2 wide demand workers (`exclude > spec_helper_cap`) pull only
+        // from worker 0's demand queue in O(1), keeping them out of
+        // speculative cascades pushed onto helper urgent queues.
+        if (exclude > self.config.spec_helper_cap) {
+            if (queues[0].steal()) |traced| {
+                _ = self.pending_tasks.v.fetchSub(1, .monotonic);
+                self.bump(exclude, "steals");
+                if (victim) |v| v.* = 0;
+                if (push_ts) |p| p.* = traced.push_ts;
+                return traced.task;
+            }
+            return null;
+        }
+        const bound = @max(self.controls.active_workers.load(.monotonic), @as(u8, 1));
+        const start_idx = nextStealStart(exclude, bound);
+        var m: u64 = self.urgent_mask.v.load(.acquire);
+        if (exclude < 64) m &= ~(@as(u64, 1) << @intCast(exclude));
+        while (m != 0) {
+            const hi = m & (~@as(u64, 0) << @intCast(@min(start_idx, 63)));
+            const idx: u8 = @intCast(@ctz(if (hi != 0) hi else m));
+            const bit: u64 = @as(u64, 1) << @intCast(idx);
+            m &= ~bit;
             if (queues[idx].steal()) |traced| {
                 _ = self.pending_tasks.v.fetchSub(1, .monotonic);
                 self.bump(exclude, "steals");
                 if (victim) |v| v.* = idx;
                 if (push_ts) |p| p.* = traced.push_ts;
                 return traced.task;
+            }
+            // Clear the non-empty hint only when the deque actually looks
+            // empty (not a lost steal CAS), then recheck after the seq_cst
+            // clear so a concurrent `pushOwn` cannot strand its item.
+            if (!taskQueueHasItems(&queues[idx])) {
+                _ = self.urgent_mask.v.fetchAnd(~bit, .seq_cst);
+                if (taskQueueHasItems(&queues[idx]))
+                    _ = self.urgent_mask.v.fetchOr(bit, .release);
+            }
+        }
+        if (self.worker_count > 64) {
+            var i: u8 = 64;
+            while (i < self.worker_count) : (i += 1) {
+                if (i == exclude) continue;
+                if (queues[i].steal()) |traced| {
+                    _ = self.pending_tasks.v.fetchSub(1, .monotonic);
+                    self.bump(exclude, "steals");
+                    if (victim) |v| v.* = i;
+                    if (push_ts) |p| p.* = traced.push_ts;
+                    return traced.task;
+                }
             }
         }
         return null;
@@ -1196,16 +1611,37 @@ pub const Scheduler = struct {
         if (comptime scan_census_on) scanFlush();
         self.bump(worker_id, "parks");
         const word = &self.resources.wake_words[worker_id].word;
-        // Try to atomically transition 0 → "waiting" (still 0; we just check
-        // before sleeping). The futex syscall's "expected" param is the safe
-        // way to avoid lost wakeups: if a wake arrives between our check and
-        // the syscall, the syscall returns immediately.
+        // Consume any pre-park wake signal before publishing `parked_mask`.
         if (word.load(.acquire) != 0) {
             word.store(0, .release);
             return;
         }
         if (self.controls.shutdown_flag.load(.acquire)) return;
+
+        const tracked = worker_id != 0 and worker_id < 64;
+        const bit: u64 = if (tracked) @as(u64, 1) << @intCast(worker_id) else 0;
+        if (tracked) {
+            if (self.controls.saturated_since_ns.load(.monotonic) != 0)
+                self.controls.saturated_since_ns.store(0, .monotonic);
+            // Publish parked status with seq_cst, then re-verify wake_word,
+            // shutdown, GC, ready fibers, and takable tasks. Paired with the
+            // submitter's seq_cst counter bump before `parked_mask.load(.seq_cst)`,
+            // this guarantees zero lost wakeups.
+            _ = self.parked_mask.v.fetchOr(bit, .seq_cst);
+            if (word.load(.acquire) != 0 or
+                self.controls.shutdown_flag.load(.acquire) or
+                self.gc_barrier.requested() or
+                self.ready_pending.v.load(.seq_cst) != 0 or
+                (!self.backgroundSuppressed() and !self.noFanout() and self.takableWorkSeqCst(worker_id)))
+            {
+                _ = self.parked_mask.v.fetchAnd(~bit, .acq_rel);
+                if (word.load(.acquire) != 0) word.store(0, .release);
+                return;
+            }
+        }
+
         sync.Futex.wait(word, 0);
+        if (tracked) _ = self.parked_mask.v.fetchAnd(~bit, .acq_rel);
         // Drain any wake signal that arrived.
         word.store(0, .release);
     }
@@ -1230,22 +1666,28 @@ pub const Scheduler = struct {
 
     /// Try to become the sole collector for this cycle. Returns true to
     /// exactly one worker (the CAS winner); losers should `gcSafepointPark`.
+    /// Serialized against `maybeSpawnHelper` via `spawn_mu` so `active_workers`
+    /// stays frozen for the entire stop-the-world cycle.
     pub fn gcTryBeginCollection(self: *Scheduler) bool {
+        self.controls.spawn_mu.lock();
+        defer self.controls.spawn_mu.unlock();
         return self.gc_barrier.tryBegin();
     }
 
-    /// Collector (worker `collector_id`): wake every worker so parked ones
+    /// Collector (worker `collector_id`): wake every live worker so parked ones
     /// loop to a safepoint, then spin until every *peer* has set its parked
     /// flag. On return the caller is the only running mutator — safe to mark
     /// and sweep.
     pub fn gcWaitAllParked(self: *Scheduler, collector_id: u8) void {
-        // Helpers not yet spawned (`start`) hold no roots and never park: a
-        // collection before the first evaluation (e.g. while a resumed heap
-        // image is verified, serially) waits for no one.
-        if (!self.isStarted()) return;
+        // Helpers not yet spawned hold no roots and never park: a collection
+        // with only worker 0 live waits for no one.
+        const active = self.activeWorkerCount();
+        if (active <= 1) return;
         var id: u8 = 0;
-        while (id < self.worker_count) : (id += 1) self.wakeWorker(id);
-        self.gc_barrier.waitAllParked(collector_id);
+        while (id < active) : (id += 1) {
+            if (id != collector_id) self.wakeWorker(id);
+        }
+        self.gc_barrier.waitAllParkedCount(collector_id, active);
     }
 
     /// Collector: release the peers, then wait until every peer has observed
@@ -1254,7 +1696,7 @@ pub const Scheduler = struct {
     /// parked (or about to re-park with a stale flag) when the next
     /// collection begins.
     pub fn gcEndCollection(self: *Scheduler, collector_id: u8) void {
-        self.gc_barrier.end(collector_id);
+        self.gc_barrier.endCount(collector_id, self.activeWorkerCount());
     }
 
     /// Engine installs the parallel-mark hook (see `GcMarkHook`) once, at
@@ -1303,8 +1745,8 @@ pub const Scheduler = struct {
         // no pair shares one, and no other (read-mostly or cold) field
         // lands inside one. Layout is otherwise the compiler's business,
         // so this is what keeps a future field-shuffle honest.
-        @setEvalBranchQuota(8000);
-        const hot = .{ "next_victim", "next_fiber_id", "pending_tasks", "spinners", "ready_pending", "urgent_pending", "novel_mask", "spec_mask" };
+        @setEvalBranchQuota(12000);
+        const hot = .{ "next_fiber_id", "pending_tasks", "spinning_mask", "ready_pending", "urgent_pending", "parked_mask", "ready_mask", "urgent_mask", "novel_mask", "spec_mask" };
         const blk = std.atomic.cache_line;
         for (@typeInfo(Scheduler).@"struct".fields) |f| {
             if (@sizeOf(f.type) == 0) continue;
@@ -1434,6 +1876,7 @@ test "stealForWorker: each worker excludes its own queue" {
     try std.testing.expect(sched.resources.urgent_queues[2].push(.{ .task = .{ .force_thunk = 200 } }));
     sched.pending_tasks.v.store(2, .release);
     sched.urgent_pending.v.store(2, .release);
+    sched.urgent_mask.v.store((@as(u64, 1) << 1) | (@as(u64, 1) << 2), .release);
 
     // Worker 1 must not steal from its own queue.
     const stolen_by_w1 = sched.stealForWorker(1).?;
@@ -1451,6 +1894,7 @@ test "stealForWorker: each worker excludes its own queue" {
     try std.testing.expect(sched.resources.urgent_queues[1].push(.{ .task = .{ .force_thunk = 7 } }));
     sched.pending_tasks.v.store(1, .release);
     sched.urgent_pending.v.store(1, .release);
+    sched.urgent_mask.v.store(@as(u64, 1) << 1, .release);
     const stolen_by_main = sched.stealForWorker(0).?;
     try std.testing.expectEqual(@as(types.ObjectId, 7), stolen_by_main.force_thunk);
 }

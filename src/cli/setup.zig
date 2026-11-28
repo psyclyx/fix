@@ -22,15 +22,17 @@ pub fn stateDir(init: std.process.Init) []const u8 {
     return if (value.len == 0) default_state_dir else value;
 }
 
-/// Resolve the worker-thread count: an explicit `--workers`, else
-/// `min(12, cpu_count)` (1 when single-threaded).
-/// The default cap limits speculative and idle-thread overhead after demand
-/// parallelism saturates. `--workers` remains available for explicit tuning.
+/// Resolve the maximum worker-thread count: an explicit `--workers`, else
+/// `min(64, cpu_count)` (1 when single-threaded).
+/// Helpers spawn elastically on demand and park at zero cost when idle, so the
+/// default exposes all host cores (up to the 64-bit mask width) without paying
+/// idle-thread or speculative-oversubscription overhead on narrow evaluations.
+/// `--workers` remains available for explicit tuning.
 pub fn workerCount(options: *const args.Options) !u8 {
     return options.workers orelse if (builtin.single_threaded)
         1
     else
-        @intCast(@min(@as(u32, 12), @as(u32, @intCast(try std.Thread.getCpuCount()))));
+        @intCast(@min(@as(u32, 64), @as(u32, @intCast(try std.Thread.getCpuCount()))));
 }
 
 /// Resolve the process capabilities that must be present when the engine's

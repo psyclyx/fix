@@ -93,6 +93,9 @@ pub fn sleepNs(ns: u64) void {
 pub const SpinMutex = if (base_options.tsan_enabled) BlockingMutex else struct {
     inner: std.atomic.Mutex = .unlocked,
 
+    pub fn tryLock(self: *@This()) bool {
+        return self.inner.tryLock();
+    }
     pub fn lock(self: *@This()) void {
         while (!self.inner.tryLock()) std.atomic.spinLoopHint();
     }
@@ -145,6 +148,10 @@ pub const BlockingMutex = struct {
     state: std.atomic.Value(u32) = .init(0),
 
     const spin_attempts: u32 = 40;
+
+    pub fn tryLock(self: *BlockingMutex) bool {
+        return self.state.cmpxchgStrong(0, 1, .acquire, .monotonic) == null;
+    }
 
     pub fn lock(self: *BlockingMutex) void {
         if (self.state.cmpxchgWeak(0, 1, .acquire, .monotonic) == null) return;

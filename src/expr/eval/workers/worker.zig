@@ -89,13 +89,15 @@ const steal_flow: observ.FlowSpec = .{ .category = "scheduler", .name = "steal" 
 /// swept wholesale when the fiber is recycled (see `recycleScratch`).
 pub const InitVmFn = *const fn (ctx: *anyopaque, worker_id: u8, fiber_id: u32, scratch: std.mem.Allocator) anyerror!VM;
 
-/// Number of fibers pre-allocated at Worker.init time. Keeps the
-/// common-case task pickup off the malloc path; the free list still
-/// grows on demand past this if a workload pushes more fibers in
-/// flight than the prewarm count.
-pub const prewarm_fiber_count: u8 = 4;
+/// Number of fibers pre-allocated at Worker.init time. Most tasks run to
+/// completion on one fiber without suspending; keeping this at 1 makes
+/// on-demand helper startup cheap while still growing on demand for bursts
+/// of suspended work.
+pub const prewarm_fiber_count: u8 = 1;
 
-/// Pre-park spin duration in `parkAndAccount`.
+/// Pre-park spin duration in `parkAndAccount`. Warm spinners absorb rapid
+/// microsecond inter-task gaps without futex wait/wake churn; excess helpers
+/// past `maxSpinners` bypass spinning and park cleanly in `parked_mask`.
 const spin_iterations: u32 = 1024;
 
 /// Fiber cost/benefit census (piggybacks on `-Dprof-main`; see
@@ -185,6 +187,10 @@ pub const WorkerFiber = struct {
     /// assignment; the fiber entry uses it to arm the band-scoped creation
     /// budget — urgent tasks are never budgeted.
     current_lane: scheduler_mod.Lane = .spec,
+    /// True when this fiber is executing a demand-originated urgent task
+    /// (stolen from worker 0 and not a speculative `force_attrs_sweep`).
+    /// Drives Tier-2 elastic expansion past `spec_helper_cap`.
+    is_wide_demand: bool = false,
     /// Free-list link. Only the owning worker manipulates this.
     next_free: ?*WorkerFiber,
     /// Stack pages were madvised away while parked on the free list
@@ -293,6 +299,11 @@ pub const Worker = struct {
     /// `inner.resume_`). Excludes the brief pop-ready / pick-task probing
     /// — that bookkeeping is negligible relative to either bucket.
     busy_ns: u64,
+    /// Continuous nanoseconds this worker has spent on `.urgent` (demand-
+    /// driven) quanta without falling back to speculation or parking. Drives
+    /// Tier-2 elastic scaling past `spec_helper_cap` with zero extra clock
+    /// reads (reuses `runFiber`'s existing quantum timer).
+    urgent_busy_ns: u64,
 
     /// Fiber cost/benefit census accumulator (`-Dprof-main` only; see
     /// `prof.FiberLocal`). Owner-thread writes only; flushed to the
@@ -321,6 +332,7 @@ pub const Worker = struct {
             .shutdown_requested = .init(0),
             .idle_ns = 0,
             .busy_ns = 0,
+            .urgent_busy_ns = 0,
         };
         // Prewarm: allocate a handful of fibers up front so the
         // common-case task pickup hits the free list instead of the
@@ -370,6 +382,7 @@ pub const Worker = struct {
         self.fibers.deinit(self.allocator);
         self.scheduler.reportVmStackHighWater(max_vm_sp);
         self.flushTimingToScheduler();
+        self.urgent_busy_ns = 0;
         self.allocator.destroy(self);
     }
 
@@ -477,6 +490,7 @@ pub const Worker = struct {
         // returns). Flush so its timing is visible to schedulerStats()
         // callers before the evaluator deinits.
         self.flushTimingToScheduler();
+        self.urgent_busy_ns = 0;
     }
 
     pub const TopLevelEntry = struct {
@@ -518,8 +532,11 @@ pub const Worker = struct {
 
         // Publish only after every entry owns a fiber, so a very small first
         // input cannot recycle its fiber into a later slot before setup ends.
+        // Ensure enough helpers exist up front so independent top-level roots
+        // start in parallel immediately without waiting for incremental ramp.
+        const active = self.scheduler.ensureActiveWorkers(@intCast(@min(entries.len, @as(usize, self.scheduler.worker_count))));
         for (tops, 0..) |top, i| {
-            const target: u8 = @intCast(i % @as(usize, self.scheduler.worker_count));
+            const target: u8 = @intCast(i % @as(usize, active));
             self.scheduler.enqueueReady(target, &top.ready_node);
         }
 
@@ -531,6 +548,7 @@ pub const Worker = struct {
         }
         self.scheduler.setSuppressBackground(true);
         self.flushTimingToScheduler();
+        self.urgent_busy_ns = 0;
     }
 
     /// One iteration of the drain loop shared by `run` and
@@ -549,6 +567,7 @@ pub const Worker = struct {
             const f = try self.acquireFreeFiber();
             f.current_task = task;
             f.current_lane = lane;
+            f.is_wide_demand = lane == .urgent and task != .force_attrs_sweep and (victim == null or victim.? == 0);
             if (comptime census_on) f.census_class = switch (task) {
                 .force_thunk => switch (lane) {
                     .urgent => .urgent_thunk,
@@ -733,7 +752,23 @@ pub const Worker = struct {
         f.in_runfiber.store(0, .release);
         quantumFinish(f, &run_span);
         const t1 = nanoMonotonic();
-        if (t1 > t0) self.busy_ns += t1 - t0;
+        if (t1 > t0) {
+            const dt = t1 - t0;
+            self.busy_ns += dt;
+            if (f.is_wide_demand) {
+                self.urgent_busy_ns += dt;
+                // Reuses the quantum timer already collected for `busy_ns`:
+                // once a helper has worked continuously on demand-originated
+                // urgent work for >= 2 ms without parking or falling back to
+                // speculation, allow Tier-2 elastic expansion past
+                // `spec_helper_cap`.
+                if (self.worker_id != 0 and self.urgent_busy_ns >= scheduler_mod.wide_saturation_ns) {
+                    self.scheduler.maybeScaleWideFromBusy();
+                }
+            } else {
+                self.urgent_busy_ns = 0;
+            }
+        }
         switch (f.inner.state) {
             .finished => {
                 // Entry returned cleanly. Recycle onto the fiber's
@@ -799,17 +834,17 @@ pub const Worker = struct {
     /// one shared counter is much cheaper.
     fn parkAndAccount(self: *Worker) void {
         const iterations = spin_iterations;
-        // Cap the concurrent idle spinners: at high worker counts the
-        // spin-and-rescan churn from every idle helper (O(N) queue
-        // probes per rescan) burns the SMT siblings of busy workers.
-        // Helpers past the quota park immediately; submit-side wakes
-        // re-engage them when work arrives. Worker 0 always spins —
-        // it's the demand thread and its wake latency is critical.
-        const spin_allowed = self.worker_id == 0 or self.scheduler.tryBeginSpin();
+        // Cap the concurrent idle spinners: warm spinners catch microsecond
+        // bursts without futex churn, while helpers past the quota park
+        // immediately in `parked_mask` and are re-engaged by submit-side wakes.
+        // Worker 0 always spins — it's the demand thread and its wake latency
+        // is critical.
+        const spin_allowed = self.worker_id == 0 or self.scheduler.tryBeginSpin(self.worker_id);
         if (spin_allowed) {
-            defer if (self.worker_id != 0) self.scheduler.endSpin();
+            defer if (self.worker_id != 0) self.scheduler.endSpin(self.worker_id);
             var i: u32 = 0;
             while (i < iterations) : (i += 1) {
+                if (self.scheduler.ready_pending.v.load(.monotonic) != 0) return;
                 // When background work is suppressed (result ready, draining the
                 // tail), the queued backlog won't be pulled — don't treat it as
                 // available work and busy-spin on it.
@@ -822,6 +857,7 @@ pub const Worker = struct {
         }
 
         self.flushTimingToScheduler();
+        self.urgent_busy_ns = 0;
         // Give parked overflow fibers' dirty stacks back to the OS only when
         // the worker is already about to sleep.
         self.sweepFreeStacks();

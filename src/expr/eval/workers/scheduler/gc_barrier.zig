@@ -34,6 +34,10 @@ pub const Barrier = struct {
         return self.state.load(.acquire) == @intFromEnum(State.collecting);
     }
 
+    pub inline fn isIdle(self: *const Barrier) bool {
+        return self.state.load(.acquire) == @intFromEnum(State.idle);
+    }
+
     pub fn tryBegin(self: *Barrier) bool {
         return self.state.cmpxchgStrong(
             @intFromEnum(State.idle),
@@ -44,19 +48,29 @@ pub const Barrier = struct {
     }
 
     pub fn waitAllParked(self: *Barrier, collector_id: u8) void {
-        for (self.worker_parked, 0..) |*flag, id| {
+        self.waitAllParkedCount(collector_id, @intCast(self.worker_parked.len));
+    }
+
+    pub fn waitAllParkedCount(self: *Barrier, collector_id: u8, active_count: u8) void {
+        const count = @min(@as(usize, active_count), self.worker_parked.len);
+        for (self.worker_parked[0..count], 0..) |*flag, id| {
             if (id == collector_id) continue;
             while (!flag.load(.acquire)) std.atomic.spinLoopHint();
         }
     }
 
     pub fn end(self: *Barrier, collector_id: u8) void {
+        self.endCount(collector_id, @intCast(self.worker_parked.len));
+    }
+
+    pub fn endCount(self: *Barrier, collector_id: u8, active_count: u8) void {
         // Let this cycle's peers leave, but keep the barrier unavailable to a
         // new collector until every parked flag from this generation is down.
         // A reusable boolean has an ABA window here: a second collector can
         // raise it again while a slow peer is still leaving the first cycle.
+        const count = @min(@as(usize, active_count), self.worker_parked.len);
         self.state.store(@intFromEnum(State.releasing), .release);
-        for (self.worker_parked, 0..) |*flag, id| {
+        for (self.worker_parked[0..count], 0..) |*flag, id| {
             if (id == collector_id) continue;
             while (flag.load(.acquire)) std.atomic.spinLoopHint();
         }

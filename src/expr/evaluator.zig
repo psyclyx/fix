@@ -1633,7 +1633,12 @@ pub const Engine = struct {
         }
         // `manifestNextId` already applied the dedup + budget gate; submit
         // directly (prefetchPathConst would re-check `seen` and drop these).
-        var seeds: usize = self.execution.worker_count;
+        // Bound initial manifest seeds by the speculative helper crew so wide
+        // machines do not front-load 32+ speculative import tasks before demand.
+        var seeds: usize = @min(
+            @as(usize, self.execution.worker_count),
+            @as(usize, self.execution.scheduler.config.spec_helper_cap) +| 1,
+        );
         while (seeds > 0) : (seeds -= 1) {
             const path_id = self.manifestNextId() orelse break;
             _ = self.execution.scheduler.submit(.{ .import_prefetch = path_id }, worker_id_mod.currentId());
@@ -3885,9 +3890,10 @@ fn gcContext(ev: *Engine) gc_controller.Context {
         .imports = &ev.sources.imports,
         .builtins_value = &ev.builtins_value,
         .env_map = ev.sources.env_map,
-        // Unspawned helpers can't mark or sweep: a collection before the
-        // first evaluation (a resumed image's verification pass) runs serial.
-        .worker_count = if (ev.execution.scheduler.isStarted()) ev.execution.worker_count else 1,
+        // Unspawned helpers hold no roots and cannot mark or sweep: size each
+        // collection to the live spawned worker count (frozen across STW by
+        // `Scheduler.gcTryBeginCollection`).
+        .worker_count = ev.execution.scheduler.activeWorkerCount(),
         .gc_budget_bytes = ev.collection.budget_bytes,
         .image_bootstrap_end = ev.image_bootstrap_end,
         .tracer = &ev.collection.tracer,

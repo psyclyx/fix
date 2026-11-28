@@ -26,9 +26,9 @@ fn envEnabled(env: ?*const EnvMap, name: []const u8, fallback: bool) bool {
 }
 
 fn resolveSibling(config: *scheduler_mod.Config, env: ?*const EnvMap, worker_count: u8) void {
-    // Sibling prefetch needs helpers and is bounded at wider pools to avoid
-    // duplicating the general speculative lanes.
-    config.sibling_prefetch = envEnabled(env, "FIX_SIBLING", worker_count > 1 and worker_count <= 16);
+    // Sibling prefetch runs whenever helpers are available; bulk speculation
+    // is independently bounded by `spec_helper_cap`, so wide pools stay safe.
+    config.sibling_prefetch = envEnabled(env, "FIX_SIBLING", worker_count > 1);
     config.sibling_min = envInt(u32, env, "FIX_SIBLING_MIN") orelse 16;
     config.sibling_max = envInt(u32, env, "FIX_SIBLING_MAX") orelse 64;
     if (envInt(u64, env, "FIX_SIBLING_BUDGET")) |budget| {
@@ -106,8 +106,9 @@ pub fn resolve(
     // First-time chunk speculation uses the novel lane whenever helpers exist.
     config.spec_novel = envEnabled(env, "FIX_SPEC_NOVEL", worker_count > 1);
 
-    // Limit bulk speculation drainers in wide pools. 255 disables the cap.
-    config.spec_helper_cap = envInt(u8, env, "FIX_SPEC_HELPERS") orelse 16;
+    // Limit bulk speculation drainers and backlog in wide pools. Demand-driven
+    // fan-out still scales across all available workers. 255 disables the cap.
+    config.spec_helper_cap = envInt(u8, env, "FIX_SPEC_HELPERS") orelse 9;
 
     // Priority inheritance when demand blocks on a speculatively-owned
     // thunk (rescue): mark it demanded, flag the owning fiber, route its

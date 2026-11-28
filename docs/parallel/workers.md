@@ -6,11 +6,7 @@ runs.*
 
 ## Worker model
 
-`--workers N` uses **N total worker threads**: **N−1 spawned helpers** plus
-**worker 0 on the calling thread**. They share the same queue and fiber
-machinery. Worker 0 additionally launches and returns the top-level demand
-fiber, and a few policies recognize that role; for example, it is exempt from
-the helper spinner cap. The scheduler spawns only workers `1..N−1`.
+`--workers N` sets the maximum worker count to **N total workers**: up to **N−1 elastically spawned helpers** plus **worker 0 on the calling thread**. They share the same queue and fiber machinery. Worker 0 additionally launches and returns the top-level demand fiber, and a few policies recognize that role; for example, it is exempt from the helper spinner cap. The scheduler spawns helpers `1..N−1` on demand rather than eagerly in `start()`.
 
 Each worker `i` owns (see [scheduler](scheduler.md) for the queue internals):
 
@@ -21,7 +17,7 @@ Each worker `i` owns (see [scheduler](scheduler.md) for the queue internals):
 
 Creating a fiber costs a 16 MiB virtual `mmap` plus a VM; [`reset`](fibers.md)ting one is a single trampoline-slot store — so workers pool them:
 
-- **Prewarm** `prewarm_fiber_count = 4` fibers per worker at `Worker.init`; **grow on demand** when more blocking work is in flight than the pool holds. There is no fixed pool size.
+- **Prewarm** `prewarm_fiber_count = 1` fiber per worker at `Worker.init`; **grow on demand** when more blocking work is in flight than the pool holds. Most tasks complete without suspending, so a single prewarmed fiber keeps elastic helper startup cheap while avoiding fixed pool limits.
 - `acquireFreeFiber` pops the free-list LIFO or allocates a fresh slot; a
   finished fiber is **`reset` in place** (stack pointer rewound, new entry/arg
   installed) rather than freed and re-allocated.
@@ -60,7 +56,7 @@ The **`Engine`** (defined in `evaluator.zig`) holds the state shared across all 
 - **chunk registry** (compiled [bytecode](../compiler/pipeline.md)), **[intern](../runtime/interning.md) table**, **[heap](../runtime/heap.md)**, **scheduler**, **file/[import](imports.md) caches**, [derivation](../derivation/model.md) caches.
 - Cross-worker sharing goes through the heap and interned tables, which *are* concurrency-safe; the hot per-fiber allocation path takes no lock because it lands in the fiber's private scratch arena.
 
-`scheduler.start(helperLoop, evaluator)` spawns the `N−1` helper threads (thread ids `1..N−1`); a `started` compare-and-swap makes a second call a no-op. Per-eval mutable state — diagnostics, the trace arena, retained AST arenas — is mutex-protected because concurrent helper [imports](imports.md) touch it.
+`scheduler.start(helperLoop, evaluator)` arms elastic helper spawning (recording the helper entry and context without eagerly creating threads); helpers `1..N−1` spawn on demand as backlog grows (or up front via `ensureActiveWorkers` for multi-entry `runTopLevels`), and a `started` guard makes a second call a no-op. Per-eval mutable state — diagnostics, the trace arena, retained AST arenas — is mutex-protected because concurrent helper [imports](imports.md) touch it.
 
 ## Top-level evaluation
 
