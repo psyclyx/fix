@@ -18,6 +18,7 @@ const access = @import("access.zig");
 const strictness = @import("strictness.zig");
 const demand_prefix = @import("demand_prefix.zig");
 const refs_mod = @import("refs.zig");
+const binding_order = @import("binding_order.zig");
 const lambda = @import("lambda.zig");
 const thunks = @import("thunks.zig");
 const let_float = @import("let_float.zig");
@@ -46,11 +47,15 @@ const no_single_leaf = std.math.maxInt(u32);
 const LetClassification = struct {
     kinds: []LetBindingKind,
     rhs_edges: []RhsEdge,
+    /// Root binding indices (`slot_first[s]`) in dependency-first SCC order
+    /// for Pass-2 initialization.
+    pass2_order: []u32,
     groups: BindingGroups,
 
     fn deinit(self: *LetClassification, allocator: std.mem.Allocator) void {
         allocator.free(self.kinds);
         allocator.free(self.rhs_edges);
+        allocator.free(self.pass2_order);
         self.groups.deinit(allocator);
     }
 };
@@ -133,7 +138,7 @@ fn compileLetInBody(self: *Compiler, node: *const Node, tail_body: bool) anyerro
 }
 
 const LetBindingKind = enum { unreferenced, literal, uncaptured, needs_cell };
-const InheritState = struct { slot: u16, initialized: bool = false };
+const InheritState = struct { slot: u16, owner_idx: u32, initialized: bool = false };
 
 /// Immutable analysis result consumed by the two bytecode-emission passes.
 /// All arrays are region-local to one `let`.
@@ -142,13 +147,22 @@ const LetPlan = struct {
     name_ids: []InternId,
     eager: []bool,
     groups: BindingGroups,
+    /// Root binding indices in dependency-first SCC order for Pass-2 lazy
+    /// initialization (acyclic dependencies fill before their referrers).
+    pass2_order: []u32,
     /// Binding indices PROVABLY forced first (in order) when the body runs —
-    /// see `demand_prefix.analyze`. Emitted as direct evaluations into
-    /// their slots (no thunk), after every sibling thunk exists, so forward
-    /// references hold and eager order equals lazy order exactly.
+    /// see `demand_prefix.analyze`. Split at `pre_lazy_len`:
+    ///   - `strict_prefix[0..pre_lazy_len]` (Pass 1.5) depend only on outer
+    ///     scope, Pass-1 literals, and earlier Pass-1.5 members, so they
+    ///     evaluate BEFORE Pass 2 — lazy siblings capture their finished
+    ///     WHNF values directly instead of demoting them back to thunks.
+    ///   - `strict_prefix[pre_lazy_len..]` (Pass 3) may reference lazy
+    ///     siblings, so they evaluate AFTER Pass 2 once all sibling thunks
+    ///     exist.
     strict_prefix: []u32,
+    pre_lazy_len: usize,
     /// Membership mask over `strict_prefix` (indexed by binding index):
-    /// pass 2 skips these initializers; pass 3 evaluates them in order.
+    /// pass 2 skips these initializers; passes 1.5 and 3 evaluate them.
     in_prefix: []bool,
 
     fn init(self: *Compiler, bindings: []const Node.Binding, body: *const Node) !LetPlan {
@@ -156,6 +170,8 @@ const LetPlan = struct {
         defer self.allocator.free(classification.rhs_edges);
         const kinds = classification.kinds;
         errdefer self.allocator.free(kinds);
+        const pass2_order = classification.pass2_order;
+        errdefer self.allocator.free(pass2_order);
         var groups = classification.groups;
         errdefer groups.deinit(self.allocator);
 
@@ -182,9 +198,7 @@ const LetPlan = struct {
 
         // Strict-prefix eligibility per binding: a single plain leaf of a
         // computational (non-structural) shape, non-recursive and cell-free.
-        // Cell-backed bindings are excluded: an earlier sibling captured the
-        // cell as a lazy handle, and eager evaluation would leave no thunk
-        // in it for that capture to force.
+        // Cell-backed (cyclic) bindings stay lazy.
         const prefix_bindings = try self.allocator.alloc(demand_prefix.Binding, bindings.len);
         defer self.allocator.free(prefix_bindings);
         for (bindings, kinds, name_ids, prefix_bindings, 0..) |binding, kind, name_id, *pb, index| {
@@ -218,52 +232,68 @@ const LetPlan = struct {
         errdefer self.allocator.free(in_prefix);
         @memset(in_prefix, false);
         for (prefix.items) |i| in_prefix[i] = true;
-        let_float.bumpPrefixMembers(self.let_float.stats, prefix.items.len);
 
-        // Validate the prefix against sibling references: a member may only
-        // be referenced by LATER members (their pass-3 evaluations read its
-        // filled slot). A reference from a lazy sibling (its pass-2 thunk
-        // would capture the unset slot) or from an EARLIER member (its eager
-        // evaluation would read the unset slot — the transitive version of
-        // this is how the old single-binding elision could force an unset
-        // cell) demotes the member back to a lazy thunk, which is always
-        // sound: the remaining members' demand-order justifications don't
-        // depend on HOW a preceding binding gets forced, only that it is.
-        // Demotions cascade (a demoted member is itself a lazy referencer).
-        var pos = try self.allocator.alloc(u32, bindings.len);
+        // Partition the prefix into Pass 1.5 (pre-lazy) and Pass 3 (post-lazy).
+        // Pass 1.5 members only reference outer scope, Pass-1 literals, and
+        // earlier Pass-1.5 members, so they evaluate BEFORE Pass 2 — lazy
+        // siblings capture their finished slots directly without demoting them.
+        const pos = try self.allocator.alloc(u32, bindings.len);
         defer self.allocator.free(pos);
+        @memset(pos, std.math.maxInt(u32));
+        for (prefix.items, 0..) |bi, k| pos[bi] = @intCast(k);
+
+        var pre_lazy_len: usize = 0;
+        for (prefix.items, 0..) |bi, k| {
+            var ok = true;
+            for (classification.rhs_edges) |edge| {
+                if (edge.from != bi) continue;
+                if (kinds[edge.to] == .unreferenced or kinds[edge.to] == .literal) continue;
+                if (pos[edge.to] >= k) {
+                    ok = false;
+                    break;
+                }
+            }
+            if (!ok) break;
+            pre_lazy_len = k + 1;
+        }
+
+        // Validate the post-lazy suffix (`prefix[pre_lazy_len..]`) against
+        // sibling references: a Pass-3 member may only be referenced by LATER
+        // Pass-3 members (never by a Pass-2 lazy sibling, Pass-1.5 member, or
+        // earlier Pass-3 member). Demoting a Pass-3 member truncates any later
+        // suffix member as well so Pass 3 never evaluates a later binding ahead
+        // of an earlier demoted binding's error or effect.
         var changed = true;
         while (changed) {
             changed = false;
             @memset(pos, std.math.maxInt(u32));
             for (prefix.items, 0..) |bi, k| pos[bi] = @intCast(k);
+            var first_demoted: usize = prefix.items.len;
             for (classification.rhs_edges) |edge| {
                 if (!in_prefix[edge.to]) continue;
+                if (pos[edge.to] < pre_lazy_len) continue; // Pass 1.5: already filled before Pass 2
                 if (kinds[edge.from] == .unreferenced) continue; // dead RHS never compiles
-                const from_lazy = !in_prefix[edge.from];
-                if (from_lazy or pos[edge.from] < pos[edge.to]) {
-                    in_prefix[edge.to] = false;
-                    changed = true;
+                const from_post_lazy = in_prefix[edge.from] and pos[edge.from] >= pre_lazy_len;
+                if (!from_post_lazy or pos[edge.from] < pos[edge.to]) {
+                    if (pos[edge.to] < first_demoted) first_demoted = pos[edge.to];
                 }
             }
-            if (changed) {
-                var w: usize = 0;
-                for (prefix.items) |bi| {
-                    if (in_prefix[bi]) {
-                        prefix.items[w] = bi;
-                        w += 1;
-                    }
-                }
-                prefix.shrinkRetainingCapacity(w);
+            if (first_demoted < prefix.items.len) {
+                for (prefix.items[first_demoted..]) |bi| in_prefix[bi] = false;
+                prefix.shrinkRetainingCapacity(first_demoted);
+                changed = true;
             }
         }
+        let_float.bumpPrefixMembers(self.let_float.stats, prefix.items.len);
 
         return .{
             .kinds = kinds,
             .name_ids = name_ids,
             .eager = eager,
             .groups = groups,
+            .pass2_order = pass2_order,
             .strict_prefix = try prefix.toOwnedSlice(self.allocator),
+            .pre_lazy_len = pre_lazy_len,
             .in_prefix = in_prefix,
         };
     }
@@ -272,6 +302,7 @@ const LetPlan = struct {
         allocator.free(self.kinds);
         allocator.free(self.name_ids);
         allocator.free(self.eager);
+        allocator.free(self.pass2_order);
         self.groups.deinit(allocator);
         allocator.free(self.strict_prefix);
         allocator.free(self.in_prefix);
@@ -307,10 +338,11 @@ fn declareInheritSlots(
 ) !void {
     const inherit_name = "\x00inherit-source";
     const inherit_name_id = try self.intern.intern(inherit_name);
-    for (bindings, kinds) |binding, kind| {
+    for (bindings, kinds, 0..) |binding, kind, idx| {
         if (binding.inherit_group == 0 or kind == .unreferenced or states.contains(binding.inherit_group)) continue;
         try states.put(self.allocator, binding.inherit_group, .{
             .slot = try scope.declareLocal(self, inherit_name, inherit_name_id),
+            .owner_idx = @intCast(idx),
         });
     }
 }
@@ -321,11 +353,30 @@ fn emitBindingInitializers(
     plan: LetPlan,
     inherit_states: *std.AutoHashMapUnmanaged(u32, InheritState),
 ) !void {
-    for (bindings, plan.kinds, 0..) |binding, kind, index| {
-        if (!plan.groups.firstAt(index)) continue;
+    // Pass 1.5 — pre-lazy strict prefix: bindings provably forced first that
+    // depend only on outer scope, Pass-1 literals, and earlier Pass-1.5
+    // members. Evaluating them before Pass 2 fills their slots with WHNF
+    // values so lazy siblings can capture them directly without thunks.
+    for (plan.strict_prefix[0..plan.pre_lazy_len]) |index| {
+        const binding = bindings[index];
+        const leaf = plan.groups.singleLeaf(bindings, index).?;
+        const name = attr_names.span(self, binding.path[0]);
+        const slot = scope.resolveLocal(self, name) orelse return error.UndefinedVariable;
+        self.armRecursiveName(plan.name_ids[index]);
+        try self.compileNode(leaf.expr);
+        self.name_hint = null;
+        try emit.emitSetLocal(self, slot);
+    }
+
+    // Pass 2 — lazy siblings in dependency-first SCC order: every acyclic
+    // `.uncaptured` dependency fills its slot before any sibling that
+    // captures it, so only genuinely cyclic bindings need `.needs_cell`.
+    for (plan.pass2_order) |index| {
+        const binding = bindings[index];
+        const kind = plan.kinds[index];
         if (kind == .literal or kind == .unreferenced) continue;
-        // Strict-prefix members get no thunk at all: pass 3 below evaluates
-        // them directly into their slots once every sibling thunk exists.
+        // Strict-prefix members get no thunk at all: passes 1.5 / 3 evaluate
+        // them directly into their slots.
         if (plan.in_prefix[index]) continue;
         const name = attr_names.span(self, binding.path[0]);
         const slot = scope.resolveLocal(self, name) orelse return error.UndefinedVariable;
@@ -334,7 +385,12 @@ fn emitBindingInitializers(
         if (binding.inherit_group != 0) {
             const state = inherit_states.getPtr(binding.inherit_group) orelse return error.InvalidAttributePath;
             if (!state.initialized) {
-                const inherited = ast.unwrapParens(binding.expr);
+                // Always compile the source expression from the inherit group's
+                // first live member in source order: `let_float` only walks and
+                // rewrites the group owner's cloned source AST, never later
+                // members' clones.
+                const owner_binding = bindings[state.owner_idx];
+                const inherited = ast.unwrapParens(owner_binding.expr);
                 if (inherited.tag != .attr_path or inherited.data.attr_path.segments.len != 1)
                     return error.InvalidAttributePath;
                 try thunks.compileThunk(self, inherited.data.attr_path.root);
@@ -353,13 +409,10 @@ fn emitBindingInitializers(
         }
     }
 
-    // Pass 3 — the strict prefix: bindings the body PROVABLY forces first,
-    // evaluated directly into their slots in demand order (dependencies
-    // before dependents, so a chain member reads its precursor's finished
-    // value). All lazy siblings already hold their thunks, so forward
-    // references resolve; evaluation order — including which error surfaces
-    // first — is exactly what lazy evaluation would have produced.
-    for (plan.strict_prefix) |index| {
+    // Pass 3 — post-lazy strict prefix: bindings provably forced first that
+    // reference lazy siblings, evaluated in exact demand order once all
+    // sibling thunks exist.
+    for (plan.strict_prefix[plan.pre_lazy_len..]) |index| {
         const binding = bindings[index];
         const leaf = plan.groups.singleLeaf(bindings, index).?;
         const name = attr_names.span(self, binding.path[0]);
@@ -470,16 +523,36 @@ fn classifyLetBindings(self: *Compiler, bindings: []const Node.Binding, body: *c
         .index = 0,
     };
     defer rhs_marker.edges.deinit(self.allocator);
+    // Track the first binding in source order per `inherit_group`: `let_float`
+    // only rewrites that owner's cloned source AST, and Pass 2 always compiles
+    // the shared source thunk from that owner, so every member of the group
+    // must take its dependency edges from the owner's source expression.
+    var inherit_owner_expr: std.AutoHashMapUnmanaged(u32, *const Node) = .empty;
+    defer inherit_owner_expr.deinit(self.allocator);
+    for (bindings) |binding| {
+        if (binding.inherit_group == 0) continue;
+        const gop = try inherit_owner_expr.getOrPut(self.allocator, binding.inherit_group);
+        if (!gop.found_existing) gop.value_ptr.* = binding.expr;
+    }
+
     for (bindings, 0..) |binding, i| {
         if (binding.path.len > 1) {
             // Nested-path bindings synthesise an attr-set thunk
-            // whose captures we don't statically track; conservative:
-            // any such binding "references" every other.
+            // whose merge/duplicate diagnostics must stay alive.
             any_path_nested = true;
         }
+        const slot = slot_of[i];
+        const sole_member = group_offsets[slot + 1] - group_offsets[slot] == 1;
+        // `let inherit x; in …` resolves `x` strictly outside this `let`
+        // (via `skip_local_slot`), so it introduces no sibling dependency edge.
+        if (sole_member and binding.path.len == 1 and binding.inherit_outer) continue;
         rhs_marker.stamp += 1;
-        rhs_marker.index = slot_first[slot_of[i]];
-        refs_mod.walkReferencedNames(self, binding.expr, &rhs_marker);
+        rhs_marker.index = slot_first[slot];
+        const walk_expr = if (binding.inherit_group != 0)
+            inherit_owner_expr.get(binding.inherit_group) orelse binding.expr
+        else
+            binding.expr;
+        refs_mod.walkReferencedNames(self, walk_expr, &rhs_marker);
         // Dotted tail segments may interpolate (`a."${x}" = 1;`): the
         // group's thunk compiles them, so they are RHS references too.
         for (binding.path[1..]) |seg| refs_mod.walkIdentifiersInSpan(self, seg, &rhs_marker);
@@ -508,19 +581,37 @@ fn classifyLetBindings(self: *Compiler, bindings: []const Node.Binding, body: *c
             kinds[i] = .literal;
             continue;
         }
-        // A binding needs its cell when some RHS at-or-before it (earlier
-        // sibling, or itself via self-recursion) mentions the name: that's
-        // exactly the set whose pass-2 compile would capture before the
-        // slot is filled.
-        if (rhs_counts[slot] > 0 and rhs_first[slot] <= i) {
-            kinds[i] = .needs_cell;
-        } else {
-            kinds[i] = .uncaptured;
+        kinds[i] = .uncaptured;
+    }
+
+    // Dependency-first SCC ordering over live, non-literal root groups: only
+    // bindings participating in a directed cycle (or self-recursion) require
+    // mutable cells; every acyclic forward-referenced binding initializes
+    // before its referrers in Pass 2 as a plain `.uncaptured` local.
+    var slot_edges: std.ArrayListUnmanaged(binding_order.Edge) = .empty;
+    defer slot_edges.deinit(self.allocator);
+    try slot_edges.ensureTotalCapacity(self.allocator, rhs_marker.edges.items.len);
+    for (rhs_marker.edges.items) |edge| {
+        if (kinds[edge.from] == .unreferenced or kinds[edge.to] == .unreferenced or kinds[edge.to] == .literal) continue;
+        slot_edges.appendAssumeCapacity(.{ .from = slot_of[edge.from], .to = slot_of[edge.to] });
+    }
+    var scc = try binding_order.analyze(self.allocator, slot_count, slot_edges.items);
+    defer scc.deinit(self.allocator);
+
+    const pass2_order = try self.allocator.alloc(u32, slot_count);
+    errdefer self.allocator.free(pass2_order);
+    for (scc.order, pass2_order) |slot, *out_idx| {
+        const first_idx = slot_first[slot];
+        out_idx.* = first_idx;
+        if (kinds[first_idx] == .uncaptured and scc.needs_cell[slot]) {
+            kinds[first_idx] = .needs_cell;
         }
     }
+
     return .{
         .kinds = kinds,
         .rhs_edges = try rhs_marker.edges.toOwnedSlice(self.allocator),
+        .pass2_order = pass2_order,
         .groups = .{
             .slot_of = slot_of,
             .slot_first = slot_first,
@@ -663,7 +754,7 @@ fn nthLeafMember(bindings: []const Node.Binding, members: []const u32, n: usize)
 /// computational expression whose strict evaluation is exactly what
 /// forcing the binding-thunk would have done.
 pub fn isEagerEvalShape(expr: *const Node) bool {
-    return switch (expr.tag) {
+    return switch (ast.unwrapParens(expr).tag) {
         .attr_set, .lambda, .lambda_attrs, .list => false,
         else => true,
     };

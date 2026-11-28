@@ -22,6 +22,8 @@ const literals = @import("literals.zig");
 const access = @import("access.zig");
 const deferred_table = @import("deferred_table.zig");
 const attr_names = @import("attr_names.zig");
+const refs_mod = @import("refs.zig");
+const binding_order = @import("binding_order.zig");
 
 const Compiler = compiler_mod.Compiler;
 const Node = compiler_mod.Node;
@@ -103,13 +105,16 @@ fn compileMixedRecursiveAttrEntryViews(self: *Compiler, entries: []const AttrEnt
     try scope.beginScope(self);
     errdefer scope.endScope(self);
 
-    try declareRecursiveAttrLocals(self, initial.groups);
+    const overrides_id = try recursiveOverridesId(self, initial.groups);
+    var rec_plan = try planRecursiveAttrOrder(self, initial.groups, static_entries, overrides_id != null);
+    defer rec_plan.deinit(self.allocator);
+
+    try declareRecursiveAttrLocals(self, initial.groups, rec_plan.needs_cell);
     const prepared = try prepareInheritSourcesInCurrentScope(self, static_entries);
     defer if (prepared) |p| self.allocator.free(p);
     var grouped = if (prepared) |p| try attrEntryGroups(self, p) else initial;
     defer if (prepared != null) grouped.deinit(self.allocator);
-    const overrides_id = try recursiveOverridesId(self, grouped.groups);
-    try compileRecursiveAttrCells(self, grouped.groups, overrides_id != null);
+    try compileRecursiveAttrCells(self, grouped.groups, rec_plan, overrides_id != null);
     try emitRecursiveAttrObject(self, grouped.groups);
     if (overrides_id) |id| try emit.emitApplyOverrides(self, id);
 
@@ -412,11 +417,14 @@ fn compileRecursiveAttrEntries(self: *Compiler, entries: []const AttrEntryView) 
     try scope.beginScope(self);
     errdefer scope.endScope(self);
 
-    // Recursive names must exist as cells before the inherit-source thunk is
-    // created, so a source expression can safely capture any sibling.
+    // Recursive names must exist as locals (with cells for cyclic / inherit-
+    // referenced / overridden groups) before inherit-source thunks are created.
     var initial = try attrEntryGroups(self, entries);
     defer initial.deinit(self.allocator);
-    try declareRecursiveAttrLocals(self, initial.groups);
+    const overrides_id = try recursiveOverridesId(self, initial.groups);
+    var rec_plan = try planRecursiveAttrOrder(self, initial.groups, entries, overrides_id != null);
+    defer rec_plan.deinit(self.allocator);
+    try declareRecursiveAttrLocals(self, initial.groups, rec_plan.needs_cell);
 
     const prepared = try prepareInheritSourcesInCurrentScope(self, entries);
     defer if (prepared) |p| self.allocator.free(p);
@@ -424,8 +432,7 @@ fn compileRecursiveAttrEntries(self: *Compiler, entries: []const AttrEntryView) 
     var grouped = if (prepared != null) try attrEntryGroups(self, effective_entries) else initial;
     defer if (prepared != null) grouped.deinit(self.allocator);
 
-    const overrides_id = try recursiveOverridesId(self, grouped.groups);
-    try compileRecursiveAttrCells(self, grouped.groups, overrides_id != null);
+    try compileRecursiveAttrCells(self, grouped.groups, rec_plan, overrides_id != null);
     try emitRecursiveAttrObject(self, grouped.groups);
     if (overrides_id) |id| try emit.emitApplyOverrides(self, id);
     scope.endScope(self);
@@ -514,45 +521,169 @@ fn recursiveOverridesId(self: *Compiler, groups: []const AttrEntryGroup) anyerro
     return null;
 }
 
-fn declareRecursiveAttrLocals(self: *Compiler, groups: []const AttrEntryGroup) anyerror!void {
-    for (groups) |group| {
+const RecursiveAttrPlan = struct {
+    order: []u32,
+    needs_cell: []bool,
+
+    fn deinit(self: *RecursiveAttrPlan, allocator: std.mem.Allocator) void {
+        allocator.free(self.order);
+        allocator.free(self.needs_cell);
+    }
+};
+
+const RecRefMarker = struct {
+    allocator: std.mem.Allocator,
+    by_name: *const std.StringHashMapUnmanaged(u32),
+    from: u32,
+    edges: *std.ArrayListUnmanaged(binding_order.Edge),
+    err: ?anyerror = null,
+
+    pub fn mark(self: *RecRefMarker, name: []const u8) void {
+        const to = self.by_name.get(name) orelse return;
+        self.edges.append(self.allocator, .{ .from = self.from, .to = to }) catch |err| {
+            self.err = err;
+        };
+    }
+};
+
+const RecForceCellMarker = struct {
+    by_name: *const std.StringHashMapUnmanaged(u32),
+    force_cell: []bool,
+
+    pub fn mark(self: *RecForceCellMarker, name: []const u8) void {
+        if (self.by_name.get(name)) |idx| self.force_cell[idx] = true;
+    }
+};
+
+/// Compute the minimal cell set and dependency-first emission order for a
+/// `rec { … }` set's static groups. Only genuinely cyclic groups (plus any
+/// group referenced by an `inherit (src)` source thunk, which initializes
+/// before Pass 2, or any set carrying deprecated `__overrides`) need a
+/// mutable binding cell; every acyclic group compiles straight into its
+/// local slot with no `pass_through` cell allocation or extra force.
+fn planRecursiveAttrOrder(
+    self: *Compiler,
+    groups: []const AttrEntryGroup,
+    entries: []const AttrEntryView,
+    has_overrides: bool,
+) !RecursiveAttrPlan {
+    if (has_overrides or groups.len == 0) {
+        const order = try self.allocator.alloc(u32, groups.len);
+        errdefer self.allocator.free(order);
+        const needs_cell = try self.allocator.alloc(bool, groups.len);
+        for (order, 0..) |*o, i| o.* = @intCast(i);
+        @memset(needs_cell, true);
+        return .{ .order = order, .needs_cell = needs_cell };
+    }
+
+    var by_name: std.StringHashMapUnmanaged(u32) = .empty;
+    defer by_name.deinit(self.allocator);
+    try by_name.ensureTotalCapacity(self.allocator, @intCast(groups.len));
+    for (groups, 0..) |group, i| {
+        by_name.putAssumeCapacity(group.name, @intCast(i));
+    }
+
+    const force_cell = try self.allocator.alloc(bool, groups.len);
+    defer self.allocator.free(force_cell);
+    @memset(force_cell, false);
+
+    // `prepareInheritSourcesInCurrentScope` runs BEFORE Pass 2: any rec
+    // sibling referenced inside an `inherit (src)` source expression must
+    // already hold a cell handle when `src` is thunked.
+    var seen_inherit_group: std.AutoHashMapUnmanaged(u32, void) = .empty;
+    defer seen_inherit_group.deinit(self.allocator);
+    var force_marker: RecForceCellMarker = .{ .by_name = &by_name, .force_cell = force_cell };
+    for (entries) |entry| {
+        if (entry.inherit_group == 0 or entry.inherit_slot != null) continue;
+        if ((try seen_inherit_group.getOrPut(self.allocator, entry.inherit_group)).found_existing) continue;
+        const src = inheritSource(entry.expr) catch continue;
+        refs_mod.walkReferencedNames(self, src, &force_marker);
+    }
+
+    var edges: std.ArrayListUnmanaged(binding_order.Edge) = .empty;
+    defer edges.deinit(self.allocator);
+    var marker: RecRefMarker = .{
+        .allocator = self.allocator,
+        .by_name = &by_name,
+        .from = 0,
+        .edges = &edges,
+    };
+    for (groups, 0..) |group, i| {
+        marker.from = @intCast(i);
+        for (group.leaves) |lv| {
+            // `rec { inherit x; }` resolves `x` strictly outside this rec set
+            // (via `skip_local_slot`), so its single-identifier RHS does not
+            // reference any sibling here.
+            if (lv.inherit_outer and group.leaves.len == 1 and group.tails.len == 0) continue;
+            refs_mod.walkReferencedNames(self, lv.expr, &marker);
+        }
+        for (group.tails) |tail| {
+            for (tail.path) |seg| refs_mod.walkIdentifiersInSpan(self, seg, &marker);
+            refs_mod.walkReferencedNames(self, tail.expr, &marker);
+        }
+    }
+    if (marker.err) |err| return err;
+
+    const scc = try binding_order.analyze(self.allocator, groups.len, edges.items);
+    for (scc.needs_cell, force_cell) |*cell, forced| {
+        if (forced) cell.* = true;
+    }
+    return .{ .order = scc.order, .needs_cell = scc.needs_cell };
+}
+
+fn declareRecursiveAttrLocals(self: *Compiler, groups: []const AttrEntryGroup, needs_cell: []const bool) anyerror!void {
+    for (groups, needs_cell) |group, cell| {
         const slot = try scope.declareLocal(self, group.name, group.name_id);
-        try emit.emitInitCellSlot(self, slot);
+        if (cell) try emit.emitInitCellSlot(self, slot);
     }
 }
 
-fn compileRecursiveAttrCells(self: *Compiler, groups: []const AttrEntryGroup, suppress_speculation: bool) anyerror!void {
+fn compileRecursiveAttrCells(
+    self: *Compiler,
+    groups: []const AttrEntryGroup,
+    plan: RecursiveAttrPlan,
+    suppress_speculation: bool,
+) anyerror!void {
     const previous_suppression = self.suppress_child_speculation;
     self.suppress_child_speculation = previous_suppression or suppress_speculation;
     defer self.suppress_child_speculation = previous_suppression;
 
+    // Validate duplicate-attribute diagnostics in source order before emitting
+    // in topological order so compile-error attribution stays deterministic.
     for (groups) |group| {
+        const leaf = group.leaf orelse continue;
+        if (group.leaves.len > 1 or group.tails.len > 0) {
+            if (duplicateExtendedLeaf(group, leaf)) |entry| {
+                try diagnostics.reportDuplicateAttribute(self, entry.path[0], leaf.path[0]);
+                return error.DuplicateAttribute;
+            }
+        }
+    }
+
+    for (plan.order) |group_idx| {
+        const group = groups[group_idx];
+        const cell = plan.needs_cell[group_idx];
         const slot = scope.resolveLocalId(self, group.name_id) orelse return error.UndefinedVariable;
         const leaf = group.leaf;
         if (leaf == null) {
             try compileAttrEntriesThunk(self, group.tails, false);
-            try emit.emitSetCellLocal(self, slot);
+            if (cell) try emit.emitSetCellLocal(self, slot) else try emit.emitSetLocal(self, slot);
             continue;
         }
 
         if (group.leaves.len > 1 or group.tails.len > 0) {
-            const duplicate = duplicateExtendedLeaf(group, leaf.?);
-            if (duplicate) |entry| {
-                try diagnostics.reportDuplicateAttribute(self, entry.path[0], leaf.?.path[0]);
-                return error.DuplicateAttribute;
-            }
             try compileExtendedAttrSetLiteralThunk(self, group.leaves, group.tails);
-            try emit.emitSetCellLocal(self, slot);
+            if (cell) try emit.emitSetCellLocal(self, slot) else try emit.emitSetLocal(self, slot);
             continue;
         }
         const previous_skip = self.skip_local_slot;
         if (leaf.?.inherit_outer) self.skip_local_slot = slot;
         self.armName(group.name_id);
         const inherited = try compileInheritedLeaf(self, leaf.?);
-        const compile_result = if (inherited) @as(anyerror!void, {}) else access.compileContainerValue(self, leaf.?.expr, .{});
+        const compile_result = if (inherited) @as(anyerror!void, {}) else access.compileContainerValue(self, leaf.?.expr, .{ .raw_identifier = !cell });
         self.skip_local_slot = previous_skip;
         try compile_result;
-        try emit.emitSetCellLocal(self, slot);
+        if (cell) try emit.emitSetCellLocal(self, slot) else try emit.emitSetLocal(self, slot);
     }
 }
 
