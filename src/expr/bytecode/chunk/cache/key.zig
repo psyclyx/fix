@@ -76,30 +76,47 @@ pub const KeyContext = struct {
 };
 pub const Key = [32]u8;
 
-/// sha256 over common.format_version + every `KeyContext` field + path + source,
-/// each variable-length piece length-prefixed to avoid ambiguous
-/// concatenation.
+/// 256-bit non-cryptographic compile-unit key over `common.format_version`,
+/// every `KeyContext` field, `source_path`, and `source` (all variable-length
+/// fields length-delimited). Uses two independent fast hash families
+/// (`XxHash3` + `Wyhash`) seeded by the context/path digest so local compile
+/// cache lookups avoid SHA-256 over source bytes.
 pub fn computeKey(source: []const u8, source_path: []const u8, ctx: KeyContext) Key {
-    var hasher = @import("base").sha256.Sha256.init(.{});
-    hasher.update(std.mem.asBytes(&common.format_version));
-    hasher.update(std.mem.asBytes(&ctx.policy_fp));
-    hasher.update(std.mem.asBytes(&ctx.let_float_enabled));
-    hasher.update(std.mem.asBytes(&ctx.full_lazy_enabled));
-    hasher.update(std.mem.asBytes(&ctx.mfe_min_applies));
-    hasher.update(std.mem.asBytes(&ctx.named_floats));
-    hasher.update(std.mem.asBytes(&ctx.chain_split));
-    if (ctx.home) |h| {
-        hasher.update(&[_]u8{1});
-        hasher.update(std.mem.asBytes(&@as(u64, h.len)));
-        hasher.update(h);
-    } else {
-        hasher.update(&[_]u8{0});
-    }
-    hasher.update(std.mem.asBytes(&@as(u64, source_path.len)));
-    hasher.update(source_path);
-    hasher.update(std.mem.asBytes(&@as(u64, source.len)));
-    hasher.update(source);
+    const flags: u64 =
+        (@as(u64, common.format_version) << 32) |
+        (@as(u64, ctx.mfe_min_applies) << 8) |
+        (@as(u64, @intFromBool(ctx.let_float_enabled)) << 0) |
+        (@as(u64, @intFromBool(ctx.full_lazy_enabled)) << 1) |
+        (@as(u64, @intFromBool(ctx.named_floats)) << 2) |
+        (@as(u64, @intFromBool(ctx.chain_split)) << 3) |
+        (@as(u64, @intFromBool(ctx.home != null)) << 4);
+    const fixed = [_]u64{
+        flags,
+        ctx.policy_fp,
+        if (ctx.home) |h| h.len else 0,
+        source_path.len,
+        source.len,
+    };
+
+    var meta_xx = std.hash.XxHash3.init(0x9E37_79B9_7F4A_7C15);
+    meta_xx.update(std.mem.sliceAsBytes(&fixed));
+    if (ctx.home) |h| meta_xx.update(h);
+    meta_xx.update(source_path);
+    const meta0 = meta_xx.final();
+
+    var meta_wy = std.hash.Wyhash.init(0xBF58_476D_1CE4_E5B9);
+    meta_wy.update(std.mem.sliceAsBytes(&fixed));
+    if (ctx.home) |h| meta_wy.update(h);
+    meta_wy.update(source_path);
+    const meta1 = meta_wy.final();
+
+    const src0 = std.hash.XxHash3.hash(meta0, source);
+    const src1 = std.hash.Wyhash.hash(meta1, source);
+
     var out: Key = undefined;
-    hasher.final(&out);
+    std.mem.writeInt(u64, out[0..8], src0, .little);
+    std.mem.writeInt(u64, out[8..16], src1, .little);
+    std.mem.writeInt(u64, out[16..24], meta0 ^ std.math.rotl(u64, src1, 29), .little);
+    std.mem.writeInt(u64, out[24..32], meta1 ^ std.math.rotl(u64, src0, 37), .little);
     return out;
 }
