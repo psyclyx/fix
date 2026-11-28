@@ -69,12 +69,38 @@ inline fn fillStrSlot(slot: *StrCacheSlot, tag: u32, id: types.InternId, s: []co
     @memcpy(slot.bytes[0..s.len], s);
 }
 
+inline fn l2TagOf(h: u64) u32 {
+    const raw: u32 = @truncate(h >> 32);
+    return if (raw == 0) 1 else raw;
+}
+
+inline fn lookupSharedL2(
+    shared: [*]std.atomic.Value(u64),
+    intern: *const runtime.intern.InternTable,
+    h: u64,
+    s: []const u8,
+) ?types.InternId {
+    const l2_mask = @import("../registry.zig").ChunkRegistry.cache_str_l2_mask;
+    const packed_v = shared[@truncate(h & l2_mask)].load(.acquire);
+    if (packed_v != 0 and @as(u32, @truncate(packed_v >> 32)) == l2TagOf(h)) {
+        const cand_id: types.InternId = @truncate(packed_v);
+        if (std.mem.eql(u8, intern.get(cand_id), s)) return cand_id;
+    }
+    return null;
+}
+
+inline fn storeSharedL2(shared: [*]std.atomic.Value(u64), h: u64, id: types.InternId) void {
+    const l2_mask = @import("../registry.zig").ChunkRegistry.cache_str_l2_mask;
+    shared[@truncate(h & l2_mask)].store((@as(u64, l2TagOf(h)) << 32) | @as(u64, id), .release);
+}
+
 /// Kept `noinline` so the TLS address is formed once per `load` on the OS
 /// thread currently running this fiber (safe across fiber migrations between
 /// loads, while keeping the per-string loop completely call-free on hits).
 noinline fn decodeStrtab(
     r: *Reader,
     intern: *runtime.intern.InternTable,
+    reg: *@import("../registry.zig").ChunkRegistry,
     strtab: []types.InternId,
 ) Error!void {
     const token = intern.token;
@@ -82,6 +108,7 @@ noinline fn decodeStrtab(
         @memset(&str_cache, .{ .{}, .{} });
         str_cache_token = token;
     }
+    const l2: ?[*]std.atomic.Value(u64) = if (intern.solo) null else reg.cacheStrL2(token);
     const cache = &str_cache;
     const bytes = r.bytes;
     var pos = r.pos;
@@ -127,7 +154,15 @@ noinline fn decodeStrtab(
                 out.* = hit.id;
                 continue;
             }
-            const id = intern.intern(s) catch |e| {
+            const id: types.InternId = if (l2) |shared| blk: {
+                if (lookupSharedL2(shared, intern, h, s)) |hit_id| break :blk hit_id;
+                const fresh = intern.intern(s) catch |e| {
+                    r.pos = pos;
+                    return wrapErr(e);
+                };
+                storeSharedL2(shared, h, fresh);
+                break :blk fresh;
+            } else intern.intern(s) catch |e| {
                 r.pos = pos;
                 return wrapErr(e);
             };
@@ -135,7 +170,16 @@ noinline fn decodeStrtab(
             fillStrSlot(target, tag, id, s);
             out.* = id;
         } else {
-            out.* = intern.intern(s) catch |e| {
+            out.* = if (l2) |shared| blk: {
+                const h = std.hash.Wyhash.hash(0, s);
+                if (lookupSharedL2(shared, intern, h, s)) |hit_id| break :blk hit_id;
+                const fresh = intern.intern(s) catch |e| {
+                    r.pos = pos;
+                    return wrapErr(e);
+                };
+                storeSharedL2(shared, h, fresh);
+                break :blk fresh;
+            } else intern.intern(s) catch |e| {
                 r.pos = pos;
                 return wrapErr(e);
             };
@@ -498,7 +542,7 @@ pub fn load(bytes: []const u8, deps: LoadDeps) Error!LoadResult {
     const scratch = base_arena.allocator();
 
     const strtab = scratch.alloc(types.InternId, strtab_count) catch return error.OutOfMemory;
-    try decodeStrtab(&r, deps.intern, strtab);
+    try decodeStrtab(&r, deps.intern, deps.registry, strtab);
 
     const default_file: ?types.InternId = if (has_default_file)
         try mapStr(default_file_stridx, strtab, r.debug)

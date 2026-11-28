@@ -725,3 +725,129 @@ test "reverse-ordered attrs and pattern binds survive a cache roundtrip" {
     try testing.expectEqual(d1.lines.len, d2.lines.len);
     for (d1.lines, d2.lines) |a, b| try testing.expectEqualStrings(a.name, b.name);
 }
+
+test "load rejects stale format version and inflated header totals without OOM" {
+    const allocator = testing.allocator;
+    const source = "let x = 1; in x";
+
+    var ev1 = try Engine.init(allocator, .{ .worker_count = 0 });
+    defer ev1.deinit();
+    const top = try ev1.compileSource(source, "header-guards.nix");
+    var ids = try collectUnit(allocator, &ev1, top);
+    defer ids.deinit(allocator);
+    const clean = try serialize(allocator, ev1.chunkRegistry(), &ev1.intern, &ev1.heap, &ev1.compilation.deferred_table, .{
+        .source_path = "header-guards.nix",
+        .chunk_ids = ids.items,
+        .deferred_ids = &.{},
+    });
+    defer allocator.free(clean);
+
+    var ev2 = try Engine.init(allocator, .{ .worker_count = 0 });
+    defer ev2.deinit();
+    var ast_arena = ast.AstArena.init(allocator);
+    defer ast_arena.deinit();
+
+    // Wrong version must return error.Stale before checksum/deserialization.
+    const stale = try allocator.dupe(u8, clean);
+    defer allocator.free(stale);
+    std.mem.writeInt(u32, stale[4..8], common.format_version - 1, .little);
+    try testing.expectError(error.Stale, load(stale, .{
+        .allocator = ev2.allocator,
+        .registry = &ev2.registry,
+        .intern = &ev2.intern,
+        .heap = &ev2.heap,
+        .deferred = &ev2.compilation.deferred_table,
+        .ast_arena = &ast_arena,
+        .source = source,
+        .base_path = null,
+        .source_path = "header-guards.nix",
+        .policy = .{},
+    }));
+
+    // Checksum-valid blob with an absurd total_source_map (offset 76..80) must
+    // fail error.Corrupt immediately without attempting a huge allocation.
+    const inflated = try allocator.dupe(u8, clean);
+    defer allocator.free(inflated);
+    std.mem.writeInt(u32, inflated[76..80], 0x7FFF_FFFF, .little);
+    refreshChecksum(inflated);
+    try testing.expectError(error.Corrupt, load(inflated, .{
+        .allocator = ev2.allocator,
+        .registry = &ev2.registry,
+        .intern = &ev2.intern,
+        .heap = &ev2.heap,
+        .deferred = &ev2.compilation.deferred_table,
+        .ast_arena = &ast_arena,
+        .source = source,
+        .base_path = null,
+        .source_path = "header-guards.nix",
+        .policy = .{},
+    }));
+}
+
+test "non-compact source_map and multi-file attr_pos roundtrip cleanly" {
+    const allocator = testing.allocator;
+    const source = "{ a = 1; b = 2; }";
+
+    var ev1 = try Engine.init(allocator, .{ .worker_count = 0 });
+    defer ev1.deinit();
+    const top = try ev1.compileSource(source, "primary.nix");
+    const other_file = try ev1.intern.intern("other.nix");
+    const top_chunk = @constCast(ev1.getChunk(top).?);
+    // Force the non-compact fallback for both source_map (column > 65535 + different file)
+    // and attr_pos (different file than unit default).
+    if (top_chunk.source_map.len > 0) {
+        const sm_mut = @constCast(top_chunk.source_map);
+        sm_mut[0].span.file = other_file;
+        sm_mut[0].span.column = 70000;
+    }
+    if (top_chunk.attr_pos.len > 0) {
+        const ap_mut = @constCast(top_chunk.attr_pos);
+        ap_mut[0].pos.file = other_file;
+    }
+    if (top_chunk.body_span) |*bs| {
+        bs.column = 70001;
+    }
+
+    var ids = try collectUnit(allocator, &ev1, top);
+    defer ids.deinit(allocator);
+    const bytes = try serialize(allocator, ev1.chunkRegistry(), &ev1.intern, &ev1.heap, &ev1.compilation.deferred_table, .{
+        .source_path = "primary.nix",
+        .chunk_ids = ids.items,
+        .deferred_ids = &.{},
+    });
+    defer allocator.free(bytes);
+
+    // Header unit_flags (offset 40..44) should have cleared compact flags when triggered.
+    const unit_flags = encoding.readU32(bytes, 40);
+    if (top_chunk.source_map.len > 0) try testing.expectEqual(@as(u32, 0), unit_flags & common.unit_flag_smap_compact);
+    if (top_chunk.attr_pos.len > 0) try testing.expectEqual(@as(u32, 0), unit_flags & common.unit_flag_attr_pos_default_file);
+
+    var ev2 = try Engine.init(allocator, .{ .worker_count = 0 });
+    defer ev2.deinit();
+    var ast_arena = ast.AstArena.init(allocator);
+    defer ast_arena.deinit();
+    const res = try load(bytes, .{
+        .allocator = ev2.allocator,
+        .registry = &ev2.registry,
+        .intern = &ev2.intern,
+        .heap = &ev2.heap,
+        .deferred = &ev2.compilation.deferred_table,
+        .ast_arena = &ast_arena,
+        .source = source,
+        .base_path = null,
+        .source_path = "primary.nix",
+        .policy = .{},
+    });
+
+    const loaded = ev2.getChunk(res.top).?;
+    if (top_chunk.source_map.len > 0) {
+        try testing.expectEqual(@as(u32, 70000), loaded.source_map[0].span.column);
+        try testing.expectEqualStrings("other.nix", ev2.intern.get(loaded.source_map[0].span.file.?));
+    }
+    if (top_chunk.attr_pos.len > 0) {
+        try testing.expectEqualStrings("other.nix", ev2.intern.get(loaded.attr_pos[0].pos.file));
+    }
+    if (top_chunk.body_span != null) {
+        try testing.expectEqual(@as(u32, 70001), loaded.body_span.?.column);
+    }
+}

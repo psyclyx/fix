@@ -125,6 +125,8 @@ pub const ChunkRegistry = struct {
         allocator: std.mem.Allocator,
         bytes: []align(8) u8,
     };
+    pub const cache_str_l2_size: usize = 65536;
+    pub const cache_str_l2_mask: usize = cache_str_l2_size - 1;
 
     const dedup_shard_count = 64;
     /// Immutable collision-chain entry. Nodes are only prepended while the
@@ -266,6 +268,12 @@ pub const ChunkRegistry = struct {
     /// Exact-sized single-slab backing buffers for cached compile units.
     /// Guarded by `sidecar_mu`; freed wholesale in `deinit`.
     owned_slabs: std.ArrayListUnmanaged(OwnedSlab) = .empty,
+    /// Lazily allocated lock-free shared strtab lookup cache for multi-worker
+    /// chunk-cache loads (`!intern.solo`). Each slot packs `(tag32 << 32) | id`
+    /// (`0` = empty; tag 0 is folded to 1). Bound to the first `InternTable.token`
+    /// that initializes it so ids can never cross tables.
+    cache_str_l2_token: std.atomic.Value(u64) = .init(0),
+    cache_str_l2: std.atomic.Value(?[*]std.atomic.Value(u64)) = .init(null),
     /// Content-addressed dedup of chunk registrations: structurally identical
     /// chunks are semantically interchangeable, so re-registrations reuse the
     /// first id. Hash shards let compiling workers register concurrently.
@@ -370,6 +378,11 @@ pub const ChunkRegistry = struct {
         self.owned_arenas.deinit(self.allocator);
         for (self.owned_slabs.items) |slab| slab.allocator.free(slab.bytes);
         self.owned_slabs.deinit(self.allocator);
+        if (self.cache_str_l2.swap(null, .acq_rel)) |ptr| {
+            const slice: []std.atomic.Value(u64) = ptr[0..cache_str_l2_size];
+            self.allocator.free(slice);
+        }
+        self.cache_str_l2_token.store(0, .monotonic);
         self.chunks.deinit(self.allocator);
         self.files.deinit(self.allocator);
         var it = self.upvalue_names.valueIterator();
@@ -488,6 +501,24 @@ pub const ChunkRegistry = struct {
     /// its top-down descent). `synthetic` selects the `·` joiner.
     pub fn childName(self: *ChunkRegistry, parent: name_tree_mod.NameId, segment: types.InternId, synthetic: bool) !name_tree_mod.NameId {
         return self.name_tree.child(self.allocator, parent, segment, synthetic);
+    }
+
+    /// Lazily allocate and return the lock-free shared strtab cache bound to
+    /// `intern_token`, or null if allocation fails or a different table owns it.
+    pub fn cacheStrL2(self: *ChunkRegistry, intern_token: u64) ?[*]std.atomic.Value(u64) {
+        if (self.cache_str_l2.load(.acquire)) |ptr| {
+            return if (self.cache_str_l2_token.load(.monotonic) == intern_token) ptr else null;
+        }
+        self.sidecar_mu.lock();
+        defer self.sidecar_mu.unlock();
+        if (self.cache_str_l2.load(.monotonic)) |ptr| {
+            return if (self.cache_str_l2_token.load(.monotonic) == intern_token) ptr else null;
+        }
+        const buf = self.allocator.alloc(std.atomic.Value(u64), cache_str_l2_size) catch return null;
+        @memset(buf, .init(0));
+        self.cache_str_l2_token.store(intern_token, .monotonic);
+        self.cache_str_l2.store(buf.ptr, .release);
+        return buf.ptr;
     }
 
     /// Append a topologically ordered batch of unit-local name-tree nodes in
@@ -1057,6 +1088,11 @@ pub const ChunkRegistry = struct {
         for (self.owned_slabs.items) |slab| slab.allocator.free(slab.bytes);
         self.owned_slabs.deinit(self.allocator);
         self.owned_slabs = .empty;
+        if (self.cache_str_l2.swap(null, .acq_rel)) |ptr| {
+            const slice: []std.atomic.Value(u64) = ptr[0..cache_str_l2_size];
+            self.allocator.free(slice);
+        }
+        self.cache_str_l2_token.store(0, .monotonic);
         self.chunks.deinit(self.allocator);
         self.chunks = .empty;
 
