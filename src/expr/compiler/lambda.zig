@@ -26,6 +26,7 @@ const demand_prefix = @import("demand_prefix.zig");
 const builtin_strictness = @import("builtin_strictness.zig");
 const let = @import("let.zig");
 const refs_mod = @import("refs.zig");
+const binding_order = @import("binding_order.zig");
 const fold = @import("fold.zig");
 
 const Compiler = compiler_mod.Compiler;
@@ -620,24 +621,23 @@ pub fn compileLambdaAttrs(self: *Compiler, node: *const Node) !void {
         .ellipsis = lambda.allow_extra,
     } };
 
-    // Binding cells are only needed when a formal's default references
-    // another formal (mutually-recursive defaults, e.g. `{ a, b ? a }`):
-    // the cell gives each formal a mutable handle the others can capture.
-    // The overwhelmingly common case — no defaults at all, or defaults
-    // that don't reference sibling formals (every NixOS module function,
-    // `{ config, lib, pkgs, ... }`) — needs no cells: each formal binds
-    // directly to the raw argument value, skipping a per-formal binding-cell
-    // heap alloc plus a force-indirection on every param access. This lands on
-    // the hot critical path (module application,
-    // modules.nix:450). The check only walks DEFAULTS (tiny / absent),
-    // never bodies, so it adds negligible compile cost.
-    const needs_cells = attrParamsNeedCells(self, lambda.params);
-    if (needs_cells) for (param_bindings) |binding| try emit.emitInitCellSlot(&child, binding.slot);
+    // Required formals are ALWAYS bound first by `attr_bind` before any
+    // optional default is compiled, so required formals never need binding
+    // cells (even when a default references them, e.g. `{ name, functor ? f name }`).
+    // Optional formals (`p ? default`) are ordered topologically via
+    // `binding_order`: acyclic chains (`{ functor ? ..., typeMerge ? g functor }`)
+    // initialize dependencies first with zero cells, and only genuinely cyclic
+    // optional defaults receive minimal feedback cells.
+    var opt_indices: std.ArrayListUnmanaged(u32) = .empty;
+    defer opt_indices.deinit(self.allocator);
+    for (param_bindings, 0..) |binding, idx| {
+        if (binding.has_default) try opt_indices.append(self.allocator, @intCast(idx));
+    }
 
     // One sorted merge walk validates the argument set and installs every
-    // required formal. Optional names use the 0xffff slot sentinel: they still
-    // participate in unexpected-attribute validation, then the default path
-    // below chooses the supplied raw value or its lazy fallback.
+    // required formal directly into its local slot (never a cell). Optional
+    // names use the 0xffff slot sentinel so they participate in unexpected-
+    // attribute validation and are bound below.
     const sorted_bindings = try self.allocator.dupe(ParamBinding, param_bindings);
     defer self.allocator.free(sorted_bindings);
     std.mem.sort(ParamBinding, sorted_bindings, {}, struct {
@@ -649,20 +649,29 @@ pub fn compileLambdaAttrs(self: *Compiler, node: *const Node) !void {
     try emit.emitCaptureLocal(&child, arg_slot);
     try emit.emitOp(&child, if (wide_params) .attr_bind_w else .attr_bind);
     try child.builder.writeByte(child.allocator, if (lambda.allow_extra) 1 else 0);
-    try child.builder.writeByte(child.allocator, if (needs_cells) 1 else 0);
+    try child.builder.writeByte(child.allocator, 0); // required formals never need cells
     try child.builder.writeU16(child.allocator, param_count);
     for (sorted_bindings) |binding| {
         try emit.writeInternId(&child, binding.name_id, wide_params);
         try child.builder.writeU16(child.allocator, if (binding.has_default) std.math.maxInt(u16) else binding.slot);
     }
 
-    for (lambda.params, param_bindings) |param, binding| {
-        if (!binding.has_default) continue;
-        try compileAttrParam(&child, arg_slot, binding.name_id, param.default);
-        if (needs_cells) {
-            try emit.emitSetCellLocal(&child, binding.slot);
-        } else {
-            try emit.emitSetLocal(&child, binding.slot);
+    if (opt_indices.items.len > 0) {
+        var opt_plan = try planOptionalAttrParamOrder(self, lambda.params, opt_indices.items);
+        defer opt_plan.deinit(self.allocator);
+        for (opt_indices.items, opt_plan.needs_cell) |pidx, need_cell| {
+            if (need_cell) try emit.emitInitCellSlot(&child, param_bindings[pidx].slot);
+        }
+        for (opt_plan.order) |opt_i| {
+            const pidx = opt_indices.items[opt_i];
+            const param = lambda.params[pidx];
+            const binding = param_bindings[pidx];
+            try compileAttrParam(&child, arg_slot, binding.name_id, param.default);
+            if (opt_plan.needs_cell[opt_i]) {
+                try emit.emitSetCellLocal(&child, binding.slot);
+            } else {
+                try emit.emitSetLocal(&child, binding.slot);
+            }
         }
     }
 
@@ -684,30 +693,52 @@ pub fn compileLambdaAttrs(self: *Compiler, node: *const Node) !void {
     try emit.emitClosureWithCaptures(self, child_id, child.captures.items);
 }
 
-/// Do this attrset pattern's formals need binding cells? Only when a
-/// formal's default references another formal (mutually-recursive
-/// defaults). Walks only the (usually absent / tiny) defaults, so it's
-/// cheap; conservatively returns true on any analysis failure.
-fn attrParamsNeedCells(self: *Compiler, params: []const Node.LambdaAttrParam) bool {
-    var has_default = false;
-    for (params) |p| {
-        if (p.default != null) {
-            has_default = true;
-            break;
-        }
-    }
-    if (!has_default) return false;
+const OptParamRefMarker = struct {
+    allocator: std.mem.Allocator,
+    by_name: *const std.StringHashMapUnmanaged(u32),
+    from: u32,
+    edges: *std.ArrayListUnmanaged(binding_order.Edge),
+    err: ?anyerror = null,
 
-    var refs: std.StringHashMapUnmanaged(void) = .empty;
-    defer refs.deinit(self.allocator);
-    for (params) |p| {
-        if (p.default) |d| refs_mod.collectReferencedNames(self, d, &refs) catch return true;
+    pub fn mark(self: *OptParamRefMarker, name: []const u8) void {
+        const to = self.by_name.get(name) orelse return;
+        self.edges.append(self.allocator, .{ .from = self.from, .to = to }) catch |err| {
+            self.err = err;
+        };
     }
-    for (params) |p| {
+};
+
+/// Compute dependency-first emission order and minimal feedback cells for an
+/// attrset pattern's optional formals (`p ? default`). Required formals are
+/// excluded because `attr_bind` populates them before any default compiles.
+fn planOptionalAttrParamOrder(
+    self: *Compiler,
+    params: []const Node.LambdaAttrParam,
+    opt_indices: []const u32,
+) !binding_order.Result {
+    var by_name: std.StringHashMapUnmanaged(u32) = .empty;
+    defer by_name.deinit(self.allocator);
+    try by_name.ensureTotalCapacity(self.allocator, @intCast(opt_indices.len));
+    for (opt_indices, 0..) |pidx, opt_i| {
+        const p = params[pidx];
         const name = self.source[p.name.offset .. p.name.offset + p.name.len];
-        if (refs.contains(name)) return true;
+        by_name.putAssumeCapacity(name, @intCast(opt_i));
     }
-    return false;
+
+    var edges: std.ArrayListUnmanaged(binding_order.Edge) = .empty;
+    defer edges.deinit(self.allocator);
+    var marker: OptParamRefMarker = .{
+        .allocator = self.allocator,
+        .by_name = &by_name,
+        .from = 0,
+        .edges = &edges,
+    };
+    for (opt_indices, 0..) |pidx, opt_i| {
+        marker.from = @intCast(opt_i);
+        refs_mod.walkReferencedNames(self, params[pidx].default.?, &marker);
+    }
+    if (marker.err) |err| return err;
+    return binding_order.analyze(self.allocator, opt_indices.len, edges.items);
 }
 
 /// Does this default expression bind directly as a value (no thunk) under

@@ -513,7 +513,24 @@ pub fn decide(
                 bump(census, "blocked_dynamic");
                 continue;
             }
-            const inherit_expr = let_bindings[binding.first_index].expr;
+            const raw_inherit = let_bindings[binding.first_index].expr;
+            // `let_analysis` walked and recorded sunken replacements ONLY inside
+            // the inherit group's owner (`owner_b`). When sinking a non-owner
+            // sole-live member, stitch its attribute segment onto the owner's
+            // walked source root so sunken outer bindings remain resolved.
+            const inherit_expr: *const Node = blk: {
+                if (i == owner) break :blk raw_inherit;
+                const arena = rootAstArena(self) orelse continue;
+                const cur = ast.unwrapParens(raw_inherit);
+                const owner_unwrapped = ast.unwrapParens(let_bindings[owner_b.first_index].expr);
+                if (cur.tag != .attr_path or owner_unwrapped.tag != .attr_path) continue;
+                const rep = try arena.createNode(.attr_path, .{ .attr_path = .{
+                    .root = owner_unwrapped.data.attr_path.root,
+                    .segments = cur.data.attr_path.segments,
+                } });
+                rep.span = cur.span;
+                break :blk rep;
+            };
             try replacements.put(allocator, use.site.?, inherit_expr);
             keep[i] = false;
             any_change = true;

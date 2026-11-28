@@ -209,10 +209,41 @@ const Context = struct {
         pattern_lambda,
     };
 
+    /// Collect a value-lambda chain into a caller-owned stack buffer (zero heap
+    /// allocation, capped at `params_buf.len`).
+    fn inlineLambdaShape(
+        self: *Context,
+        expr: *const Node,
+        params_buf: *[types.max_uncurry_arity]InternId,
+    ) ?LambdaShape {
+        var cur = ast.unwrapParens(expr);
+        if (cur.tag != .lambda) return null;
+        var count: usize = 0;
+        collect: while (cur.tag == .lambda and count < params_buf.len) {
+            const lam = cur.data.lambda;
+            const id = self.intern.intern(self.source[lam.param_offset .. lam.param_offset + lam.param_len]) catch return null;
+            for (params_buf[0..count]) |existing| {
+                if (existing == id) break :collect;
+            }
+            params_buf[count] = id;
+            count += 1;
+            cur = ast.unwrapParens(lam.body);
+        }
+        if (count == 0) return null;
+        return .{ .params = params_buf[0..count], .body = cur };
+    }
+
     /// Resolve a statically-known value or pattern lambda through sibling
     /// bindings, nested `let` bindings, parameters bound to known callees,
-    /// or a direct lambda literal.
-    fn resolveCallee(self: *Context, callee_in: *const Node, window_in: Window) ?Callee {
+    /// or a direct lambda literal. When `params_buf` is `null`, only checks
+    /// that reducing `callee_in` to WHNF yields an effect-free closure (used
+    /// for `builtins.map` arg 0 without walking the lambda body).
+    fn resolveCallee(
+        self: *Context,
+        callee_in: *const Node,
+        window_in: Window,
+        params_buf: ?*[types.max_uncurry_arity]InternId,
+    ) ?Callee {
         var callee = ast.unwrapParens(callee_in);
         var window = window_in;
         var hops: usize = 0;
@@ -247,13 +278,17 @@ const Context = struct {
                     return null;
                 },
                 .lambda => {
-                    const shape = (lambdaShape(self.allocator, self.intern, self.source, callee) catch null) orelse return null;
-                    // A lambda literal found in the current window captures
-                    // `window.lo..frame_idx`; a lambda resolved through a
-                    // parameter/inner-let carries that binding's own `window.lo`
-                    // when `window.hi == self.frames.items.len` or closes over
-                    // only its own frame otherwise.
-                    const body_lo = if (window.hi == self.frames.items.len) window.lo else std.math.maxInt(usize);
+                    const buf = params_buf orelse return .pattern_lambda;
+                    // Only walk a lambda body when its enclosing frame window is
+                    // either empty or sits directly below the new call frame —
+                    // never skip intermediate shadowing frames.
+                    const body_lo: usize = if (window.hi == self.frames.items.len)
+                        window.lo
+                    else if (window.lo == window.hi)
+                        std.math.maxInt(usize)
+                    else
+                        return null;
+                    const shape = self.inlineLambdaShape(callee, buf) orelse return null;
                     return .{ .value_lambda = .{ .shape = shape, .body_lo = body_lo } };
                 },
                 .lambda_attrs => return .pattern_lambda,
@@ -372,7 +407,10 @@ const Context = struct {
                 }
                 if (self.findBinding(name_id)) |index| {
                     if (self.bindings[index].static_attrs) |set| {
+                        if (self.expanding[index]) return false;
                         if (try self.lookupSimpleStaticAttr(set, wanted_id)) |selected| {
+                            self.expanding[index] = true;
+                            defer self.expanding[index] = false;
                             if (segments.len == 1) return self.walk(selected, .{ .lo = 0, .hi = 0 });
                             return self.walkAttrPath(selected, segments[1..], .{ .lo = 0, .hi = 0 });
                         }
@@ -518,7 +556,8 @@ const Context = struct {
                 }
                 if (head.tag != .apply) {
                     if (self.frames.items.len < max_frame_depth) {
-                        if (self.resolveCallee(head, window)) |callee| {
+                        var inline_params_buf: [types.max_uncurry_arity]InternId = undefined;
+                        if (self.resolveCallee(head, window, &inline_params_buf)) |callee| {
                             switch (callee) {
                                 .value_lambda => |vl| {
                                     const shape = vl.shape;
@@ -567,7 +606,7 @@ const Context = struct {
                             var ordered = builtin_strictness.effectiveOrderedStrict(resolved.id, bs, args_buf[0..bs.arity], self.source, &ordered_buf);
                             // Also recognize sibling/param lambdas as arg 0 of `map`:
                             // guaranteed callable and effect-free, so arg 1 is forced too.
-                            if (resolved.id == .map and ordered.len == 1 and self.resolveCallee(args_buf[0], window) != null) {
+                            if (resolved.id == .map and ordered.len == 1 and self.resolveCallee(args_buf[0], window, null) != null) {
                                 ordered_buf[0] = 0;
                                 ordered_buf[1] = 1;
                                 ordered = ordered_buf[0..2];
