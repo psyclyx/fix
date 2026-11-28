@@ -129,12 +129,25 @@ inline fn memoSlotIndex(chunk: u32, up0: u64, up1: u64) usize {
 
 const MemoKey = struct { chunk: u32, count: u8, up0: u64, up1: u64, idx: usize };
 
+/// Follow already-resolved, effect-free thunks (read-only, never forces) so
+/// distinct thunks that resolved to the same WHNF value share one `thunk_memo`
+/// key (bisimulation-style deduplication on ≤2 upvalues).
+inline fn canonicalMemoUpvalue(self: *const VM, v: Value) u64 {
+    var cur = v;
+    var hops: u3 = 0;
+    while (cur.isThunk() and hops < 4) : (hops += 1) {
+        const t = self.heap.getThunk(cur.asObjectId()) catch break;
+        cur = t.peekResolvedEffectFree() orelse break;
+    }
+    return cur.bits;
+}
+
 /// Build the memo key for a bytecode thunk if it's memoizable (≤2
 /// upvalues), else null.
-inline fn memoKeyForBytecode(b: *const thunk_mod.BytecodeThunk) ?MemoKey {
+inline fn memoKeyForBytecode(self: *const VM, b: *const thunk_mod.BytecodeThunk) ?MemoKey {
     const ups = b.inlineUpvalues() orelse return null;
-    const a0: u64 = if (ups.len >= 1) ups[0].bits else 0;
-    const a1: u64 = if (ups.len >= 2) ups[1].bits else 0;
+    const a0: u64 = if (ups.len >= 1) canonicalMemoUpvalue(self, ups[0]) else 0;
+    const a1: u64 = if (ups.len >= 2) canonicalMemoUpvalue(self, ups[1]) else 0;
     return .{ .chunk = b.chunk_id, .count = @intCast(ups.len), .up0 = a0, .up1 = a1, .idx = memoSlotIndex(b.chunk_id, a0, a1) };
 }
 
@@ -950,6 +963,7 @@ fn forceClaimedThunkAs(comptime tracked: bool, self: *VM, thunk: *Thunk, thunk_i
     const adaptive_is_root = self.frames_len == 0;
     // The cross-thunk result memo would hand this thunk another thunk's value
     // without its footprint; incremental evaluation always runs the body.
+    const memo_token = self.heap.token;
     const memo_key = if (!tracked) claimedMemoKey(self, thunk) else null;
     if (memo_key) |key|
         if (reuseMemoizedThunk(self, thunk, thunk_id, key, real_demand, adaptive_chunk, adaptive_is_root)) |value| return value;
@@ -1080,12 +1094,18 @@ fn forceClaimedThunkAs(comptime tracked: bool, self: *VM, thunk: *Thunk, thunk_i
                 if (self.effect_epoch == effect_epoch) prof_census.memo_write_ok += 1 else prof_census.memo_write_effect_blocked += 1;
             }
         }
-        if (self.effect_epoch == effect_epoch) {
-            thread_caches.getForToken(self.allocator, self.heap.token).thunk_memo[key.idx] = .{
+        if (self.effect_epoch == effect_epoch and self.heap.token == memo_token) {
+            // If an upvalue was an unresolved thunk at entry and got forced
+            // during the body, re-canonicalize so subsequent thunks capturing
+            // another resolved thunk (or literal) with the same value hit.
+            const up0 = if (key.count >= 1) canonicalMemoUpvalue(self, .{ .bits = key.up0 }) else 0;
+            const up1 = if (key.count >= 2) canonicalMemoUpvalue(self, .{ .bits = key.up1 }) else 0;
+            const idx = if (up0 == key.up0 and up1 == key.up1) key.idx else memoSlotIndex(key.chunk, up0, up1);
+            thread_caches.getForToken(self.allocator, self.heap.token).thunk_memo[idx] = .{
                 .chunk = key.chunk,
                 .count_plus1 = key.count + 1,
-                .up0 = key.up0,
-                .up1 = key.up1,
+                .up0 = up0,
+                .up1 = up1,
                 .value = whnf,
             };
         }
@@ -1159,7 +1179,7 @@ fn claimedMemoKey(self: *VM, thunk: *Thunk) ?MemoKey {
         .bytecode => if (thunk.payload.target.bytecode.chunk_id == self.registry.well_known.genlist_apply)
             null
         else
-            memoKeyForBytecode(&thunk.payload.target.bytecode),
+            memoKeyForBytecode(self, &thunk.payload.target.bytecode),
         else => null,
     };
     if (comptime prof.enabled) {

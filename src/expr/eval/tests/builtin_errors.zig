@@ -180,3 +180,41 @@ test "effectful thunk bodies do not enter the pure result memo" {
     try std_testing.expectEqualStrings("call", capture.message(0));
     try std_testing.expectEqualStrings("call", capture.message(1));
 }
+
+test "thunk memo canonicalizes resolved pure upvalues without aliasing effectful or errored thunks" {
+    var capture: EffectCapture = .{};
+    var ev = try Engine.init(std_testing.allocator, .{ .worker_count = 4 });
+    defer ev.deinit();
+    ev.setEffectSink(.{ .context = &capture, .emit_fn = EffectCapture.emit });
+
+    // Distinct pure thunks resolving to the same WHNF value compute identically,
+    // while a traced argument thunk (even if resolved speculatively on a helper)
+    // must still emit its deferred trace when forced through the same callee.
+    const res = try ev.evaluate(
+        \\let
+        \\  f = x: { y = x + 10; };
+        \\  a = 1 + 2;
+        \\  b = 4 - 1;
+        \\  t = builtins.trace "arg-effect" (1 + 2);
+        \\  fa = f a;
+        \\  fb = f b;
+        \\  ft = f t;
+        \\in fa.y + fb.y + ft.y
+    );
+    try std_testing.expectEqual(@as(i64, 39), res.asInt());
+    try std_testing.expectEqual(@as(usize, 1), capture.count);
+    try std_testing.expectEqualStrings("arg-effect", capture.message(0));
+
+    // An errored thunk captured as an upvalue must still raise when forced
+    // rather than being dereferenced or aliased in the memo key.
+    try std_testing.expectError(
+        error.NixThrow,
+        ev.evaluate(
+            \\let
+            \\  f = x: { y = x + 10; };
+            \\  ok = f (1 + 2);
+            \\  bad = f (builtins.throw "up-err");
+            \\in ok.y + bad.y
+        ),
+    );
+}

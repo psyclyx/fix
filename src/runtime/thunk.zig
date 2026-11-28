@@ -421,6 +421,16 @@ pub const Thunk = extern struct {
         return self.future.loadRaw(.acquire) & future.flag_has_effects != 0;
     }
 
+    /// Read-only peek of a resolved thunk's WHNF result when it carries neither
+    /// deferred effects nor an incremental footprint. The acquire load orders
+    /// `payload.result` after publication across worker threads.
+    pub inline fn peekResolvedEffectFree(self: *const Thunk) ?Value {
+        const raw = self.future.loadRaw(.acquire);
+        if (future.stateFieldRaw(raw) != @intFromEnum(FutureState.resolved)) return null;
+        if ((raw & (future.flag_has_effects | future.flag_footprint)) != 0) return null;
+        return self.payload.result;
+    }
+
     pub inline fn isEvaluating(self: *const Thunk) bool {
         return self.future.isEvaluating();
     }
