@@ -1309,6 +1309,9 @@ fn runImportPrefetchTask(f: *WorkerFiber, path_id: types.InternId) void {
     if (f.worker.scheduler.backgroundSuppressed() or f.worker.scheduler.noFanout()) return;
     const host = f.vm.import_host orelse return;
     const path = f.vm.intern.get(path_id);
+    const saved_prefetch = f.vm.speculation.in_import_prefetch;
+    f.vm.speculation.in_import_prefetch = true;
+    defer f.vm.speculation.in_import_prefetch = saved_prefetch;
     // Demand replays cached deterministic failures through the same registry.
     _ = host.import_value(host.context, &f.vm, path, 1) catch {};
     f.ctx.clearFailure();

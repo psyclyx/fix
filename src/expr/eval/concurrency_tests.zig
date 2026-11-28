@@ -173,3 +173,89 @@ test "concurrency: FIX_ADAPTIVE_SPEC preserves rec __overrides semantics" {
 
     try testing.expectEqual(expected, actual);
 }
+
+test "concurrency: warm import manifest excludes unreferenced speculative prefetches" {
+    const testing = std.testing;
+    const io = std.testing.io;
+    const chunk_cache_store = @import("../bytecode/chunk/cache/store.zig");
+
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const cwd = try std.process.currentPathAlloc(io, testing.allocator);
+    defer testing.allocator.free(cwd);
+    const root = try std.fs.path.resolve(testing.allocator, &.{ cwd, ".zig-cache", "tmp", &tmp.sub_path });
+    defer testing.allocator.free(root);
+
+    try tmp.dir.writeFile(io, .{ .sub_path = "used.nix", .data = "42\n" });
+    try tmp.dir.writeFile(io, .{ .sub_path = "unused.nix", .data = "999\n" });
+    const entry_src =
+        \\let
+        \\  unused = ./unused.nix;
+        \\  used = import ./used.nix;
+        \\in used + (if false then import unused else 0)
+        \\
+    ;
+    try tmp.dir.writeFile(io, .{ .sub_path = "entry.nix", .data = entry_src });
+    try tmp.dir.createDirPath(io, "cache");
+
+    const entry_path = try std.fs.path.join(testing.allocator, &.{ root, "entry.nix" });
+    defer testing.allocator.free(entry_path);
+    const used_path = try std.fs.path.join(testing.allocator, &.{ root, "used.nix" });
+    defer testing.allocator.free(used_path);
+    const unused_path = try std.fs.path.join(testing.allocator, &.{ root, "unused.nix" });
+    defer testing.allocator.free(unused_path);
+    const cache_dir = try std.fs.path.join(testing.allocator, &.{ root, "cache" });
+    defer testing.allocator.free(cache_dir);
+
+    var env = std.process.Environ.Map.init(testing.allocator);
+    defer env.deinit();
+
+    // Cold run: `unused.nix` may be speculatively prefetched via its `.path`
+    // constant, but only `used.nix` is referenced by a real `import`.
+    {
+        var ev = try Engine.init(testing.allocator, .{
+            .worker_count = 4,
+            .environment = &env,
+            .compile_cache = .{ .dir = cache_dir },
+        });
+        defer ev.deinit();
+        ev.setFileIo(io);
+        const val = try ev.evaluatePathAt(entry_src, root, entry_path);
+        try testing.expectEqual(@as(i64, 42), val.asInt());
+    }
+
+    var name_buf: [33]u8 = undefined;
+    const manifest_name = chunk_cache_store.Store.manifestName(entry_path, &name_buf);
+
+    // Find the manifest file under `cache/<fingerprint>/imports-*.manifest`.
+    var manifest_bytes: ?[]u8 = null;
+    defer if (manifest_bytes) |b| testing.allocator.free(b);
+    var cache_d = try tmp.dir.openDir(io, "cache", .{ .iterate = true });
+    defer cache_d.close(io);
+    var it = cache_d.iterate();
+    while (try it.next(io)) |entry| {
+        if (entry.kind != .directory) continue;
+        const rel = try std.fs.path.join(testing.allocator, &.{ "cache", entry.name, manifest_name });
+        defer testing.allocator.free(rel);
+        if (tmp.dir.readFileAlloc(io, rel, testing.allocator, .limited(1024 * 1024))) |bytes| {
+            manifest_bytes = bytes;
+            break;
+        } else |_| {}
+    }
+    const content = manifest_bytes orelse return error.MissingManifest;
+    try testing.expect(std.mem.indexOf(u8, content, used_path) != null);
+    try testing.expect(std.mem.indexOf(u8, content, unused_path) == null);
+
+    // Warm run: manifest preloads `used.nix` and keeps `unused.nix` excluded.
+    {
+        var ev = try Engine.init(testing.allocator, .{
+            .worker_count = 4,
+            .environment = &env,
+            .compile_cache = .{ .dir = cache_dir },
+        });
+        defer ev.deinit();
+        ev.setFileIo(io);
+        const val = try ev.evaluatePathAt(entry_src, root, entry_path);
+        try testing.expectEqual(@as(i64, 42), val.asInt());
+    }
+}

@@ -503,6 +503,10 @@ const PrefetchState = struct {
     /// marks the next entry to hand out.
     manifest: std.ArrayListUnmanaged(types.InternId) = .empty,
     manifest_cursor: usize = 0,
+    /// True once `maybePreloadImportManifest` populated `manifest` from disk.
+    /// Warm runs already have the previous run's import list and skip
+    /// speculative `.path` constant spraying on lazily compiled chunks.
+    manifest_loaded: std.atomic.Value(bool) = .init(false),
     /// Manifest identity for this run, claimed by the first file-backed
     /// compile (`maybePreloadImportManifest`); null until then, and forever
     /// for expression-only evals — they neither preload nor write manifests.
@@ -1631,6 +1635,8 @@ pub const Engine = struct {
             prefetch.mu.lock();
             defer prefetch.mu.unlock();
             prefetch.manifest.appendSlice(self.allocator, pending.items) catch {};
+            if (prefetch.manifest.items.len != 0)
+                prefetch.manifest_loaded.store(true, .release);
         }
         // `manifestNextId` already applied the dedup + budget gate; submit
         // directly (prefetchPathConst would re-check `seen` and drop these).
@@ -1695,7 +1701,7 @@ pub const Engine = struct {
             for (self.sources.prefetch.manifest.items) |path_id| {
                 const path = self.intern.get(path_id);
                 const entry = entries.get(path) orelse continue;
-                if (entry.failure != null) continue;
+                if (entry.failure != null or !entry.imported.load(.monotonic)) continue;
                 const gop = carried.getOrPut(self.allocator, path) catch return;
                 if (gop.found_existing) continue;
                 buffer.appendSlice(self.allocator, path) catch return;
@@ -1704,7 +1710,7 @@ pub const Engine = struct {
             for (self.sources.imports.order.items) |path| {
                 if (carried.contains(path)) continue;
                 const entry = entries.get(path) orelse continue;
-                if (entry.failure != null) continue;
+                if (entry.failure != null or !entry.imported.load(.monotonic)) continue;
                 if (!std.fs.path.isAbsolute(path)) continue;
                 buffer.appendSlice(self.allocator, path) catch return;
                 buffer.append(self.allocator, '\n') catch return;
@@ -2491,6 +2497,7 @@ pub const Engine = struct {
         if (debug_parent) |parent| {
             vm.speculation.active = parent.speculation.active;
             vm.speculation.allow_verify = parent.speculation.allow_verify;
+            vm.speculation.in_import_prefetch = parent.speculation.in_import_prefetch;
         }
         // Depth-transparent import: the fresh nested VM inherits the caller's
         // depth minus 1 (dropping the `import` builtin's own +1), so a
@@ -3445,6 +3452,7 @@ pub const Engine = struct {
     ) anyerror!Value {
         const me = currentImportClaimer();
         const real_demand = !debug_parent.speculation.active;
+        const from_eval = !debug_parent.speculation.in_import_prefetch;
         while (true) {
             switch (entry.future.tryClaim(me)) {
                 .already_resolved => {
@@ -3454,6 +3462,7 @@ pub const Engine = struct {
                         try pass.propagate(debug_parent);
                         if (try pass.verifyEntry(debug_parent, entry)) continue;
                     };
+                    if (from_eval) entry.imported.store(true, .monotonic);
                     if (real_demand) entry.demanded = true;
                     self.incObserveEntry(entry);
                     try vm_force.observeEffectGroup(debug_parent, entry.effect_group, real_demand);
@@ -3534,6 +3543,7 @@ pub const Engine = struct {
                         return value;
                     }
                     entry.result = value;
+                    if (from_eval) entry.imported.store(true, .monotonic);
                     if (real_demand) entry.demanded = true;
                     if (inc_acc) |acc| {
                         entry.footprint = acc.*;
@@ -3632,12 +3642,24 @@ pub const Engine = struct {
     /// orchestration, not hidden side effects of `ChunkRegistry.register`.
     fn chunkRegistered(self: *Engine, chunk_id: ChunkId) void {
         const chunk = self.registry.get(chunk_id) orelse return;
-        for (chunk.constants) |value| {
-            if (value.isPath()) prefetchPathConst(self, value.asInternId());
+        if (self.shouldPrefetchChunkPaths()) {
+            for (chunk.constants) |value| {
+                if (value.isPath()) prefetchPathConst(self, value.asInternId());
+            }
         }
         if (self.debugger.breakpoints) |*breakpoints| {
             breakpoints.placeRegisteredChunk(chunk_id, chunk);
         }
+    }
+
+    fn shouldPrefetchChunkPaths(self: *const Engine) bool {
+        // Warm runs already replay the previous run's exact import manifest;
+        // spraying `.path` constants from lazily compiled chunks on top only
+        // discovers unreferenced paths and bloats the heap. Cold runs keep
+        // multi-hop discovery so nested module lists compile in parallel, and
+        // `writeChunkCacheManifest` filters unreferenced guesses via
+        // `ImportEntry.imported`.
+        return !self.sources.prefetch.manifest_loaded.load(.acquire);
     }
 
     /// Import-path discovery in the evaluator's explicit chunk-registration

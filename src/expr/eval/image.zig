@@ -2092,6 +2092,7 @@ pub fn readImports(in: *MetaIn, engine: *Engine) !void {
         if (entry.index != k) return error.ImageMismatch;
         if (try in.u8_() == 0) continue;
         entry.demanded = try in.u8_() != 0;
+        if (entry.demanded) entry.imported.store(true, .monotonic);
         entry.result = .{ .bits = try in.u64_() };
         entry.footprint = try in.u64_();
         try engine.heap.incremental.?.setEntryLevel(engine.allocator, entry.index, try in.u32_());

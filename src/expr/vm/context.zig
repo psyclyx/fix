@@ -205,6 +205,10 @@ pub const VM = struct {
     const SpeculationState = struct {
         /// Suppresses recursive speculative submission while a task runs.
         active: bool = false,
+        /// True while running an `import_prefetch` helper task (propagated to
+        /// nested import VMs). Keeps unreferenced speculative prefetches out
+        /// of the warm import manifest (`ImportEntry.imported`).
+        in_import_prefetch: bool = false,
         /// Set during incremental verification of an undemanded node: keeps
         /// effects buffered and `demanded` unset (via `active = true`) while
         /// still allowing suspect verification and nominal in-place updates.

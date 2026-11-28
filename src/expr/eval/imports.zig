@@ -159,4 +159,8 @@ pub const ImportEntry = struct {
     changed: bool = false,
     /// Whether a real (non-speculative) caller observed this import.
     demanded: bool = false,
+    /// Whether any non-prefetch evaluation path (`import` builtin or flake
+    /// load) observed this import. Gates `writeChunkCacheManifest` so
+    /// unreferenced speculative prefetches are not persisted and replayed.
+    imported: std.atomic.Value(bool) = .init(false),
 };
