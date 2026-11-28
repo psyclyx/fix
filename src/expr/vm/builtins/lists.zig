@@ -20,6 +20,8 @@ const vm_equality = @import("../equality.zig");
 const vm_closures = @import("../closures.zig");
 const vm_stack = @import("../stack.zig");
 const vm_strings = @import("../strings.zig");
+const rt_builtins = @import("runtime").builtins;
+const Chunk = @import("../../bytecode.zig").chunk.Chunk;
 const opcode_mod = @import("../../bytecode/opcode.zig");
 const sort_mod = @import("sort.zig");
 const prof = @import("../../probe.zig").prof;
@@ -330,6 +332,73 @@ pub fn builtinDeepSeq(self: *VM, first: Value, second: Value) !Value {
     return vm_force.forceValue(self, second);
 }
 
+/// Hoisted predicate classification for `filter`/`all`/`any`/`partition`:
+/// resolves builtin type predicates and 1-arg Nix closures once outside the
+/// loop instead of paying `callValue` + root-scope + registry lookup per item.
+const HoistedPred = union(enum) {
+    is_attrs,
+    is_list,
+    is_string,
+    is_int,
+    is_bool,
+    is_null,
+    is_float,
+    is_path,
+    closure1: struct {
+        closure: vm_closures.ClosureRef,
+        chunk: *const Chunk,
+    },
+    generic: Value,
+};
+
+fn hoistPred(self: *VM, pred: Value) !HoistedPred {
+    if (pred.isBuiltin()) {
+        return switch (@as(rt_builtins.BuiltinId, @enumFromInt(pred.asBuiltinId()))) {
+            .isAttrs => .is_attrs,
+            .isList => .is_list,
+            .isString => .is_string,
+            .isInt => .is_int,
+            .isBool => .is_bool,
+            .isNull => .is_null,
+            .isFloat => .is_float,
+            .isPath => .is_path,
+            else => .{ .generic = pred },
+        };
+    }
+    if (pred.isNixClosure()) {
+        const closure = try vm_closures.closureRef(self, pred);
+        const ch = self.registry.get(closure.chunk_id) orelse return error.InvalidChunk;
+        if (ch.arity == 1) return .{ .closure1 = .{ .closure = closure, .chunk = ch } };
+    }
+    return .{ .generic = pred };
+}
+
+inline fn evalHoistedPred(self: *VM, hp: HoistedPred, item: Value) !bool {
+    switch (hp) {
+        .is_attrs => return (try vm_force.forceValue(self, item)).isAttrs(),
+        .is_list => return (try vm_force.forceValue(self, item)).isList(),
+        .is_string => return isPlainString(try vm_force.forceValue(self, item)),
+        .is_int => return int_mod.isAnyInt(try vm_force.forceValue(self, item)),
+        .is_bool => return (try vm_force.forceValue(self, item)).isBool(),
+        .is_null => return (try vm_force.forceValue(self, item)).isNull(),
+        .is_float => return (try vm_force.forceValue(self, item)).isFloat(),
+        .is_path => return (try vm_force.forceValue(self, item)).isPath(),
+        .closure1 => |cl| {
+            const arg = if ((cl.chunk.strict_params & 1) != 0) try vm_force.forceValue(self, item) else item;
+            try vm_stack.push(self, arg);
+            const raw = try vm_closures.runIsolatedFrame(self, cl.chunk, cl.closure.chunk_id, 1, cl.closure.upvalues, cl.closure.owner, true);
+            const result = try vm_force.forceValue(self, raw);
+            if (!result.isBool()) return error.TypeError;
+            return result.asBool();
+        },
+        .generic => |pred| {
+            const result = try vm_force.forceValue(self, try vm_closures.callValue(self, pred, item));
+            if (!result.isBool()) return error.TypeError;
+            return result.asBool();
+        },
+    }
+}
+
 pub fn builtinAll(self: *VM, pred_arg: Value, list_arg: Value) !Value {
     const pred = try vm_force.forceValue(self, pred_arg);
     const list = try vm_force.forceValue(self, list_arg);
@@ -344,12 +413,15 @@ pub fn builtinAll(self: *VM, pred_arg: Value, list_arg: Value) !Value {
             prof_census.ctxInc(&prof_math.fusion.cons_any_all_items, items.len);
         }
     }
+    const pred_scope = vm_force.rootsBegin(self);
+    defer vm_force.rootsEnd(self, pred_scope);
+    vm_force.rootKeep(self, pred);
+    const hp = try hoistPred(self, pred);
+
     var i: usize = 0;
     while (i < n) : (i += 1) {
         const item = try self.heap.getListItem(list_id, i);
-        const result = try vm_force.forceValue(self, try vm_closures.callValue(self, pred, item));
-        if (!result.isBool()) return error.TypeError;
-        if (!result.asBool()) return Value.boolVal(false);
+        if (!try evalHoistedPred(self, hp, item)) return Value.boolVal(false);
     }
     return Value.boolVal(true);
 }
@@ -368,12 +440,15 @@ pub fn builtinAny(self: *VM, pred_arg: Value, list_arg: Value) !Value {
             prof_census.ctxInc(&prof_math.fusion.cons_any_all_items, items.len);
         }
     }
+    const pred_scope = vm_force.rootsBegin(self);
+    defer vm_force.rootsEnd(self, pred_scope);
+    vm_force.rootKeep(self, pred);
+    const hp = try hoistPred(self, pred);
+
     var i: usize = 0;
     while (i < n) : (i += 1) {
         const item = try self.heap.getListItem(list_id, i);
-        const result = try vm_force.forceValue(self, try vm_closures.callValue(self, pred, item));
-        if (!result.isBool()) return error.TypeError;
-        if (result.asBool()) return Value.boolVal(true);
+        if (try evalHoistedPred(self, hp, item)) return Value.boolVal(true);
     }
     return Value.boolVal(false);
 }
@@ -384,12 +459,13 @@ pub fn builtinFilter(self: *VM, pred_arg: Value, list_arg: Value) !Value {
     if (!list.isList()) return error.TypeError;
 
     const list_id = list.asObjectId();
-    const n = try self.heap.getListLen(list_id);
+    const items = try self.heap.getList(list_id);
+    const n = items.len;
+    if (n == 0) return list;
 
     var out: std.ArrayListUnmanaged(Value) = .empty;
     defer out.deinit(self.allocator);
 
-    const items = try self.heap.getList(list_id);
     if (comptime prof.enabled) {
         if (listIsMappedOrGen(self, items)) {
             prof_census.ctxInc(&prof_math.fusion.cons_filter_calls, 1);
@@ -397,12 +473,41 @@ pub fn builtinFilter(self: *VM, pred_arg: Value, list_arg: Value) !Value {
         }
     }
     vm_force.forceListAccelerate(self, list_id, items);
-    var i: usize = 0;
-    while (i < n) : (i += 1) {
-        const item = try self.heap.getListItem(list_id, i);
-        const result = try vm_force.forceValue(self, try vm_closures.callValue(self, pred, item));
-        if (!result.isBool()) return error.TypeError;
-        if (result.asBool()) try out.append(self.allocator, item);
+
+    const pred_scope = vm_force.rootsBegin(self);
+    defer vm_force.rootsEnd(self, pred_scope);
+    vm_force.rootKeep(self, pred);
+    const hp = try hoistPred(self, pred);
+
+    switch (hp) {
+        .is_string => {
+            var i: usize = 0;
+            while (i < n) : (i += 1) {
+                const item = try self.heap.getListItem(list_id, i);
+                const forced = try vm_force.forceValue(self, item);
+                if (isPlainString(forced)) try out.append(self.allocator, if (self.incremental == null) forced else item);
+            }
+        },
+        .closure1 => |cl| {
+            const strict_arg = (cl.chunk.strict_params & 1) != 0;
+            var i: usize = 0;
+            while (i < n) : (i += 1) {
+                const item = try self.heap.getListItem(list_id, i);
+                const arg = if (strict_arg) try vm_force.forceValue(self, item) else item;
+                try vm_stack.push(self, arg);
+                const raw = try vm_closures.runIsolatedFrame(self, cl.chunk, cl.closure.chunk_id, 1, cl.closure.upvalues, cl.closure.owner, true);
+                const result = try vm_force.forceValue(self, raw);
+                if (!result.isBool()) return error.TypeError;
+                if (result.asBool()) try out.append(self.allocator, if (strict_arg and self.incremental == null) arg else item);
+            }
+        },
+        else => {
+            var i: usize = 0;
+            while (i < n) : (i += 1) {
+                const item = try self.heap.getListItem(list_id, i);
+                if (try evalHoistedPred(self, hp, item)) try out.append(self.allocator, item);
+            }
+        },
     }
 
     return Value.list(try self.heap.addList(out.items));
@@ -458,7 +563,27 @@ pub fn builtinConcatMap(self: *VM, fn_arg: Value, list_arg: Value) !Value {
     // The final direct heap builder copies their elements exactly once.
     const gc_roots = vm_force.rootsBegin(self);
     defer vm_force.rootsEnd(self, gc_roots);
+    vm_force.rootKeep(self, func);
     const n = items.len;
+    if (func.isNixClosure()) {
+        const closure = try vm_closures.closureRef(self, func);
+        const ch = self.registry.get(closure.chunk_id) orelse return error.InvalidChunk;
+        if (ch.arity == 1) {
+            const strict_arg = (ch.strict_params & 1) != 0;
+            var i: usize = 0;
+            while (i < n) : (i += 1) {
+                const item = try self.heap.getListItem(list_id, i);
+                const arg = if (strict_arg) try vm_force.forceValue(self, item) else item;
+                try vm_stack.push(self, arg);
+                const raw = try vm_closures.runIsolatedFrame(self, ch, closure.chunk_id, 1, closure.upvalues, closure.owner, true);
+                const mapped = try vm_force.forceValue(self, raw);
+                if (!mapped.isList()) return error.TypeError;
+                vm_force.rootKeep(self, mapped);
+                mapped_lists[i] = mapped;
+            }
+            return Value.list(try self.heap.addConcatenatedListValues(mapped_lists));
+        }
+    }
     var i: usize = 0;
     while (i < n) : (i += 1) {
         const item = try self.heap.getListItem(list_id, i);
@@ -559,13 +684,15 @@ pub fn builtinPartition(self: *VM, pred_arg: Value, list_arg: Value) !Value {
     const list_id = list.asObjectId();
     const items = try self.heap.getList(list_id);
     vm_force.forceListAccelerate(self, list_id, items);
+    const pred_scope = vm_force.rootsBegin(self);
+    defer vm_force.rootsEnd(self, pred_scope);
+    vm_force.rootKeep(self, pred);
+    const hp = try hoistPred(self, pred);
     const n = items.len;
     var i: usize = 0;
     while (i < n) : (i += 1) {
         const item = try self.heap.getListItem(list_id, i);
-        const result = try vm_force.forceValue(self, try vm_closures.callValue(self, pred, item));
-        if (!result.isBool()) return error.TypeError;
-        if (result.asBool()) {
+        if (try evalHoistedPred(self, hp, item)) {
             try right.append(self.allocator, item);
         } else {
             try wrong.append(self.allocator, item);

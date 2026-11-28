@@ -23,6 +23,7 @@ const vm_stack = @import("../stack.zig");
 const vm_strings = @import("../strings.zig");
 
 const min_run: usize = 24;
+const small_buf_len: usize = 32;
 
 const ComparatorKind = union(enum) {
     less_than,
@@ -134,7 +135,9 @@ pub fn builtinSort(self: *VM, cmp_arg: Value, list_arg: Value) !Value {
     const items = try self.heap.getList(list_id);
     if (items.len <= 1) return list;
 
-    vm_force.forceListAccelerate(self, list_id, items);
+    if (items.len > small_buf_len) {
+        vm_force.forceListAccelerate(self, list_id, items);
+    }
 
     // Root `cmp` once across the whole sort (covers hoisted closure upvalues
     // and avoids per-comparison root-scope churn).
@@ -145,35 +148,65 @@ pub fn builtinSort(self: *VM, cmp_arg: Value, list_arg: Value) !Value {
     const kind = try classifyComparator(self, cmp);
     switch (kind) {
         .less_than => {
-            const sorted = try self.allocator.dupe(Value, items);
-            defer self.allocator.free(sorted);
+            var stack_buf: [small_buf_len]Value = undefined;
+            const heap_buf: []Value = if (items.len > small_buf_len) try self.allocator.alloc(Value, items.len) else &.{};
+            defer if (heap_buf.len != 0) self.allocator.free(heap_buf);
+            const sorted: []Value = if (items.len <= small_buf_len) stack_buf[0..items.len] else heap_buf;
             // Every element in a len>=2 list is unconditionally forced by `<`;
             // unboxing once turns all O(N log N) comparisons into raw Value
-            // checks (2-cycle inline int `<`, zero thunk derefs).
-            for (sorted) |*slot| slot.* = try vm_force.forceValue(self, slot.*);
-            try naturalMergeSort(Value, self.allocator, sorted, self, struct {
-                fn lt(vm: *VM, a: Value, b: Value) !bool {
-                    return valueLessThanForced(vm, a, b);
-                }
-            }.lt);
+            // checks (or infallible raw i64 comparisons when all keys are inline ints).
+            var all_ints = true;
+            for (items, sorted) |item, *slot| {
+                const v = try vm_force.forceValue(self, item);
+                if (!v.isInt()) all_ints = false;
+                slot.* = v;
+            }
+            if (all_ints) {
+                try naturalMergeSortInfallible(Value, self.allocator, sorted, struct {
+                    inline fn lt(a: Value, b: Value) bool {
+                        return a.asInt() < b.asInt();
+                    }
+                }.lt);
+            } else {
+                try naturalMergeSort(Value, self.allocator, sorted, self, struct {
+                    inline fn lt(vm: *VM, a: Value, b: Value) !bool {
+                        return valueLessThanForced(vm, a, b);
+                    }
+                }.lt);
+            }
             return Value.list(try self.heap.addList(sorted));
         },
         .greater_than_op => {
-            const sorted = try self.allocator.dupe(Value, items);
-            defer self.allocator.free(sorted);
-            for (sorted) |*slot| slot.* = try vm_force.forceValue(self, slot.*);
-            try naturalMergeSort(Value, self.allocator, sorted, self, struct {
-                fn lt(vm: *VM, a: Value, b: Value) !bool {
-                    return valueGreaterThanForced(vm, a, b);
-                }
-            }.lt);
+            var stack_buf: [small_buf_len]Value = undefined;
+            const heap_buf: []Value = if (items.len > small_buf_len) try self.allocator.alloc(Value, items.len) else &.{};
+            defer if (heap_buf.len != 0) self.allocator.free(heap_buf);
+            const sorted: []Value = if (items.len <= small_buf_len) stack_buf[0..items.len] else heap_buf;
+            var all_ints = true;
+            for (items, sorted) |item, *slot| {
+                const v = try vm_force.forceValue(self, item);
+                if (!v.isInt()) all_ints = false;
+                slot.* = v;
+            }
+            if (all_ints) {
+                try naturalMergeSortInfallible(Value, self.allocator, sorted, struct {
+                    inline fn lt(a: Value, b: Value) bool {
+                        return a.asInt() > b.asInt();
+                    }
+                }.lt);
+            } else {
+                try naturalMergeSort(Value, self.allocator, sorted, self, struct {
+                    inline fn lt(vm: *VM, a: Value, b: Value) !bool {
+                        return valueGreaterThanForced(vm, a, b);
+                    }
+                }.lt);
+            }
             return Value.list(try self.heap.addList(sorted));
         },
         .greater_than_swap => {
             const sorted = try self.allocator.dupe(Value, items);
             defer self.allocator.free(sorted);
             try naturalMergeSort(Value, self.allocator, sorted, self, struct {
-                fn lt(vm: *VM, a: Value, b: Value) !bool {
+                inline fn lt(vm: *VM, a: Value, b: Value) !bool {
                     return (try vm_equality.compareValues(vm, b, a)) == .lt;
                 }
             }.lt);
@@ -187,17 +220,28 @@ pub fn builtinSort(self: *VM, cmp_arg: Value, list_arg: Value) !Value {
             defer self.allocator.free(pairs);
             const key_scope = vm_force.rootsBegin(self);
             defer vm_force.rootsEnd(self, key_scope);
+            var all_ints = true;
             for (items, pairs) |item, *pair| {
-                const raw_key = try vm_access.getAttrValue(self, item, attr_id);
-                const key = try vm_force.forceValue(self, raw_key);
-                vm_force.rootKeep(self, key);
+                const key = try vm_access.getAttrValue(self, item, attr_id);
+                if (!key.isInt()) {
+                    all_ints = false;
+                    vm_force.rootKeep(self, key);
+                }
                 pair.* = .{ .key = key, .val = item };
             }
-            try naturalMergeSort(KeyPair, self.allocator, pairs, self, struct {
-                fn lt(vm: *VM, a: KeyPair, b: KeyPair) !bool {
-                    return valueLessThanForced(vm, a.key, b.key);
-                }
-            }.lt);
+            if (all_ints) {
+                try naturalMergeSortInfallible(KeyPair, self.allocator, pairs, struct {
+                    inline fn lt(a: KeyPair, b: KeyPair) bool {
+                        return a.key.asInt() < b.key.asInt();
+                    }
+                }.lt);
+            } else {
+                try naturalMergeSort(KeyPair, self.allocator, pairs, self, struct {
+                    inline fn lt(vm: *VM, a: KeyPair, b: KeyPair) !bool {
+                        return valueLessThanForced(vm, a.key, b.key);
+                    }
+                }.lt);
+            }
             const sorted = try self.allocator.alloc(Value, items.len);
             defer self.allocator.free(sorted);
             for (pairs, sorted) |pair, *out| out.* = pair.val;
@@ -264,7 +308,7 @@ fn naturalMergeSort(
     allocator: std.mem.Allocator,
     items: []T,
     ctx: anytype,
-    comptime lt: fn (@TypeOf(ctx), T, T) anyerror!bool,
+    comptime lt: anytype,
 ) !void {
     if (items.len <= 1) return;
     if (items.len <= min_run) {
@@ -317,7 +361,7 @@ fn insertionSortFrom(
     items: []T,
     start: usize,
     ctx: anytype,
-    comptime lt: fn (@TypeOf(ctx), T, T) anyerror!bool,
+    comptime lt: anytype,
 ) !void {
     var i = start;
     while (i < items.len) : (i += 1) {
@@ -337,7 +381,7 @@ fn mergeCollapse(
     runs: *[96]Run,
     run_count: *usize,
     ctx: anytype,
-    comptime lt: fn (@TypeOf(ctx), T, T) anyerror!bool,
+    comptime lt: anytype,
 ) !void {
     while (run_count.* > 1) {
         var n = run_count.* - 2;
@@ -360,7 +404,7 @@ fn mergeAt(
     run_count: *usize,
     idx: usize,
     ctx: anytype,
-    comptime lt: fn (@TypeOf(ctx), T, T) anyerror!bool,
+    comptime lt: anytype,
 ) !void {
     const a = runs[idx];
     const b = runs[idx + 1];
@@ -402,6 +446,133 @@ fn mergeAt(
         while (li > a.start and ri > 0) {
             dst -= 1;
             if (try lt(ctx, tmp[ri - 1], items[li - 1])) {
+                li -= 1;
+                items[dst] = items[li];
+            } else {
+                ri -= 1;
+                items[dst] = tmp[ri];
+            }
+        }
+        if (ri > 0) @memcpy(items[a.start .. a.start + ri], tmp[0..ri]);
+    }
+}
+
+/// Infallible twin of `naturalMergeSort` for all-inline-int slices and keyed
+/// pairs: compiles comparisons directly into 1-cycle integer instructions with
+/// zero error-union checks in the O(N log N) inner merge loop.
+fn naturalMergeSortInfallible(
+    comptime T: type,
+    allocator: std.mem.Allocator,
+    items: []T,
+    comptime lt: anytype,
+) !void {
+    if (items.len <= 1) return;
+    if (items.len <= min_run) {
+        insertionSortInfallible(T, items, 1, lt);
+        return;
+    }
+
+    const scratch = try allocator.alloc(T, items.len);
+    defer allocator.free(scratch);
+
+    var runs: [96]Run = undefined;
+    var run_count: usize = 0;
+
+    var i: usize = 0;
+    while (i < items.len) {
+        const run_start = i;
+        var run_end = i + 1;
+        if (run_end < items.len) {
+            if (lt(items[run_end], items[run_start])) {
+                run_end += 1;
+                while (run_end < items.len and lt(items[run_end], items[run_end - 1])) : (run_end += 1) {}
+                std.mem.reverse(T, items[run_start..run_end]);
+            } else {
+                run_end += 1;
+                while (run_end < items.len and !lt(items[run_end], items[run_end - 1])) : (run_end += 1) {}
+            }
+        }
+        const target_end = @min(items.len, run_start + min_run);
+        if (run_end < target_end) {
+            insertionSortInfallible(T, items[run_start..target_end], run_end - run_start, lt);
+            run_end = target_end;
+        }
+        runs[run_count] = .{ .start = run_start, .len = run_end - run_start };
+        run_count += 1;
+        mergeCollapseInfallible(T, items, scratch, &runs, &run_count, lt);
+        i = run_end;
+    }
+
+    while (run_count > 1) {
+        var n = run_count - 2;
+        if (n > 0 and runs[n - 1].len < runs[n + 1].len) n -= 1;
+        mergeAtInfallible(T, items, scratch, &runs, &run_count, n, lt);
+    }
+}
+
+fn insertionSortInfallible(comptime T: type, items: []T, start: usize, comptime lt: anytype) void {
+    var i = start;
+    while (i < items.len) : (i += 1) {
+        const key = items[i];
+        var j = i;
+        while (j > 0 and lt(key, items[j - 1])) : (j -= 1) {
+            items[j] = items[j - 1];
+        }
+        items[j] = key;
+    }
+}
+
+fn mergeCollapseInfallible(comptime T: type, items: []T, scratch: []T, runs: *[96]Run, run_count: *usize, comptime lt: anytype) void {
+    while (run_count.* > 1) {
+        var n = run_count.* - 2;
+        if ((n > 0 and runs[n - 1].len <= runs[n].len + runs[n + 1].len) or
+            (n > 1 and runs[n - 2].len <= runs[n - 1].len + runs[n].len))
+        {
+            if (runs[n - 1].len < runs[n + 1].len) n -= 1;
+        } else if (runs[n].len > runs[n + 1].len) {
+            break;
+        }
+        mergeAtInfallible(T, items, scratch, runs, run_count, n, lt);
+    }
+}
+
+fn mergeAtInfallible(comptime T: type, items: []T, scratch: []T, runs: *[96]Run, run_count: *usize, idx: usize, comptime lt: anytype) void {
+    const a = runs[idx];
+    const b = runs[idx + 1];
+    std.debug.assert(a.start + a.len == b.start);
+
+    runs[idx].len = a.len + b.len;
+    if (idx + 2 < run_count.*) {
+        runs[idx + 1] = runs[idx + 2];
+    }
+    run_count.* -= 1;
+
+    if (a.len <= b.len) {
+        const tmp = scratch[0..a.len];
+        @memcpy(tmp, items[a.start .. a.start + a.len]);
+        var li: usize = 0;
+        var ri: usize = b.start;
+        const r_end = b.start + b.len;
+        var dst: usize = a.start;
+        while (li < a.len and ri < r_end) : (dst += 1) {
+            if (lt(items[ri], tmp[li])) {
+                items[dst] = items[ri];
+                ri += 1;
+            } else {
+                items[dst] = tmp[li];
+                li += 1;
+            }
+        }
+        if (li < a.len) @memcpy(items[dst .. dst + (a.len - li)], tmp[li..a.len]);
+    } else {
+        const tmp = scratch[0..b.len];
+        @memcpy(tmp, items[b.start .. b.start + b.len]);
+        var li: usize = a.start + a.len;
+        var ri: usize = b.len;
+        var dst: usize = b.start + b.len;
+        while (li > a.start and ri > 0) {
+            dst -= 1;
+            if (lt(tmp[ri - 1], items[li - 1])) {
                 li -= 1;
                 items[dst] = items[li];
             } else {
