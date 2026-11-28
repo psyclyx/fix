@@ -98,6 +98,29 @@ pub fn analyze(
     _ = try ctx.walk(body, .{ .lo = 0, .hi = 0 });
 }
 
+/// True iff reducing `body` to WHNF provably forces `name_id` BEFORE any other
+/// observable effect or fallible operation. Used to set `strict_param` on
+/// single-param value lambdas that allocate additional locals (e.g. `let` /
+/// `with`) without reordering effects or errors.
+pub fn forcesNameFirst(
+    allocator: std.mem.Allocator,
+    intern: *InternTable,
+    source: []const u8,
+    body: *const Node,
+    name_id: InternId,
+    outer: ?*const Compiler,
+) !bool {
+    const bindings = [_]Binding{.{
+        .name_id = name_id,
+        .rhs = null,
+        .eligible = true,
+    }};
+    var out: std.ArrayListUnmanaged(u32) = .empty;
+    defer out.deinit(allocator);
+    try analyze(allocator, intern, source, body, &bindings, &out, outer);
+    return out.items.len > 0;
+}
+
 const max_prefix_len = 32;
 const max_call_depth = 4;
 
@@ -325,13 +348,21 @@ const Context = struct {
                 if (binding.lambda != null or binding.is_pattern_lambda) return true;
                 if (!binding.eligible) return false;
                 if (self.out.items.len >= max_prefix_len) return false;
-                self.expanding[index] = true;
-                defer self.expanding[index] = false;
-                _ = try self.walk(binding.rhs.?, .{ .lo = 0, .hi = 0 });
-                if (self.out.items.len >= max_prefix_len) return false;
+                if (binding.rhs) |rhs| {
+                    self.expanding[index] = true;
+                    defer self.expanding[index] = false;
+                    _ = try self.walk(rhs, .{ .lo = 0, .hi = 0 });
+                    if (self.out.items.len >= max_prefix_len) return false;
+                    self.emitted[index] = true;
+                    try self.out.append(self.allocator, index);
+                    return true;
+                }
+                // Abstract target (`forcesNameFirst` parameter query): forcing
+                // an unknown argument may itself throw or trace, so record the
+                // hit and stop continuing past it.
                 self.emitted[index] = true;
                 try self.out.append(self.allocator, index);
-                return true;
+                return false;
             },
             .parens => return self.walk(node.data.parens, window),
             .unary_op => {

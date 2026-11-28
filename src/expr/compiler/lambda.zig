@@ -22,6 +22,7 @@ const attr_names = @import("attr_names.zig");
 const access = @import("access.zig");
 const control = @import("control.zig");
 const strictness = @import("strictness.zig");
+const demand_prefix = @import("demand_prefix.zig");
 const builtin_strictness = @import("builtin_strictness.zig");
 const let = @import("let.zig");
 const refs_mod = @import("refs.zig");
@@ -464,7 +465,10 @@ pub fn compileLambda(self: *Compiler, node: *const Node) !void {
     // rather than left to build a lazy `+`-thunk chain.
     const strict_mask = try strictness.strictParamsMask(self.allocator, self.intern, self.source, body, param_ids[0..n], self_name_id, self);
     if (n == 1) {
-        child_builder.strict_param = (strict_mask & 1) != 0;
+        child_builder.strict_param = if (child.slot_count == 1)
+            (strict_mask & 1) != 0
+        else
+            (strict_mask & 1) != 0 and try demand_prefix.forcesNameFirst(self.allocator, self.intern, self.source, body, param_ids[0], self);
         // Forwarding `x: f x` forces x iff `f` does — record `f`'s upvalue
         // index so the caller can resolve it at the call site.
         if (!child_builder.strict_param) {
@@ -627,6 +631,11 @@ pub fn compileLambdaAttrs(self: *Compiler, node: *const Node) !void {
         return err;
     };
     try strictness.stampOnBuilder(&child, lambda.body);
+    // `attr_bind` unconditionally forces the argument to WHNF before any
+    // formal default or body expression runs, so `thunk_arg` call sites can
+    // evaluate the argument eagerly with exact Nix evaluation/effect ordering.
+    child_builder.arity = 1;
+    child_builder.strict_param = true;
     try emit.emitRet(&child);
     try emit.emitOp(&child, .halt);
 

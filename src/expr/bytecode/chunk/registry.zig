@@ -335,15 +335,16 @@ pub const ChunkRegistry = struct {
         // here, so force would be a no-op anyway.
         try builder.writeOp(self.allocator, .up_grab);
         try builder.writeU16(self.allocator, 1);
-        // call           — partial = func name (result on stack)
-        try builder.writeOp(self.allocator, .call);
         // up_grab 2 — preserve the source attrset's laziness. The user lambda
         // decides whether to force the value; eager forcing can blackhole when
         // it captures the parent recursive attrset.
         try builder.writeOp(self.allocator, .up_grab);
         try builder.writeU16(self.allocator, 2);
-        // call_tail      — partial value
-        try builder.writeOp(self.allocator, .call_tail);
+        // call_tail_n 2 — saturated 2-arg lambdas (`n: v: …`) execute directly
+        // via tail frame reuse with zero PartialApp allocation; curried arity-1
+        // lambdas, builtins, and functors fall back to exact 2-step folding.
+        try builder.writeOp(self.allocator, .call_tail_n);
+        try builder.writeByte(self.allocator, 2);
         try builder.writeOp(self.allocator, .ret);
         try builder.writeOp(self.allocator, .halt);
 
