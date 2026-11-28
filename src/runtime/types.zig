@@ -72,4 +72,5 @@ pub const ObjectTag = enum(u8) {
     partial_app = 8,
     heap_string = 9,
     heap_string_inline = 10,
+    mapped_attrs = 11,
 };

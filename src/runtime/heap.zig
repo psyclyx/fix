@@ -405,8 +405,65 @@ pub const MergeAttrsObject = extern struct {
     }
 };
 
-/// Sentinel for `MergeAttrsObject.flattened_raw` meaning "not yet flattened".
+/// Sentinel for `MergeAttrsObject.flattened_raw` / `MappedAttrsObject.flattened_raw`
+/// meaning "not yet flattened".
 pub const no_flattened_attrs: ObjectId = std.math.maxInt(ObjectId);
+
+/// Per-object sparse slot cache for a lazy `MappedAttrsObject`. Stores only the
+/// keys actually projected so large `mapAttrs` (e.g. `pkgs` / `options`, where
+/// ~99% of entries are never demanded) avoid allocating thunks for untouched
+/// keys while preserving exact call-by-need sharing for touched keys.
+pub const MappedAttrsSlots = struct {
+    mu: sync.SpinMutex = .{},
+    entries: std.AutoHashMapUnmanaged(InternId, Value) = .empty,
+    prev: ?*MappedAttrsSlots = null,
+    next: ?*MappedAttrsSlots = null,
+};
+
+/// A lazy functorial `builtins.mapAttrs f base` result: preserves `dom(base)`
+/// in O(1) without copying keys or allocating per-entry thunks up front.
+/// Point lookups materialize and memoize individual thunks on demand in
+/// `slots_raw`; whole-set consumers (`materializeAttrs`) flatten once and
+/// publish `flattened_raw` linearly under `slots.mu`.
+pub const MappedAttrsObject = extern struct {
+    tag: ObjectTag = .mapped_attrs,
+    _pad: [3]u8 = @splat(0),
+    base: ObjectId,
+    func: Value,
+    apply_chunk_id: ChunkId,
+    flattened_raw: ObjectId,
+    slots_raw: usize,
+
+    comptime {
+        std.debug.assert(@sizeOf(MappedAttrsObject) == 32);
+    }
+
+    pub inline fn loadFlattened(self: *const MappedAttrsObject, comptime order: std.builtin.AtomicOrder) ObjectId {
+        return @atomicLoad(ObjectId, &self.flattened_raw, order);
+    }
+
+    pub inline fn storeFlattened(self: *MappedAttrsObject, val: ObjectId, comptime order: std.builtin.AtomicOrder) void {
+        @atomicStore(ObjectId, &self.flattened_raw, val, order);
+    }
+
+    pub inline fn loadSlots(self: *const MappedAttrsObject, comptime order: std.builtin.AtomicOrder) ?*MappedAttrsSlots {
+        const raw = @atomicLoad(usize, &self.slots_raw, order);
+        return if (raw == 0) null else @ptrFromInt(raw);
+    }
+
+    pub inline fn cmpxchgSlots(self: *MappedAttrsObject, new_slots: *MappedAttrsSlots) ?*MappedAttrsSlots {
+        if (@cmpxchgStrong(usize, &self.slots_raw, 0, @intFromPtr(new_slots), .acq_rel, .acquire)) |existing| {
+            return @ptrFromInt(existing);
+        }
+        return null;
+    }
+};
+
+/// Minimum domain size to wrap `builtins.mapAttrs f base` lazily instead of
+/// eagerly allocating per-entry thunks. Small/medium sets keep eager flat
+/// layout and sibling/speculative fan-out; large sets (where census shows ~99%
+/// of entries go undemanded) stay O(1) virtual views.
+pub const map_attrs_lazy_min_size: u32 = 64;
 
 /// Only layer `a // b` when `a` is at least this large — small merges
 /// (literal `{..} // {..}`) stay eager so the common cheap case keeps its
@@ -429,6 +486,7 @@ pub const Object = extern union {
     list: ListSlot,
     attrs: AttrsObject,
     merge_attrs: MergeAttrsObject,
+    mapped_attrs: MappedAttrsObject,
     closure: ClosureSlot,
     builtin_closure: BuiltinClosureSlot,
     thunk: Thunk,
@@ -467,6 +525,18 @@ pub const Object = extern union {
     pub inline fn initMergeAttrs(base: ObjectId, overlay: ObjectId, depth: u16) Object {
         var obj = Object.zero();
         obj.merge_attrs = .{ .depth = depth, .base = base, .overlay = overlay, .flattened_raw = no_flattened_attrs };
+        return obj;
+    }
+
+    pub inline fn initMappedAttrs(base: ObjectId, func: Value, apply_chunk_id: ChunkId) Object {
+        var obj = Object.zero();
+        obj.mapped_attrs = .{
+            .base = base,
+            .func = func,
+            .apply_chunk_id = apply_chunk_id,
+            .flattened_raw = no_flattened_attrs,
+            .slots_raw = 0,
+        };
         return obj;
     }
 
@@ -877,6 +947,11 @@ pub const ObjectHeap = struct {
     /// otherwise their zeroed memory reads as live empty `[ ]` (the object
     /// union's tag-0 variant). See `discardObjectTLABs`.
     discarded_object_tails: std.ArrayListUnmanaged([2]ObjectId) = .empty,
+    /// Intrusive list of live `MappedAttrsSlots` tables owned by `.mapped_attrs`
+    /// objects. Unlinked and freed on GC sweep (`freeMappedSlots`) and drained
+    /// wholesale in `ObjectHeap.deinit`.
+    mapped_slots_mu: sync.SpinMutex = .{},
+    mapped_slots_head: ?*MappedAttrsSlots = null,
 
     pub const DeferredFreeRange = extern struct {
         segment: u32,
@@ -939,6 +1014,16 @@ pub const ObjectHeap = struct {
         }
         self.effect_groups.deinit(self.allocator);
         self.failure_store.deinit();
+        {
+            var cursor = self.mapped_slots_head;
+            while (cursor) |node| {
+                const next = node.next;
+                node.entries.deinit(self.allocator);
+                self.allocator.destroy(node);
+                cursor = next;
+            }
+            self.mapped_slots_head = null;
+        }
         self.discarded_object_tails.deinit(self.allocator);
         self.allocator.free(self.collection.alloc_bits);
         self.allocator.free(self.collection.old_bits);
@@ -2808,6 +2893,7 @@ pub const ObjectHeap = struct {
         return switch (obj.tag()) {
             .attrs => self.attrsViewOf(obj.attrs.attrRange()),
             .merge_attrs => self.attrsViewOf(self.get(try self.flattenMerge(id)).attrs.attrRange()),
+            .mapped_attrs => self.attrsViewOf(self.get(try self.flattenMappedAttrs(id)).attrs.attrRange()),
             else => error.InvalidObjectType,
         };
     }
@@ -2820,15 +2906,14 @@ pub const ObjectHeap = struct {
         return .{ .names = self.attrs.sliceSecondMut(range), .values = self.attrs.sliceMut(range) };
     }
 
-    pub fn getAttrValue(self: *const ObjectHeap, id: ObjectId, name: InternId) !Value {
+    pub fn getAttrValue(self: *ObjectHeap, id: ObjectId, name: InternId) !Value {
         return (try self.getAttrValueOpt(id, name)) orelse error.MissingAttribute;
     }
 
     /// Right-biased attr lookup returning null for a missing key. Walks a
-    /// `merge_attrs` chain overlay-first without flattening (read-only, so
-    /// it stays const and feeds the hot inline cache). Once a node has
-    /// been flattened it delegates to the flat object's binary search.
-    pub fn getAttrValueOpt(self: *const ObjectHeap, id: ObjectId, name: InternId) anyerror!?Value {
+    /// `merge_attrs` chain overlay-first without flattening and materializes
+    /// only the requested key on a lazy `mapped_attrs` view.
+    pub fn getAttrValueOpt(self: *ObjectHeap, id: ObjectId, name: InternId) anyerror!?Value {
         const obj = self.get(id);
         return switch (obj.tag()) {
             .attrs => binarySearchAttr(self.attrsViewOf(obj.attrs.attrRange()), name),
@@ -2840,6 +2925,15 @@ pub const ObjectHeap = struct {
                 }
                 if (try self.getAttrValueOpt(m.overlay, name)) |v| return v;
                 return self.getAttrValueOpt(m.base, name);
+            },
+            .mapped_attrs => {
+                const m = &obj.mapped_attrs;
+                const flat = m.loadFlattened(.acquire);
+                if (flat != no_flattened_attrs) {
+                    return binarySearchAttr(self.attrsViewOf(self.get(flat).attrs.attrRange()), name);
+                }
+                const base_val = (try self.getAttrValueOpt(m.base, name)) orelse return null;
+                return try self.getOrCreateMappedSlot(id, name, base_val);
             },
             else => error.InvalidObjectType,
         };
@@ -2863,17 +2957,152 @@ pub const ObjectHeap = struct {
                 self.getAttrPos(obj.merge_attrs.overlay, name)
             else
                 self.getAttrPos(obj.merge_attrs.base, name),
+            .mapped_attrs => null,
             else => null,
         };
     }
 
-    fn attrContains(self: *const ObjectHeap, id: ObjectId, name: InternId) bool {
+    pub fn attrContains(self: *const ObjectHeap, id: ObjectId, name: InternId) bool {
         const obj = self.get(id);
         return switch (obj.tag()) {
             .attrs => binarySearchAttrIndex(self.attrs.sliceSecond(obj.attrs.attrRange()), name) != null,
             .merge_attrs => self.attrContains(obj.merge_attrs.overlay, name) or self.attrContains(obj.merge_attrs.base, name),
+            .mapped_attrs => blk: {
+                const flat = obj.mapped_attrs.loadFlattened(.acquire);
+                if (flat != no_flattened_attrs)
+                    break :blk binarySearchAttrIndex(self.attrs.sliceSecond(self.get(flat).attrs.attrRange()), name) != null;
+                break :blk self.attrContains(obj.mapped_attrs.base, name);
+            },
             else => false,
         };
+    }
+
+    pub fn isMappedAttrs(self: *const ObjectHeap, id: ObjectId) bool {
+        return self.get(id).tag() == .mapped_attrs;
+    }
+
+    /// Lower bound on an attrset's domain size without flattening lazy wrappers.
+    pub fn attrDomainMinLen(self: *const ObjectHeap, id: ObjectId) u32 {
+        const obj = self.get(id);
+        return switch (obj.tag()) {
+            .attrs => obj.attrs.range_len,
+            .merge_attrs => blk: {
+                const flat = obj.merge_attrs.loadFlattened(.acquire);
+                if (flat != no_flattened_attrs) break :blk self.get(flat).attrs.range_len;
+                break :blk @max(self.attrDomainMinLen(obj.merge_attrs.base), self.attrDomainMinLen(obj.merge_attrs.overlay));
+            },
+            .mapped_attrs => blk: {
+                const flat = obj.mapped_attrs.loadFlattened(.acquire);
+                if (flat != no_flattened_attrs) break :blk self.get(flat).attrs.range_len;
+                break :blk self.attrDomainMinLen(obj.mapped_attrs.base);
+            },
+            else => 0,
+        };
+    }
+
+    /// Unwrap `.mapped_attrs` layers to obtain an object with the identical key
+    /// domain (`dom(mapAttrs f A) == dom(A)`), letting domain-only queries such
+    /// as `builtins.attrNames` avoid allocating any mapped thunks.
+    pub fn unwrapMappedDomain(self: *const ObjectHeap, id: ObjectId) ObjectId {
+        var cur = id;
+        while (true) {
+            const obj = self.get(cur);
+            if (obj.tag() != .mapped_attrs) return cur;
+            const flat = obj.mapped_attrs.loadFlattened(.acquire);
+            if (flat != no_flattened_attrs) return flat;
+            cur = obj.mapped_attrs.base;
+        }
+    }
+
+    pub fn addMappedAttrs(self: *ObjectHeap, base: ObjectId, func: Value, apply_chunk_id: ChunkId) !ObjectId {
+        return self.add(Object.initMappedAttrs(base, func, apply_chunk_id));
+    }
+
+    fn ensureMappedSlots(self: *ObjectHeap, id: ObjectId) !*MappedAttrsSlots {
+        const m = &self.getMut(id).mapped_attrs;
+        if (m.loadSlots(.acquire)) |existing| return existing;
+        const fresh = try self.allocator.create(MappedAttrsSlots);
+        fresh.* = .{};
+        if (m.cmpxchgSlots(fresh)) |winner| {
+            self.allocator.destroy(fresh);
+            return winner;
+        }
+        self.mapped_slots_mu.lock();
+        defer self.mapped_slots_mu.unlock();
+        fresh.next = self.mapped_slots_head;
+        if (self.mapped_slots_head) |head| head.prev = fresh;
+        self.mapped_slots_head = fresh;
+        return fresh;
+    }
+
+    pub fn freeMappedSlots(self: *ObjectHeap, slots: *MappedAttrsSlots) void {
+        {
+            self.mapped_slots_mu.lock();
+            defer self.mapped_slots_mu.unlock();
+            if (slots.prev) |p| p.next = slots.next else self.mapped_slots_head = slots.next;
+            if (slots.next) |n| n.prev = slots.prev;
+        }
+        slots.entries.deinit(self.allocator);
+        self.allocator.destroy(slots);
+    }
+
+    fn getOrCreateMappedSlot(self: *ObjectHeap, id: ObjectId, name: InternId, base_val: Value) !Value {
+        const slots = try self.ensureMappedSlots(id);
+        {
+            slots.mu.lock();
+            defer slots.mu.unlock();
+            const flat = self.get(id).mapped_attrs.loadFlattened(.acquire);
+            if (flat != no_flattened_attrs) {
+                return binarySearchAttr(self.attrsViewOf(self.get(flat).attrs.attrRange()), name) orelse return error.MissingAttribute;
+            }
+            if (slots.entries.get(name)) |cached| return cached;
+        }
+        // Allocate the thunk outside `slots.mu`, then linearize under the lock.
+        const m = self.get(id).mapped_attrs;
+        const tid = try self.addBytecodeThunkKeyed(m.apply_chunk_id, &.{ m.func, Value.string(name), base_val }, name);
+        const val = Value.thunk(tid);
+        slots.mu.lock();
+        defer slots.mu.unlock();
+        const flat = self.get(id).mapped_attrs.loadFlattened(.acquire);
+        if (flat != no_flattened_attrs) {
+            return binarySearchAttr(self.attrsViewOf(self.get(flat).attrs.attrRange()), name) orelse return error.MissingAttribute;
+        }
+        const gop = try slots.entries.getOrPut(self.allocator, name);
+        if (gop.found_existing) return gop.value_ptr.*;
+        gop.value_ptr.* = val;
+        self.gcRecordEdge(id, val);
+        return val;
+    }
+
+    fn flattenMappedAttrs(self: *ObjectHeap, id: ObjectId) anyerror!ObjectId {
+        const cached = self.get(id).mapped_attrs.loadFlattened(.acquire);
+        if (cached != no_flattened_attrs) return cached;
+
+        const m = self.get(id).mapped_attrs;
+        const slots = try self.ensureMappedSlots(id);
+        const base_view = try self.materializeAttrs(m.base);
+        const entries = try self.allocator.alloc(AttrEntry, base_view.len());
+        defer self.allocator.free(entries);
+        for (base_view.names, base_view.values, entries) |entry_name, entry_value, *dst| {
+            const tid = try self.addBytecodeThunkKeyed(m.apply_chunk_id, &.{ m.func, Value.string(entry_name), entry_value }, entry_name);
+            dst.* = .{ .name = entry_name, .value = Value.thunk(tid) };
+        }
+
+        slots.mu.lock();
+        defer slots.mu.unlock();
+        const existing_flat = self.get(id).mapped_attrs.loadFlattened(.acquire);
+        if (existing_flat != no_flattened_attrs) return existing_flat;
+        // Preserve exact call-by-need sharing for any keys already projected lazily.
+        if (slots.entries.count() != 0) {
+            for (entries) |*dst| {
+                if (slots.entries.get(dst.name)) |prev_val| dst.value = prev_val;
+            }
+        }
+        const flat = try self.addAttrsSorted(entries);
+        self.getMut(id).mapped_attrs.storeFlattened(flat, .release);
+        self.gcRecordEdge(id, Value.attrs(flat));
+        slots.entries.clearAndFree(self.allocator);
+        return flat;
     }
 
     /// `left // right` as a (possibly layered) attrset. Large left
@@ -2888,6 +3117,7 @@ pub const ObjectHeap = struct {
         const next_depth: u16 = switch (l.tag()) {
             .attrs => if (l.attrs.range_len < merge_layer_min_size) 0 else 1,
             .merge_attrs => if (l.merge_attrs.depth + 1 > merge_flatten_depth) 0 else l.merge_attrs.depth + 1,
+            .mapped_attrs => 1,
             else => 0,
         };
         if (next_depth == 0) return self.addMergedAttrs(left_id, right_id);
@@ -2921,6 +3151,7 @@ pub const ObjectHeap = struct {
         const obj = self.get(id);
         switch (obj.tag()) {
             .attrs => try out.append(self.allocator, id),
+            .mapped_attrs => try out.append(self.allocator, try self.flattenMappedAttrs(id)),
             .merge_attrs => {
                 const m = &obj.merge_attrs;
                 const f = m.loadFlattened(.acquire);

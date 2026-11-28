@@ -1573,7 +1573,7 @@ pub const Pass = struct {
         const tb = ob.tag();
         return switch (ta) {
             .list => if (tb == .list) self.pushSlices(heap.valueSlice(oa.list.range), heap.valueSlice(ob.list.range)) else false,
-            .attrs, .merge_attrs => self.sameAttrs(a.asObjectId(), b.asObjectId()),
+            .attrs, .merge_attrs, .mapped_attrs => self.sameAttrs(a.asObjectId(), b.asObjectId()),
             .closure => tb == .closure and oa.closure.chunk_id == ob.closure.chunk_id and
                 try self.pushSlices(heap.valueSlice(oa.closure.upvalues), heap.valueSlice(ob.closure.upvalues)),
             .builtin_closure => tb == .builtin_closure and oa.builtin_closure.builtin_id == ob.builtin_closure.builtin_id and

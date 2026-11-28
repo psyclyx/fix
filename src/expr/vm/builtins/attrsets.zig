@@ -135,15 +135,23 @@ pub fn attrEntryNameIndex(entries: []const heap_mod.AttrEntry, name: InternId) ?
 }
 
 pub fn builtinAttrNames(self: *VM, arg: Value) !Value {
-    const entries = try sortedAttrEntries(self, arg);
-    defer self.allocator.free(entries);
+    const value = try vm_force.forceValue(self, arg);
+    if (!value.isAttrs()) return error.TypeError;
 
-    const values = try self.allocator.alloc(Value, entries.len);
+    // Functorial domain identity: `dom(mapAttrs f A) == dom(A)`, so unwrapping
+    // lazy `mapped_attrs` layers returns the exact sorted names without
+    // allocating a single mapped thunk.
+    const domain_id = self.heap.unwrapMappedDomain(value.asObjectId());
+    const view = try self.heap.materializeAttrs(domain_id);
+    const NameOnly = struct { name: InternId };
+    const names = try self.allocator.alloc(NameOnly, view.len());
+    defer self.allocator.free(names);
+    for (names, view.names) |*dst, n| dst.* = .{ .name = n };
+    try self.intern.sortByNameLex(self.allocator, NameOnly, names);
+
+    const values = try self.allocator.alloc(Value, names.len);
     defer self.allocator.free(values);
-
-    for (entries, values) |entry, *value| {
-        value.* = Value.string(entry.name);
-    }
+    for (names, values) |entry, *slot| slot.* = Value.string(entry.name);
     return Value.list(try self.heap.addList(values));
 }
 
@@ -180,11 +188,7 @@ pub fn builtinHasAttr(self: *VM, name_arg: Value, attrs_arg: Value) !Value {
         error.MissingAttribute => return Value.boolVal(false),
         else => return err,
     };
-    _ = self.heap.getAttrValue(attrs.asObjectId(), name_id) catch |err| switch (err) {
-        error.MissingAttribute => return Value.boolVal(false),
-        else => return err,
-    };
-    return Value.boolVal(true);
+    return Value.boolVal(self.heap.attrContains(attrs.asObjectId(), name_id));
 }
 
 pub fn builtinGetAttr(self: *VM, name_arg: Value, attrs_arg: Value) !Value {
@@ -198,7 +202,28 @@ pub fn builtinMapAttrs(self: *VM, fn_arg: Value, attrs_arg: Value) !Value {
     const attrs = try vm_force.forceValue(self, attrs_arg);
     if (!attrs.isAttrs()) return error.TypeError;
 
-    const attr_entries = try self.heap.materializeAttrs(attrs.asObjectId());
+    const attrs_id = attrs.asObjectId();
+    const apply_chunk_id = self.registry.well_known.mapattrs_apply;
+
+    // Functorial virtual view: large attrsets (e.g. `pkgs`/`options`, where
+    // ~99% of mapped entries go undemanded) and compositions over existing
+    // `mapped_attrs` stay O(1) without copying keys or allocating thunks until
+    // individual keys are projected or materialized. Bypassed when `fn_arg` is
+    // an unevaluated thunk (preserves `rec` blackhole safety) or in incremental
+    // mode (which assumes nominal eager thunk allocation).
+    if (!fn_arg.isThunk() and self.heap.incremental == null and
+        (self.heap.isMappedAttrs(attrs_id) or self.heap.attrDomainMinLen(attrs_id) >= heap_mod.map_attrs_lazy_min_size))
+    {
+        if (comptime prof.enabled) {
+            const min_len = self.heap.attrDomainMinLen(attrs_id);
+            prof_math.recordMapAttrsCall(min_len, self.heap.isMappedAttrs(attrs_id));
+            prof_census.ctxInc(&prof_math.shapes.created_mapattrs, 1);
+            prof_census.ctxInc(&prof_math.shapes.entries_mapattrs, min_len);
+        }
+        return Value.attrs(try self.heap.addMappedAttrs(attrs_id, fn_arg, apply_chunk_id));
+    }
+
+    const attr_entries = try self.heap.materializeAttrs(attrs_id);
     if (comptime prof.enabled) {
         const chained = attr_entries.values.len > 0 and isMapAttrsThunk(self, attr_entries.values[0]);
         prof_math.recordMapAttrsCall(attr_entries.len(), chained);
@@ -232,7 +257,6 @@ pub fn builtinMapAttrs(self: *VM, fn_arg: Value, attrs_arg: Value) !Value {
         return Value.attrs(try self.heap.addAttrsSorted(out));
     }
 
-    const apply_chunk_id = self.registry.well_known.mapattrs_apply;
     const speculatable = shared.isSpeculatableUserFunc(self, fn_arg);
     for (attr_entries.names, attr_entries.values, out) |entry_name, entry_value, *mapped| {
         const tid = try self.heap.addBytecodeThunkKeyed(apply_chunk_id, &.{ fn_arg, Value.string(entry_name), entry_value }, entry_name);
@@ -393,8 +417,50 @@ pub fn builtinIntersectAttrs(self: *VM, left_arg: Value, right_arg: Value) !Valu
     const right = try vm_force.forceValue(self, right_arg);
     if (!left.isAttrs() or !right.isAttrs()) return error.TypeError;
 
-    const left_entries = try self.heap.materializeAttrs(left.asObjectId());
-    const right_entries = try self.heap.materializeAttrs(right.asObjectId());
+    const left_id = left.asObjectId();
+    const right_id = right.asObjectId();
+    const left_obj = self.heap.get(left_id);
+    const right_obj = self.heap.get(right_id);
+
+    // Naturality of restriction over lazy layers (`merge_attrs`, `mapped_attrs`):
+    // when one side is a small flat set (e.g. `functionArgs fn` in `callPackage`)
+    // and the other is a lazy layered/mapped set (e.g. `pkgs`), probe only the
+    // small side's keys without flattening the large side or allocating thunks
+    // for unreferenced keys.
+    if (left_obj.tag() == .attrs and left_obj.attrs.range_len <= 64 and right_obj.tag() != .attrs) {
+        const left_view = self.heap.attrsViewOf(left_obj.attrs.attrRange());
+        var entries = try std.ArrayListUnmanaged(heap_mod.AttrEntry).initCapacity(self.allocator, left_view.len());
+        defer entries.deinit(self.allocator);
+        if (comptime prof.enabled) {
+            if (right_obj.tag() == .mapped_attrs) prof_census.ctxInc(&prof_math.mapattrs.intersect_on_mapattrs, 1);
+            prof_census.ctxInc(&prof_math.shapes.created_other, 1);
+            prof_census.ctxInc(&prof_math.shapes.entries_other, left_view.len());
+        }
+        for (left_view.names) |ln| {
+            if (try self.heap.getAttrValueOpt(right_id, ln)) |rv| {
+                entries.appendAssumeCapacity(.{ .name = ln, .value = rv });
+            }
+        }
+        return finishIntersectAttrs(self, right_id, entries.items);
+    }
+    if (right_obj.tag() == .attrs and right_obj.attrs.range_len <= 64 and left_obj.tag() != .attrs) {
+        const right_view = self.heap.attrsViewOf(right_obj.attrs.attrRange());
+        var entries = try std.ArrayListUnmanaged(heap_mod.AttrEntry).initCapacity(self.allocator, right_view.len());
+        defer entries.deinit(self.allocator);
+        if (comptime prof.enabled) {
+            prof_census.ctxInc(&prof_math.shapes.created_other, 1);
+            prof_census.ctxInc(&prof_math.shapes.entries_other, right_view.len());
+        }
+        for (right_view.names, right_view.values) |rn, rv| {
+            if (self.heap.attrContains(left_id, rn)) {
+                entries.appendAssumeCapacity(.{ .name = rn, .value = rv });
+            }
+        }
+        return finishIntersectAttrs(self, right_id, entries.items);
+    }
+
+    const left_entries = try self.heap.materializeAttrs(left_id);
+    const right_entries = try self.heap.materializeAttrs(right_id);
     if (comptime prof.enabled) {
         const right_mapped = right_entries.values.len > 0 and isMapAttrsThunk(self, right_entries.values[0]);
         if (right_mapped) prof_census.ctxInc(&prof_math.mapattrs.intersect_on_mapattrs, 1);
@@ -435,19 +501,19 @@ pub fn builtinIntersectAttrs(self: *VM, left_arg: Value, right_arg: Value) !Valu
         }
     }
 
-    // `left_entries` and `right_entries` are sorted by name (heap
-    // invariant); each strategy preserves order and adds no
-    // duplicates, so `entries.items` is sorted+unique by construction.
-    // The emitted entries are the RIGHT ones, so their positions (which Nix
-    // reports) come from the right operand.
+    return finishIntersectAttrs(self, right_id, entries.items);
+}
+
+fn finishIntersectAttrs(self: *VM, right_id: ObjectId, entries: []const heap_mod.AttrEntry) !Value {
+    // Entries are sorted by name and duplicate-free by construction.
+    // The emitted entries are the RIGHT ones, so their positions come from right.
     var positions: std.ArrayListUnmanaged(heap_mod.AttrPosEntry) = .empty;
     defer positions.deinit(self.allocator);
-    const right_id = right.asObjectId();
-    for (entries.items) |entry| {
+    for (entries) |entry| {
         if (self.heap.getAttrPos(right_id, entry.name)) |pos| {
             try positions.append(self.allocator, .{ .name = entry.name, .pos = pos });
         }
     }
-    if (positions.items.len == 0) return Value.attrs(try self.heap.addAttrsSorted(entries.items));
-    return Value.attrs(try self.heap.addAttrsWithPositions(entries.items, positions.items));
+    if (positions.items.len == 0) return Value.attrs(try self.heap.addAttrsSorted(entries));
+    return Value.attrs(try self.heap.addAttrsWithPositions(entries, positions.items));
 }

@@ -656,6 +656,13 @@ fn freeObjectRanges(heap: *ObjectHeap, ranges: *RangeBatch, id: ObjectId) void {
             const r = obj.heap_string.bytes;
             if (r.len > 0) ranges.add(si_bytes, .{ .segment = r.segment, .offset = r.offset, .len = r.len });
         },
+        .mapped_attrs => {
+            const mut_obj = heap.objects.getMut(id);
+            if (mut_obj.mapped_attrs.loadSlots(.monotonic)) |slots| {
+                mut_obj.mapped_attrs.slots_raw = 0;
+                heap.freeMappedSlots(slots);
+            }
+        },
         .merge_attrs, .boxed_int, .heap_string_inline => {},
     }
 }

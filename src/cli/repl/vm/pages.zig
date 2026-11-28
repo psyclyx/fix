@@ -228,6 +228,10 @@ pub fn Methods(comptime Explorer: type) type {
                     try page.line(try std.fmt.allocPrint(arena, "depth       {d}", .{merge.depth}), .none);
                     if (merge.flattened) |flat| try appendObjectRef(self, &page, "flattened", flat) else try page.line("flattened   not materialized", .none);
                 },
+                .mapped_attrs => |mapped| {
+                    try appendObjectRef(self, &page, "base", mapped.base);
+                    if (mapped.flattened) |flat| try appendObjectRef(self, &page, "flattened", flat) else try page.line("flattened   not materialized", .none);
+                },
                 .closure => |closure| {
                     const prefix = "chunk       ";
                     try page.line(

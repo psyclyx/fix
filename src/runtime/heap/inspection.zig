@@ -181,6 +181,11 @@ pub const ObjectInfo = union(enum) {
         depth: u16,
         flattened: ?ObjectId,
     },
+    mapped_attrs: struct {
+        base: ObjectId,
+        func: ValueRef,
+        flattened: ?ObjectId,
+    },
     closure: struct { chunk: ChunkId, upvalues: u32 },
     builtin_closure: struct { builtin: u16, args: u32 },
     thunk: ThunkInfo,
@@ -247,6 +252,14 @@ pub fn objectInfo(heap: anytype, snapshot: *const ObjectSnapshot, id: ObjectId) 
                 break :blk if (flattened == std.math.maxInt(@TypeOf(flattened))) null else flattened;
             },
         } },
+        .mapped_attrs => .{ .mapped_attrs = .{
+            .base = obj.mapped_attrs.base,
+            .func = valueRef(obj.mapped_attrs.func),
+            .flattened = blk: {
+                const flattened = obj.mapped_attrs.loadFlattened(.acquire);
+                break :blk if (flattened == std.math.maxInt(@TypeOf(flattened))) null else flattened;
+            },
+        } },
         .closure => .{ .closure = .{ .chunk = obj.closure.chunk_id, .upvalues = obj.closure.upvalues.len } },
         .builtin_closure => .{ .builtin_closure = .{ .builtin = obj.builtin_closure.builtin_id, .args = obj.builtin_closure.args.len } },
         .thunk => .{ .thunk = thunkInfo(&obj.thunk) },
@@ -305,7 +318,7 @@ pub fn stats(heap: anytype) Stats {
             },
             .context_string => 5,
             .boxed_int => 6,
-            .merge_attrs => 7,
+            .merge_attrs, .mapped_attrs => 7,
             .partial_app => 8,
             .heap_string, .heap_string_inline => 9,
         };

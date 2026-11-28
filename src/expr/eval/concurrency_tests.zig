@@ -259,3 +259,55 @@ test "concurrency: warm import manifest excludes unreferenced speculative prefet
         try testing.expectEqual(@as(i64, 42), val.asInt());
     }
 }
+
+test "concurrency: lazy MappedAttrs preserves call-by-need sharing, composition, and intersectAttrs" {
+    const testing = std.testing;
+    const Capture = struct {
+        count: std.atomic.Value(usize) = .init(0),
+        fn emit(raw: ?*anyopaque, _: effects_mod.Kind, _: []const u8) void {
+            const self: *@This() = @ptrCast(@alignCast(raw.?));
+            _ = self.count.fetchAdd(1, .acq_rel);
+        }
+    };
+
+    const source =
+        \\let
+        \\  base = builtins.listToAttrs (builtins.genList (i: {
+        \\    name = "k${toString i}";
+        \\    value = i;
+        \\  }) 160);
+        \\  m1 = builtins.mapAttrs (n: v: builtins.trace n (v * 2)) base;
+        \\  m2 = builtins.mapAttrs (n: v: v + 1) m1;
+        \\  # Domain-only checks must not force any element.
+        \\  has10 = builtins.hasAttr "k10" m2;
+        \\  hasNo = builtins.hasAttr "missing" m2;
+        \\  nCount = builtins.length (builtins.attrNames m2);
+        \\  # Skewed intersectAttrs over lazy mapped_attrs and layered merge_attrs.
+        \\  layered = m2 // { extra = 999; };
+        \\  sub = builtins.intersectAttrs { k5 = 0; k10 = 0; extra = 0; nope = 0; } layered;
+        \\  # Repeated access before and after materialization (via removeAttrs) must share thunks.
+        \\  a = m2.k5;
+        \\  b = sub.k5;
+        \\  c = (builtins.removeAttrs m2 [ "k0" ]).k5;
+        \\  d = m2.k10 + sub.k10 + sub.extra;
+        \\  posNull = builtins.unsafeGetAttrPos "k5" m2 == null;
+        \\in
+        \\  (if has10 && !hasNo && posNull then 1 else 0) * (nCount + a + b + c + d)
+    ;
+
+    var serial_cap: Capture = .{};
+    var serial = try Engine.init(testing.allocator, .{ .worker_count = 1 });
+    defer serial.deinit();
+    serial.setEffectSink(.{ .context = &serial_cap, .emit_fn = Capture.emit });
+    const expected = (try serial.evaluate(source)).asInt();
+    // Only k5 and k10 are ever demanded; each trace must fire exactly once.
+    try testing.expectEqual(@as(usize, 2), serial_cap.count.load(.acquire));
+
+    var par_cap: Capture = .{};
+    var parallel = try Engine.init(testing.allocator, .{ .worker_count = 8 });
+    defer parallel.deinit();
+    parallel.setEffectSink(.{ .context = &par_cap, .emit_fn = Capture.emit });
+    const actual = (try parallel.evaluate(source)).asInt();
+    try testing.expectEqual(expected, actual);
+    try testing.expectEqual(@as(usize, 2), par_cap.count.load(.acquire));
+}
