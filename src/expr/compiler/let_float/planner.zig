@@ -155,6 +155,135 @@ pub fn decide(
     // free names folded into that sibling before the sibling is decided.
     const order = try sccOrder(allocator, graph);
 
+    // ---- Pass A: duplicable inlines (literals, aliases, and unshadowed
+    // `builtins.<name>` bindings / `inherit (builtins) …`). --------------
+    // Run BEFORE full-laziness float-out so trivial literals, aliases, and
+    // `builtins.*` inside lambdas inline directly instead of hoisting out
+    // into closure upvalue captures (turning zero-capture `Value.function`s
+    // into heap-allocated `Closure`s).
+    for (order) |i| {
+        const binding = &graph.bindings[i];
+        if (!keep[i] or !alive[i]) continue;
+        if (binding.kind != .plain and binding.kind != .inherit_member) continue;
+        if (binding.scc_recursive) {
+            bump(census, "blocked_recursive");
+            continue;
+        }
+        const owner = graph.ownerFor(i);
+        const owner_binding = &graph.bindings[owner];
+        const expr = if (binding.kind == .plain) binding.leaf.? else let_bindings[binding.first_index].expr;
+        // A leaf that already received a replacement (an earlier inline into
+        // it — possibly by an ENCLOSING cluster, since the map is unit-wide)
+        // is examined through its rewritten shape.
+        const shape = ast.unwrapParens(effectiveNode(replacements, expr));
+
+        const is_literal = binding.kind == .plain and access.isLiteralContainerValue(self, shape);
+        const is_alias = binding.kind == .plain and !is_literal and shape.tag == .identifier and
+            !hasOpaque(binding, facts[i]);
+        const is_builtins_attr = !is_literal and !is_alias and !self.scoped_base and
+            !hasOpaque(owner_binding, facts[owner]) and
+            builtin_strictness.resolveBuiltinsAttrId(self.source, shape) != null and
+            isUnshadowedBuiltinFree(owner_binding, facts[owner], builtins_id);
+        if (!is_literal and !is_alias and !is_builtins_attr) continue;
+
+        const target_id: InternId = if (is_alias)
+            if (shape.data.atom.len == 0)
+                @intCast(shape.data.atom.offset)
+            else
+                try self.intern.intern(self.source[shape.data.atom.offset .. shape.data.atom.offset + shape.data.atom.len])
+        else if (is_builtins_attr)
+            builtins_id
+        else
+            0;
+        const target_binding: ?BindingId = if (is_alias) graph.findBinding(target_id) else null;
+        // Preserve the target's exact FreeName (including Lévy level and
+        // `src_cluster`) so Pass B0 below computes accurate float floors for
+        // siblings that receive this inlined alias.
+        const target_free: analysis.FreeName = if (is_builtins_attr)
+            .{ .id = builtins_id, .class = .builtin }
+        else if (target_binding) |tb|
+            .{ .id = target_id, .class = .cluster, .binding = tb }
+        else if (is_alias)
+            lookupFreeById(binding, facts[i], target_id) orelse .{ .id = target_id, .class = .dynamic }
+        else
+            undefined;
+
+        var replaced: u32 = 0;
+        var total: u32 = 0;
+        var transfers: std.ArrayListUnmanaged(analysis.Use) = .empty;
+        defer transfers.deinit(allocator);
+        for (use_lists[i].items) |ui| {
+            const use = uses.items[ui];
+            if (consumed.items[ui]) continue;
+            if (use.in_rhs_of != invalid_binding and rhs_gone[use.in_rhs_of]) continue;
+            total += 1;
+            if (use.pinned or use.site == null) continue;
+            if ((is_alias or is_builtins_attr) and graph.shadowedAt(target_id, use.shadow_mark)) {
+                bump(census, "blocked_shadow");
+                continue;
+            }
+            // A dynamically-resolved target (`with`-scope name) reads the
+            // same value only under an identical with-chain: the window to
+            // the site must cross no `with` body.
+            if (is_alias and hasDynamicFree(binding, facts[i]) and graph.withCrossedAt(use.shadow_mark)) {
+                bump(census, "blocked_dynamic");
+                continue;
+            }
+            const fresh = if (is_builtins_attr)
+                try freshBuiltinsAttrCopy(self, use.site.?, shape)
+            else
+                try freshCopy(self, use.site.?, shape);
+            try replacements.put(allocator, use.site.?, fresh);
+            consumed.items[ui] = true;
+            replaced += 1;
+            // The inlined identifier/builtin becomes part of the containing RHS:
+            // its TARGET name joins that binding's free set, so later float/sink
+            // decisions judge the rewritten expression's true free set and level.
+            if ((is_alias or is_builtins_attr) and use.in_rhs_of != invalid_binding) {
+                try addPlannerFree(allocator, &facts[use.in_rhs_of], &graph.bindings[use.in_rhs_of], target_free);
+            }
+            if (target_binding != null) {
+                var transferred = use;
+                transferred.binding = target_binding.?;
+                transferred.site = fresh;
+                transferred.pinned = false;
+                try transfers.append(allocator, transferred);
+            }
+        }
+        for (transfers.items) |transferred| {
+            try use_lists[transferred.binding].append(allocator, @intCast(uses.items.len));
+            try uses.append(allocator, transferred);
+            try consumed.append(allocator, false);
+        }
+
+        if (is_literal)
+            bumpBy(census, "inlined_literal_uses", replaced)
+        else
+            bumpBy(census, "inlined_alias_uses", replaced);
+        if (replaced != 0) {
+            any_change = true;
+            replaced_any[i] = true;
+            if (is_builtins_attr) {
+                try addPlannerFree(allocator, &facts[i], binding, .{
+                    .id = builtins_id,
+                    .class = .builtin,
+                });
+            }
+        }
+        if (replaced == total and total != 0) {
+            keep[i] = false;
+            if (binding.kind == .plain) {
+                rhs_gone[i] = true;
+            } else if (inheritGroupKeptCount(graph, keep, binding.inherit_group) == 0) {
+                rhs_gone[owner] = true;
+            }
+            bump(census, "inlined_bindings");
+            // The alias's own RHS (a bare identifier read) disappears with
+            // it; its use record of the target is inside this RHS and is
+            // filtered by `rhs_gone`.
+        }
+    }
+
     // ---- Full-laziness: level fixpoint FUSED with the float decision. ----
     // One outer-first pass in dependency (SCC) order: each binding's floor
     // is the max LANDED level of its effective free set — siblings and
@@ -172,9 +301,24 @@ pub fn decide(
             if (!keep[i] or !alive[i]) continue;
             if (b.kind != .plain or b.scc_recursive) continue;
             if (hasOpaque(b, facts[i]) or hasDynamicFree(b, facts[i])) continue;
+            // Never float a surviving duplicable literal/alias/`builtins.*`
+            // out of a lambda into a closure upvalue capture.
+            if (b.leaf) |leaf| {
+                const shape = ast.unwrapParens(effectiveNode(replacements, leaf));
+                if (access.isLiteralContainerValue(self, shape) or
+                    shape.tag == .identifier or
+                    (!self.scoped_base and builtin_strictness.resolveBuiltinsAttrId(self.source, shape) != null and isUnshadowedBuiltinFree(b, facts[i], builtins_id)))
+                {
+                    continue;
+                }
+            }
             var lvl: u16 = 0;
             var mobile = true;
             for (b.free.items) |f| {
+                // Skip same-cluster siblings already fully inlined away by
+                // Pass A: their target's FreeName (if any) was folded into
+                // `facts[i].extra_free`.
+                if (f.class == .cluster and f.binding < n and rhs_gone[f.binding]) continue;
                 const fl = freeLevel(unit, assigned, f) orelse {
                     mobile = false;
                     break;
@@ -182,6 +326,7 @@ pub fn decide(
                 if (fl > lvl) lvl = fl;
             }
             if (mobile) for (facts[i].extra_free.items) |f| {
+                if (f.class == .cluster and f.binding < n and rhs_gone[f.binding]) continue;
                 const fl = freeLevel(unit, assigned, f) orelse {
                     mobile = false;
                     break;
@@ -235,12 +380,14 @@ pub fn decide(
             // destination's entry and the cluster header.
             var clear = !graph.tables.shadowedInWindowPub(b.name_id, dest.entry_mark, graph.header_log_len, graph.id);
             if (clear) for (b.free.items) |f| {
+                if (f.class == .cluster and f.binding < n and rhs_gone[f.binding]) continue;
                 if (graph.tables.shadowedInWindowPub(f.id, dest.entry_mark, graph.header_log_len, graph.id)) {
                     clear = false;
                     break;
                 }
             };
             if (clear) for (facts[i].extra_free.items) |f| {
+                if (f.class == .cluster and f.binding < n and rhs_gone[f.binding]) continue;
                 if (graph.tables.shadowedInWindowPub(f.id, dest.entry_mark, graph.header_log_len, graph.id)) {
                     clear = false;
                     break;
@@ -316,129 +463,6 @@ pub fn decide(
             bumpBy(census, "floated_out_levels", b.home_level - landed);
         }
         for (graph.bindings, 0..) |*b, i| b.assigned_level = assigned[i];
-    }
-
-    // ---- Pass A: duplicable inlines (literals, aliases, and unshadowed
-    // `builtins.<name>` bindings / `inherit (builtins) …`). --------------
-    // These replace every rewritable use with a FRESH copy of the RHS; an
-    // alias collapse transfers the redirected sites to its target as
-    // synthetic use records so pass B decides the target over its true,
-    // post-collapse use set.
-    for (order) |i| {
-        const binding = &graph.bindings[i];
-        if (!keep[i] or !alive[i]) continue;
-        if (binding.kind != .plain and binding.kind != .inherit_member) continue;
-        if (binding.scc_recursive) {
-            bump(census, "blocked_recursive");
-            continue;
-        }
-        const owner = graph.ownerFor(i);
-        const owner_binding = &graph.bindings[owner];
-        const expr = if (binding.kind == .plain) binding.leaf.? else let_bindings[binding.first_index].expr;
-        // A leaf that already received a replacement (an earlier inline into
-        // it — possibly by an ENCLOSING cluster, since the map is unit-wide)
-        // is examined through its rewritten shape.
-        const shape = ast.unwrapParens(effectiveNode(replacements, expr));
-
-        const is_literal = binding.kind == .plain and access.isLiteralContainerValue(self, shape);
-        const is_alias = binding.kind == .plain and !is_literal and shape.tag == .identifier and
-            !hasOpaque(binding, facts[i]);
-        const is_builtins_attr = !is_literal and !is_alias and !self.scoped_base and
-            !hasOpaque(owner_binding, facts[owner]) and
-            builtin_strictness.resolveBuiltinsAttrId(self.source, shape) != null and
-            isUnshadowedBuiltinFree(owner_binding, facts[owner], builtins_id);
-        if (!is_literal and !is_alias and !is_builtins_attr) continue;
-
-        const target_id: InternId = if (is_alias)
-            if (shape.data.atom.len == 0)
-                @intCast(shape.data.atom.offset)
-            else
-                try self.intern.intern(self.source[shape.data.atom.offset .. shape.data.atom.offset + shape.data.atom.len])
-        else if (is_builtins_attr)
-            builtins_id
-        else
-            0;
-        const target_binding: ?BindingId = if (is_alias) graph.findBinding(target_id) else null;
-
-        var replaced: u32 = 0;
-        var total: u32 = 0;
-        var transfers: std.ArrayListUnmanaged(analysis.Use) = .empty;
-        defer transfers.deinit(allocator);
-        for (use_lists[i].items) |ui| {
-            const use = uses.items[ui];
-            if (consumed.items[ui]) continue;
-            if (use.in_rhs_of != invalid_binding and rhs_gone[use.in_rhs_of]) continue;
-            total += 1;
-            if (use.pinned or use.site == null) continue;
-            if ((is_alias or is_builtins_attr) and graph.shadowedAt(target_id, use.shadow_mark)) {
-                bump(census, "blocked_shadow");
-                continue;
-            }
-            // A dynamically-resolved target (`with`-scope name) reads the
-            // same value only under an identical with-chain: the window to
-            // the site must cross no `with` body.
-            if (is_alias and hasDynamicFree(binding, facts[i]) and graph.withCrossedAt(use.shadow_mark)) {
-                bump(census, "blocked_dynamic");
-                continue;
-            }
-            const fresh = if (is_builtins_attr)
-                try freshBuiltinsAttrCopy(self, use.site.?, shape)
-            else
-                try freshCopy(self, use.site.?, shape);
-            try replacements.put(allocator, use.site.?, fresh);
-            consumed.items[ui] = true;
-            replaced += 1;
-            // The inlined identifier/builtin becomes part of the containing RHS:
-            // its TARGET name joins that binding's free set, so a later sink or
-            // float of that sibling shadow-checks the effective (rewritten)
-            // expression, not just the names it was originally written with.
-            if ((is_alias or is_builtins_attr) and use.in_rhs_of != invalid_binding) {
-                try addPlannerFree(allocator, &facts[use.in_rhs_of], &graph.bindings[use.in_rhs_of], .{
-                    .id = target_id,
-                    .class = if (is_builtins_attr) .builtin else if (target_binding != null) .cluster else .lexical,
-                    .binding = target_binding orelse invalid_binding,
-                });
-            }
-            if (target_binding != null) {
-                var transferred = use;
-                transferred.binding = target_binding.?;
-                transferred.site = fresh;
-                transferred.pinned = false;
-                try transfers.append(allocator, transferred);
-            }
-        }
-        for (transfers.items) |transferred| {
-            try use_lists[transferred.binding].append(allocator, @intCast(uses.items.len));
-            try uses.append(allocator, transferred);
-            try consumed.append(allocator, false);
-        }
-
-        if (is_literal)
-            bumpBy(census, "inlined_literal_uses", replaced)
-        else
-            bumpBy(census, "inlined_alias_uses", replaced);
-        if (replaced != 0) {
-            any_change = true;
-            replaced_any[i] = true;
-            if (is_builtins_attr) {
-                try addPlannerFree(allocator, &facts[i], binding, .{
-                    .id = builtins_id,
-                    .class = .builtin,
-                });
-            }
-        }
-        if (replaced == total and total != 0) {
-            keep[i] = false;
-            if (binding.kind == .plain) {
-                rhs_gone[i] = true;
-            } else if (inheritGroupKeptCount(graph, keep, binding.inherit_group) == 0) {
-                rhs_gone[owner] = true;
-            }
-            bump(census, "inlined_bindings");
-            // The alias's own RHS (a bare identifier read) disappears with
-            // it; its use record of the target is inside this RHS and is
-            // filtered by `rhs_gone`.
-        }
     }
 
     // ---- Pass B: single-use sinking, branch-local floating, and
@@ -667,6 +691,16 @@ const PlannerFacts = struct {
     has_dynamic_free: bool = false,
     has_opaque: bool = false,
 };
+
+fn lookupFreeById(binding: *const analysis.Binding, facts: PlannerFacts, id: InternId) ?analysis.FreeName {
+    for (binding.free.items) |f| {
+        if (f.id == id) return f;
+    }
+    for (facts.extra_free.items) |f| {
+        if (f.id == id) return f;
+    }
+    return null;
+}
 
 fn addPlannerFree(
     allocator: std.mem.Allocator,

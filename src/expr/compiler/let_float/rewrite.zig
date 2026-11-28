@@ -174,9 +174,28 @@ const Rewriter = struct {
             else
                 &.{};
             if (emitted_extra_for_group.len != 0) @memset(emitted_extra_for_group, false);
+            // If the first member (owner) of an `inherit (src) a b;` group is
+            // dropped as dead, `let_analysis` walked and rewrote ONLY that
+            // owner's cloned `src` AST — carry its rewritten root onto the
+            // first surviving member of the same group so sunken bindings inside
+            // `src` are never left unresolved.
+            var dropped_inherit_roots: std.AutoHashMapUnmanaged(u32, *const Node) = .empty;
+            defer dropped_inherit_roots.deinit(self.c.allocator);
+            var seen_inherit_group: std.AutoHashMapUnmanaged(u32, void) = .empty;
+            defer seen_inherit_group.deinit(self.c.allocator);
+
             for (let_in.bindings, 0..) |entry, i| {
                 const g = entry_group[i];
+                const is_first_inherit = entry.inherit_group != 0 and
+                    !(try seen_inherit_group.getOrPut(self.c.allocator, entry.inherit_group)).found_existing;
                 if (!plan.keep[g]) {
+                    if (is_first_inherit) {
+                        const rewritten_owner = try self.rewrite(entry.expr);
+                        const unwrapped = ast.unwrapParens(rewritten_owner);
+                        if (unwrapped.tag == .attr_path) {
+                            try dropped_inherit_roots.put(self.c.allocator, entry.inherit_group, unwrapped.data.attr_path.root);
+                        }
+                    }
                     if (plan.extra_bindings.len != 0 and !emitted_extra_for_group[g]) {
                         emitted_extra_for_group[g] = true;
                         for (plan.extra_bindings) |eb| {
@@ -190,7 +209,26 @@ const Rewriter = struct {
                     continue;
                 }
                 var copy = entry;
-                copy.expr = @constCast(try self.rewrite(entry.expr));
+                if (entry.inherit_group != 0) {
+                    if (dropped_inherit_roots.fetchRemove(entry.inherit_group)) |kv| {
+                        const cur = ast.unwrapParens(entry.expr);
+                        if (cur.tag == .attr_path) {
+                            const rep = try self.arena.createNode(.attr_path, .{ .attr_path = .{
+                                .root = @constCast(kv.value),
+                                .segments = cur.data.attr_path.segments,
+                            } });
+                            rep.span = cur.span;
+                            copy.expr = rep;
+                            self.changed = true;
+                        } else {
+                            copy.expr = @constCast(try self.rewrite(entry.expr));
+                        }
+                    } else {
+                        copy.expr = @constCast(try self.rewrite(entry.expr));
+                    }
+                } else {
+                    copy.expr = @constCast(try self.rewrite(entry.expr));
+                }
                 new_bindings[out] = copy;
                 out += 1;
             }

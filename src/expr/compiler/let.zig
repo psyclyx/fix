@@ -222,6 +222,10 @@ const LetPlan = struct {
                 else
                     null,
                 .is_pattern_lambda = if (leaf) |l| ast.unwrapParens(l.expr).tag == .lambda_attrs else false,
+                .static_attrs = if (leaf) |l| blk: {
+                    const u = ast.unwrapParens(l.expr);
+                    break :blk if (u.tag == .attr_set and !u.data.attr_set.recursive) u.data.attr_set else null;
+                } else null,
             };
         }
         var prefix: std.ArrayListUnmanaged(u32) = .empty;
