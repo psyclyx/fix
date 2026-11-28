@@ -219,6 +219,14 @@ pub const Compiler = struct {
     /// lambda, forced by `forceStrictArgs` before `ip = 0`). Never inherited by
     /// child compilers.
     known_whnf_locals: u8 = 0,
+    /// Enclosing self-recursive `let`-bound value lambda (`self_name_id` in
+    /// `compileLambda`), with its arity and statically-proved strict-arg mask.
+    /// Allows recursive self-calls (`fib (n - 1)`, `go (acc + x) (i - 1)`) to
+    /// evaluate compact strict arguments inline on the caller stack instead of
+    /// emitting `thunk_arg` (`runIsolatedFrame` per call) or spine thunks.
+    self_rec_name: ?InternId = null,
+    self_rec_arity: u16 = 0,
+    self_rec_strict_mask: u8 = 0,
 
     pub fn init(
         driver: *const Driver,

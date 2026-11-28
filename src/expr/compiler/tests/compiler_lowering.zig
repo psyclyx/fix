@@ -1445,3 +1445,44 @@ test "known-WHNF strict lambda params propagate demand_prefix and compact interp
         ev.evaluate("builtins.substring (-1) 64 \"u${builtins.throw \"late\"}\""),
     );
 }
+
+test "strict self-recursive calls lower compact args inline while respecting lexical shadowing" {
+    var ev = try Engine.init(testing.allocator, .{ .worker_count = 0 });
+    defer ev.deinit();
+
+    // Single-arg strict recursion (`fib`): no `thunk_arg` or arg-thunk chunks.
+    {
+        var d = try disassemble(&ev, "let fib = n: if n < 2 then n else fib (n - 1) + fib (n - 2); in fib 10");
+        defer d.deinit(testing.allocator);
+        try testing.expect(!d.contains("thunk_arg"));
+        try testing.expect(!d.contains("thunk "));
+    }
+    try testing.expectEqual(
+        @as(i64, 55),
+        (try ev.evaluate("let fib = n: if n < 2 then n else fib (n - 1) + fib (n - 2); in fib 10")).asInt(),
+    );
+
+    // Multi-arg strict tail recursion (`go`): compact strict args lower inline.
+    {
+        var d = try disassemble(&ev, "let go = acc: i: if i == 0 then acc else go (acc + i) (i - 1); in go 0 10");
+        defer d.deinit(testing.allocator);
+        try testing.expect(!d.contains("thunk_arg"));
+        try testing.expect(!d.contains("thunk "));
+        try testing.expect(d.contains("call_tail_n"));
+    }
+    try testing.expectEqual(
+        @as(i64, 55),
+        (try ev.evaluate("let go = acc: i: if i == 0 then acc else go (acc + i) (i - 1); in go 0 10")).asInt(),
+    );
+
+    // Shadowing the recursive name in an inner `let` must NOT inherit strictness.
+    try testing.expectEqual(
+        @as(i64, 1),
+        (try ev.evaluate("let f = n: if n == 0 then 0 else let f = _: 1; in f (1 / 0); in f 5")).asInt(),
+    );
+    // Non-strict parameter in a multi-arg recursion stays lazy.
+    try testing.expectEqual(
+        @as(i64, 7),
+        (try ev.evaluate("let f = a: b: if b == 0 then 7 else f (1 / 0) (b - 1); in f 0 3")).asInt(),
+    );
+}

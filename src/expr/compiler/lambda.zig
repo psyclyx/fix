@@ -109,6 +109,7 @@ fn compileApplyWithOp(self: *Compiler, node: *const Node, op: OpCode) !void {
             if (!self.registry.preserve_bindings) {
                 if (try compileSaturatedStrictBuiltin(self, head, args[0..k], op)) return;
                 if (try compileDirectlyAppliedMultiLambda(self, head, args[0..k], op)) return;
+                if (try compileSelfRecursiveMultiCall(self, head, args[0..k], op)) return;
             }
             // `args` is in reverse (last-applied first); emit head then
             // a1..aK in application order.
@@ -127,11 +128,17 @@ fn compileApplyWithOp(self: *Compiler, node: *const Node, op: OpCode) !void {
     const ap = node.data.apply;
     try self.compileNode(ap.func);
     // Directly-applied lambda `(x: body) arg` (whose body must-forces `x`) or
-    // `({ ... }: body) arg` (whose `attr_bind` unconditionally forces `arg`):
-    // evaluate `arg` straight onto the stack instead of thunking it.
-    // Structural-builder args stay lazy (isEagerEvalShape).
+    // `({ ... }: body) arg` (whose `attr_bind` unconditionally forces `arg`),
+    // or a saturated strict self-recursive call (`fib (n - 1)`): evaluate `arg`
+    // straight onto the stack instead of thunking or paying `thunk_arg`'s
+    // `runIsolatedFrame` hop per call.
     if (let.isEagerEvalShape(ap.arg) and try directlyAppliedStrictLambda(self, ap.func)) {
         // Statically-known strict callee: eager arg, no runtime check.
+        try self.compileNode(ap.arg);
+    } else if (!self.registry.preserve_bindings and
+        isCompactEagerArg(self.source, ap.arg) and
+        try isSelfRecursiveStrictSingleCall(self, ap.func))
+    {
         try self.compileNode(ap.arg);
     } else if (try access.compileImmediateContainerValue(self, ap.arg, .{ .raw_identifier = true })) {
         // Immediate value (literal/empty list/...) or a bare local/upvalue
@@ -372,6 +379,73 @@ fn compileDirectlyAppliedMultiLambda(
     return true;
 }
 
+/// Walk enclosing compilers to see if `head_raw` is an unshadowed identifier
+/// referring to an enclosing self-recursive `let`-bound lambda of arity `arity`.
+/// Returns its strict-parameter bitmask, or 0 if not a matching self-call.
+fn resolveSelfRecursiveStrictMask(self: *Compiler, head_raw: *const Node, arity: usize) !u8 {
+    const head = unwrapParens(head_raw);
+    if (head.tag != .identifier) return 0;
+    const atom = head.data.atom;
+    const name_id = if (atom.len == 0)
+        @as(InternId, @intCast(atom.offset))
+    else
+        try self.intern.intern(self.source[atom.offset .. atom.offset + atom.len]);
+
+    var cur: ?*const Compiler = self;
+    while (cur) |c| : (cur = c.parent) {
+        if (scope.resolveLocalId(c, name_id) != null) return 0;
+        if (c.self_rec_name) |rec_name| {
+            if (rec_name == name_id) {
+                return if (c.self_rec_arity == arity) c.self_rec_strict_mask else 0;
+            }
+        }
+    }
+    return 0;
+}
+
+fn isSelfRecursiveStrictSingleCall(self: *Compiler, func_raw: *const Node) !bool {
+    return (try resolveSelfRecursiveStrictMask(self, func_raw, 1) & 1) != 0;
+}
+
+/// Lower a saturated self-recursive multi-arg call `go a0 a1 ...` by evaluating
+/// its compact strict arguments directly onto the stack instead of wrapping
+/// them in spine thunks that `forceStrictArgs` would immediately force.
+fn compileSelfRecursiveMultiCall(
+    self: *Compiler,
+    head: *const Node,
+    args_rev: []const *const Node,
+    op: OpCode,
+) !bool {
+    const n = args_rev.len;
+    if (n > types.max_uncurry_arity) return false;
+    const strict_mask = try resolveSelfRecursiveStrictMask(self, head, n);
+    if (strict_mask == 0) return false;
+
+    var eager_mask: u8 = 0;
+    for (0..n) |idx| {
+        const bit = @as(u8, 1) << @as(u3, @intCast(idx));
+        if ((strict_mask & bit) == 0) continue;
+        const arg = args_rev[n - 1 - idx];
+        if (!isCompactEagerArg(self.source, arg)) break;
+        eager_mask |= bit;
+        if (!builtin_strictness.exprProducesWhnf(self.source, self.intern, arg, self)) break;
+    }
+    if (eager_mask == 0) return false;
+
+    try self.compileNode(head);
+    for (0..n) |idx| {
+        const arg = args_rev[n - 1 - idx];
+        if ((eager_mask & (@as(u8, 1) << @as(u3, @intCast(idx)))) != 0) {
+            try self.compileNode(arg);
+        } else {
+            try compileSpineArg(self, arg);
+        }
+    }
+    const call_op: OpCode = if (op == .call_tail) .call_tail_n else .call_n;
+    try emit.emitOpByte(self, call_op, @intCast(n));
+    return true;
+}
+
 const InlineBuiltin = enum { sub, mul, div, less_than, get_attr, has_attr };
 
 /// Recognize `builtins.<name>` only when `builtins` really denotes the global
@@ -552,7 +626,22 @@ pub fn compileLambda(self: *Compiler, node: *const Node) !void {
     while (pi < n) : (pi += 1) {
         _ = try scope.declareLocal(&child, params[pi], param_ids[pi]);
     }
+    const n1_forces_first = n == 1 and (strict_mask & 1) != 0 and
+        try demand_prefix.forcesNameFirst(self.allocator, self.intern, self.source, body, param_ids[0], self);
     if (n > 1) child.known_whnf_locals = strict_mask;
+    if (self_name_id) |rec_name| {
+        if (n == 1) {
+            if (n1_forces_first) {
+                child.self_rec_name = rec_name;
+                child.self_rec_arity = 1;
+                child.self_rec_strict_mask = 1;
+            }
+        } else if (strict_mask != 0) {
+            child.self_rec_name = rec_name;
+            child.self_rec_arity = n;
+            child.self_rec_strict_mask = strict_mask;
+        }
+    }
     compileTailExpression(&child, body) catch |err| {
         try diagnostics.absorbChildDiagnostics(self, &child);
         return err;
@@ -565,7 +654,7 @@ pub fn compileLambda(self: *Compiler, node: *const Node) !void {
         child_builder.strict_param = if (child.slot_count == 1)
             (strict_mask & 1) != 0
         else
-            (strict_mask & 1) != 0 and try demand_prefix.forcesNameFirst(self.allocator, self.intern, self.source, body, param_ids[0], self);
+            n1_forces_first;
         // Forwarding `x: f x` forces x iff `f` does — record `f`'s upvalue
         // index so the caller can resolve it at the call site.
         if (!child_builder.strict_param) {
