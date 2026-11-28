@@ -760,10 +760,11 @@ pub const Worker = struct {
                 self.urgent_busy_ns += dt;
                 // Reuses the quantum timer already collected for `busy_ns`:
                 // once a helper has worked continuously on demand-originated
-                // urgent work for >= 2 ms without parking or falling back to
-                // speculation, allow Tier-2 elastic expansion past
-                // `spec_helper_cap`.
+                // urgent work for >= wide_saturation_ns without parking or
+                // falling back to speculation, allow one graduated Tier-2
+                // expansion step past `spec_helper_cap` and re-arm.
                 if (self.worker_id != 0 and self.urgent_busy_ns >= scheduler_mod.wide_saturation_ns) {
+                    self.urgent_busy_ns = 0;
                     self.scheduler.maybeScaleWideFromBusy();
                 }
             } else {

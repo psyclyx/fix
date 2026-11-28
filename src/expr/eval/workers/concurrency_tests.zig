@@ -279,13 +279,14 @@ test "concurrency: elastic spawning scales on urgent demand and serializes with 
     try waitFor(&ctx.done, 7);
 }
 
-test "concurrency: Tier-2 wide demand expands past spec_helper_cap" {
+test "concurrency: Tier-2 wide demand expands past spec_helper_cap in graduated steps" {
     var sched = try Scheduler.init(std.testing.allocator, 8);
     defer sched.deinit();
     sched.configure(.{ .spec_helper_cap = 2 }); // Tier-1 = 3 workers (main + helpers 1..2)
 
     const Ctx = struct {
         hold: std.atomic.Value(bool) = .init(true),
+        sustained: std.atomic.Value(bool) = .init(false),
         claimed: std.atomic.Value(u32) = .init(0),
         done: std.atomic.Value(u32) = .init(0),
     };
@@ -296,9 +297,16 @@ test "concurrency: Tier-2 wide demand expands past spec_helper_cap" {
             while (!s.isShutdown()) {
                 if (s.pop(worker_id) orelse s.stealAny(worker_id)) |_| {
                     _ = c.claimed.fetchAdd(1, .acq_rel);
-                    // Simulate a heavy urgent quantum that triggers Tier-2 scaling.
-                    if (worker_id <= 2) s.maybeScaleWideFromBusy();
-                    while (c.hold.load(.acquire) and !s.isShutdown()) std.Thread.yield() catch {};
+                    // Wait until both Tier-1 helpers are busy before simulating a
+                    // single transient heavy quantum, then expand on sustained load.
+                    if (worker_id <= 2) {
+                        while (c.claimed.load(.acquire) < 2 and !s.isShutdown()) std.Thread.yield() catch {};
+                        s.maybeScaleWideFromBusy();
+                    }
+                    while (c.hold.load(.acquire) and !s.isShutdown()) {
+                        if (c.sustained.load(.acquire)) s.maybeScaleWideFromBusy();
+                        std.Thread.yield() catch {};
+                    }
                     _ = c.done.fetchAdd(1, .acq_rel);
                 } else {
                     if (s.isShutdown()) break;
@@ -310,15 +318,26 @@ test "concurrency: Tier-2 wide demand expands past spec_helper_cap" {
     };
 
     try sched.start(Worker.run, &ctx);
+    // Keep worker 0's backlog >= wide_min_backlog through the graduated expansion.
+    const total_tasks: u32 = 10;
     var i: u32 = 0;
-    while (i < 7) : (i += 1) {
+    while (i < total_tasks) : (i += 1) {
         try std.testing.expect(sched.submitUrgent(.{ .force_thunk = i }, 0));
     }
+    // One wave expands by at most `wide_spawn_step` past Tier-1 (3 -> 7),
+    // instead of dumping all remaining threads on a single transient stall.
+    const expected_first_wave: u8 = 3 + scheduler_mod.wide_spawn_step;
+    try waitFor(&ctx.claimed, expected_first_wave - 1);
+    try std.testing.expectEqual(expected_first_wave, sched.activeWorkerCount());
+
+    // Under sustained saturation across cooldown windows, Tier-2 still reaches
+    // all 8 workers.
+    ctx.sustained.store(true, .release);
     try waitFor(&ctx.claimed, 7);
     try std.testing.expectEqual(@as(u8, 8), sched.activeWorkerCount());
 
     ctx.hold.store(false, .release);
-    try waitFor(&ctx.done, 7);
+    try waitFor(&ctx.done, total_tasks);
 }
 
 test "concurrency: adaptive ChunkSlot transitions and spec_probes are race-free under contention" {

@@ -297,6 +297,13 @@ inline fn maxSpinners(active_workers: u8) u32 {
 /// into wider / SMT sibling cores. Filters out sub-4ms option-merge and micro-
 /// batch waves while engaging all host cores on genuinely wide parallel workloads.
 pub const wide_saturation_ns: u64 = 4_000_000;
+/// Maximum Tier-2 helpers added per elastic expansion wave. Graduating Tier-2
+/// in bounded waves spaced by `wide_saturation_ns` (after prior helpers finish
+/// booting) prevents a single transient stall or short burst from spawning
+/// dozens of idle threads at once, while sustained wide workloads (including
+/// 16-way package fan-out) still scale smoothly to `worker_count`.
+pub const wide_spawn_step: u8 = 4;
+const wide_min_backlog: u32 = 2;
 const burst_wake_budget: u32 = 4;
 
 pub const Scheduler = struct {
@@ -465,6 +472,11 @@ pub const Scheduler = struct {
         /// submitter-side spawns so worker 0 never stalls on repeated thread
         /// creation during a short burst.
         last_spawn_ns: std.atomic.Value(u64) = .init(0),
+        /// Monotonic timestamp (ns) of the most recent Tier-2 wide expansion.
+        /// Kept separate from `last_spawn_ns` so Tier-1 ramp never delays the
+        /// first Tier-2 wave while consecutive Tier-2 waves observe
+        /// `wide_saturation_ns`.
+        last_wide_spawn_ns: std.atomic.Value(u64) = .init(0),
         /// Monotonic timestamp (ns) when all active helpers first became
         /// continuously saturated with unclaimed urgent work (0 = not
         /// saturated; cleared whenever any helper enters spin or park).
@@ -1213,7 +1225,7 @@ pub const Scheduler = struct {
             const threshold: u32 = if (allow_wide or active == 1) 1 else @as(u32, active) * 2;
             if (backlog < threshold) return;
             if (active == 1) {
-                self.maybeSpawnHelpers(tier1, 1);
+                self.maybeSpawnHelpers(tier1, 1, false);
             } else if (self.controls.booting_helpers.load(.acquire) == 0) {
                 self.maybeSpawnFromSubmit(tier1);
             }
@@ -1241,7 +1253,7 @@ pub const Scheduler = struct {
         const now = monotonicNs();
         const last = self.controls.last_spawn_ns.load(.monotonic);
         if (now -| last < 250_000) return;
-        self.maybeSpawnHelpers(max_allowed, 1);
+        self.maybeSpawnHelpers(max_allowed, 1, false);
     }
 
     inline fn clearWideSaturation(self: *Scheduler) void {
@@ -1252,7 +1264,7 @@ pub const Scheduler = struct {
     noinline fn checkWideSaturation(self: *Scheduler, _: u32) void {
         const demand_backlog = taskQueueLen(&self.resources.urgent_queues[0]);
         const active = self.controls.active_workers.load(.monotonic);
-        if (active >= self.worker_count or demand_backlog < active) return;
+        if (active >= self.worker_count or demand_backlog < wide_min_backlog) return;
         const now = monotonicNs();
         const since = self.controls.saturated_since_ns.load(.monotonic);
         if (since == 0) {
@@ -1260,37 +1272,41 @@ pub const Scheduler = struct {
             return;
         }
         if (now -| since < wide_saturation_ns) return;
-        const booting = self.controls.booting_helpers.load(.monotonic);
-        if (demand_backlog <= booting) return;
-        const want: u8 = @intCast(@min(@as(u32, self.worker_count - active), demand_backlog - booting));
         self.controls.saturated_since_ns.store(now, .monotonic);
-        self.maybeSpawnHelpers(self.worker_count, want);
+        self.maybeExpandWide(now);
     }
 
     /// Called by a helper after finishing a demand-originated URGENT quantum
     /// when its continuous non-idle `urgent_busy_ns` exceeds `wide_saturation_ns`
     /// (reusing the worker's existing quantum timer — zero extra clock reads!).
-    /// Expands Tier-2 only when worker 0's own demand queue still holds at least
-    /// `active` unclaimed tasks and zero active helpers are idle.
+    /// Expands Tier-2 by at most `wide_spawn_step` when worker 0's own demand
+    /// queue still holds unclaimed work (`>= wide_min_backlog`) and zero active
+    /// helpers are idle or still booting.
     pub inline fn maybeScaleWideFromBusy(self: *Scheduler) void {
         const active = self.controls.active_workers.load(.monotonic);
         if (active >= self.worker_count) return;
-        if (taskQueueLen(&self.resources.urgent_queues[0]) < active) return;
+        if (taskQueueLen(&self.resources.urgent_queues[0]) < wide_min_backlog) return;
         self.maybeScaleWideFromBusySlow();
     }
 
     noinline fn maybeScaleWideFromBusySlow(self: *Scheduler) void {
+        self.maybeExpandWide(monotonicNs());
+    }
+
+    fn maybeExpandWide(self: *Scheduler, now: u64) void {
         const active = self.controls.active_workers.load(.monotonic);
         if (active >= self.worker_count) return;
         const demand_backlog = taskQueueLen(&self.resources.urgent_queues[0]);
-        if (demand_backlog < active) return;
+        if (demand_backlog < wide_min_backlog) return;
         const eligible = eligibleHelperMask(self.worker_count);
         if ((self.parked_mask.v.load(.monotonic) & eligible) != 0) return;
         if ((self.spinning_mask.v.load(.monotonic) & eligible) != 0) return;
-        const booting = self.controls.booting_helpers.load(.monotonic);
-        if (demand_backlog <= booting) return;
-        const want: u8 = @intCast(@min(@as(u32, self.worker_count - active), demand_backlog - booting));
-        self.maybeSpawnHelpers(self.worker_count, want);
+        if (self.controls.booting_helpers.load(.acquire) != 0) return;
+        const last_wide = self.controls.last_wide_spawn_ns.load(.monotonic);
+        if (last_wide != 0 and now -| last_wide < wide_saturation_ns) return;
+        const remaining_cap: u32 = @min(@as(u32, self.worker_count - active), demand_backlog);
+        const want: u8 = @intCast(@min(remaining_cap, @as(u32, wide_spawn_step)));
+        self.maybeSpawnHelpers(self.worker_count, want, true);
     }
 
     /// Tier-1 helper-cascade ramp: while `active < tier1Cap`, a helper that
@@ -1315,14 +1331,20 @@ pub const Scheduler = struct {
         const booting = self.controls.booting_helpers.load(.monotonic);
         if (remaining <= booting) return;
         const want_new: u8 = @intCast(@min(@as(u32, 2), remaining - booting));
-        self.maybeSpawnHelpers(tier1, want_new);
+        self.maybeSpawnHelpers(tier1, want_new, false);
     }
 
-    noinline fn maybeSpawnHelpers(self: *Scheduler, max_allowed: u8, count: u8) void {
+    noinline fn maybeSpawnHelpers(self: *Scheduler, max_allowed: u8, count: u8, is_wide: bool) void {
         if (!self.controls.spawn_mu.tryLock()) return;
         defer self.controls.spawn_mu.unlock();
         if (self.controls.shutdown_flag.load(.acquire) or !self.controls.started.load(.acquire)) return;
         if (!self.gc_barrier.isIdle()) return;
+        if (is_wide) {
+            if (self.controls.booting_helpers.load(.acquire) != 0) return;
+            const now = monotonicNs();
+            const last_wide = self.controls.last_wide_spawn_ns.load(.monotonic);
+            if (last_wide != 0 and now -| last_wide < wide_saturation_ns) return;
+        }
         const eligible = eligibleHelperMask(max_allowed);
         if ((self.spinning_mask.v.load(.acquire) & eligible) != 0) return;
         // A helper may have parked between our fast-path check and acquiring
@@ -1342,7 +1364,11 @@ pub const Scheduler = struct {
             active += 1;
             self.controls.active_workers.store(active, .release);
         }
-        if (spawned != 0) self.controls.last_spawn_ns.store(monotonicNs(), .monotonic);
+        if (spawned != 0) {
+            const now = monotonicNs();
+            self.controls.last_spawn_ns.store(now, .monotonic);
+            if (is_wide) self.controls.last_wide_spawn_ns.store(now, .monotonic);
+        }
     }
 
     /// Submit speculative work to the submitter's queue. Idle helpers steal it.
