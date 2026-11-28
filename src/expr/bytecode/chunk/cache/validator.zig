@@ -6,68 +6,17 @@ const encoding = @import("../../encoding.zig");
 const common = @import("wire.zig");
 
 const Error = common.Error;
-const Reader = common.Reader;
 const corruptAt = common.corruptAt;
 const readW = common.readWidth;
-const format_version = common.format_version;
-const checksum_end = common.checksum_end;
-const checksum_seed = common.checksum_seed;
+const writeW = common.writeWidth;
+
+pub const CodeMeta = struct {
+    has_narrow_chunk_id: bool = false,
+    has_chunk_or_deferred: bool = false,
+};
 
 fn validateIndex(index: u32, count: u32, debug: bool) Error!void {
     if (index >= count) return corruptAt(@src(), debug);
-}
-
-fn validateSpanRecord(r: *Reader, str_count: u32) Error!void {
-    const has_file = try r.u8_();
-    if (has_file > 1) return r.corrupt(@src());
-    if (has_file == 1) try validateIndex(try r.u32_(), str_count, r.debug);
-    _ = try r.u32_();
-    _ = try r.u32_();
-    _ = try r.u32_();
-    _ = try r.u32_();
-}
-
-fn validateOptSpanRecord(r: *Reader, str_count: u32) Error!void {
-    const present = try r.u8_();
-    if (present > 1) return r.corrupt(@src());
-    if (present == 1) try validateSpanRecord(r, str_count);
-}
-
-const max_constant_depth = 1024;
-
-fn validateConstantRecord(r: *Reader, str_count: u32, depth: usize) Error!void {
-    if (depth >= max_constant_depth) return r.corrupt(@src());
-    switch (try r.u8_()) {
-        0, 1, 2 => {},
-        3, 4 => _ = try r.u64_(),
-        5, 6 => try validateIndex(try r.u32_(), str_count, r.debug),
-        7 => {
-            const count = try r.u32_();
-            var i: u32 = 0;
-            while (i < count) : (i += 1) {
-                try validateIndex(try r.u32_(), str_count, r.debug);
-                try validateConstantRecord(r, str_count, depth + 1);
-            }
-            const position_count = try r.u32_();
-            if (position_count > count) return r.corrupt(@src());
-            i = 0;
-            while (i < position_count) : (i += 1) try validateAttrPosRecord(r, str_count);
-        },
-        8 => {
-            const count = try r.u32_();
-            var i: u32 = 0;
-            while (i < count) : (i += 1) try validateConstantRecord(r, str_count, depth + 1);
-        },
-        9 => _ = try r.u16_(),
-        else => return r.corrupt(@src()),
-    }
-}
-
-fn validateAttrPosRecord(r: *Reader, str_count: u32) Error!void {
-    try validateIndex(try r.u32_(), str_count, r.debug);
-    try validateIndex(try r.u32_(), str_count, r.debug);
-    _ = try r.u32_();
-    _ = try r.u32_();
 }
 
 fn boundedRange(start: u32, count: u32, limit: usize, debug: bool) Error!void {
@@ -75,48 +24,46 @@ fn boundedRange(start: u32, count: u32, limit: usize, debug: bool) Error!void {
     if (@as(usize, end) > limit) return corruptAt(@src(), debug);
 }
 
-/// Validate one loaded chunk's code and prove every id it will be rewritten
-/// to still fits its operand width. Read-only: the caller runs this over
-/// every chunk of the unit before it mutates any of them.
-///
-/// These were two walks. `validateUnit` checked the wire form of the code,
-/// and the decoder's preflight then re-walked the same instructions to check
-/// widths. Both are per-field and read-only, so they share one pass. Each arm
-/// validates the index before the width check consumes it, which is what lets
-/// `chunk_ids` and `strtab` be indexed here without a second bounds test.
-///
-/// `chunk_ordinal` keeps a chunk from naming a later one: a unit registers
-/// children before parents, so a `.chunk_id` may only point at an earlier
-/// ordinal.
-pub fn validateAndPreflightCode(
-    code: []const u8,
+/// Validate one decoded chunk's bytecode, check intern/side-table bounds, and
+/// remap all intern-id operands in place — all lock-free before acquiring the
+/// global ChunkRegistry mutex. Returns whether the chunk carries any chunk or
+/// deferred references (or narrow 2-byte chunk ids) that still need patching
+/// once the registry batch assigns real ids.
+pub fn validateAndRemapInterns(
+    code: []u8,
     chunk_ordinal: u32,
     deferred_count: u32,
-    str_count: u32,
-    const_count: u32,
-    attr_names_count: u32,
-    attr_pos_count: u32,
-    capture_bytes_len: u32,
-    chunk_ids: []const types.ChunkId,
     strtab: []const types.InternId,
+    const_count: u32,
+    attr_names: []const types.InternId,
+    attr_pos: []@import("runtime").heap.AttrPosEntry,
+    capture_bytes_len: u32,
     debug: bool,
-) Error!void {
+) Error!CodeMeta {
+    const str_count: u32 = @intCast(strtab.len);
+    var meta: CodeMeta = .{};
     var cursor: opcode_mod.InstructionCursor = .{ .code = code };
     while (cursor.next() catch return corruptAt(@src(), debug)) |insn| {
         var off = insn.ip + 1;
         for (opcode_mod.layout(insn.op)) |field| {
             const len = opcode_mod.checkedFieldLen(field, code, off) catch return corruptAt(@src(), debug);
             switch (field) {
-                .deferred_id => |w| try validateIndex(readW(code, off, w), deferred_count, debug),
+                .deferred_id => |w| {
+                    try validateIndex(readW(code, off, w), deferred_count, debug);
+                    meta.has_chunk_or_deferred = true;
+                },
                 .chunk_id => |w| {
                     const ordinal = readW(code, off, w);
                     try validateIndex(ordinal, chunk_ordinal, debug);
-                    if (w == .b2 and chunk_ids[ordinal] > 0xFFFF) return error.Unfit;
+                    meta.has_chunk_or_deferred = true;
+                    if (w == .b2) meta.has_narrow_chunk_id = true;
                 },
                 .intern => |w| {
                     const idx = readW(code, off, w);
                     try validateIndex(idx, str_count, debug);
-                    if (w == .b2 and strtab[idx] > 0xFFFF) return error.Unfit;
+                    const new_id = strtab[idx];
+                    if (w == .b2 and new_id > 0xFFFF) return error.Unfit;
+                    writeW(code, off, w, new_id);
                 },
                 .const_idx => try validateIndex(encoding.readU16(code, off), const_count, debug),
                 .attr_path => |w| {
@@ -126,7 +73,9 @@ pub fn validateAndPreflightCode(
                     while (i < count) : (i += 1) {
                         const idx = readW(code, p, w);
                         try validateIndex(idx, str_count, debug);
-                        if (w == .b2 and strtab[idx] > 0xFFFF) return error.Unfit;
+                        const new_id = strtab[idx];
+                        if (w == .b2 and new_id > 0xFFFF) return error.Unfit;
+                        writeW(code, p, w, new_id);
                         p += w.bytes();
                     }
                 },
@@ -137,7 +86,9 @@ pub fn validateAndPreflightCode(
                     while (i < count) : (i += 1) {
                         const idx = readW(code, p, w);
                         try validateIndex(idx, str_count, debug);
-                        if (w == .b2 and strtab[idx] > 0xFFFF) return error.Unfit;
+                        const new_id = strtab[idx];
+                        if (w == .b2 and new_id > 0xFFFF) return error.Unfit;
+                        writeW(code, p, w, new_id);
                         p += w.bytes() + 2;
                     }
                 },
@@ -149,7 +100,9 @@ pub fn validateAndPreflightCode(
                         const tag = code[p];
                         p += 1;
                         if (tag == 0) {
-                            try validateIndex(encoding.readU32(code, p), str_count, debug);
+                            const idx = encoding.readU32(code, p);
+                            try validateIndex(idx, str_count, debug);
+                            writeW(code, p, .b4, strtab[idx]);
                             p += 4;
                         }
                     }
@@ -162,155 +115,106 @@ pub fn validateAndPreflightCode(
 
         switch (insn.op) {
             .attrs_new_named_srt, .attrs_new_named => {
-                try boundedRange(encoding.readU32(code, insn.ip + 3), encoding.readU16(code, insn.ip + 1), attr_names_count, debug);
+                const count = encoding.readU16(code, insn.ip + 1);
+                const names_start = encoding.readU32(code, insn.ip + 3);
+                try boundedRange(names_start, count, attr_names.len, debug);
+                if (insn.op == .attrs_new_named_srt) fixNamedSortedOrder(code, insn.ip, .attrs_new_named, attr_names[names_start .. names_start + count]);
             },
             .attrs_new_named_pos_srt, .attrs_new_named_pos => {
-                try boundedRange(encoding.readU32(code, insn.ip + 3), encoding.readU16(code, insn.ip + 1), attr_names_count, debug);
-                try boundedRange(encoding.readU32(code, insn.ip + 9), encoding.readU16(code, insn.ip + 7), attr_pos_count, debug);
+                const count = encoding.readU16(code, insn.ip + 1);
+                const names_start = encoding.readU32(code, insn.ip + 3);
+                const pos_count = encoding.readU16(code, insn.ip + 7);
+                const pos_start = encoding.readU32(code, insn.ip + 9);
+                try boundedRange(names_start, count, attr_names.len, debug);
+                try boundedRange(pos_start, pos_count, attr_pos.len, debug);
+                if (insn.op == .attrs_new_named_pos_srt) {
+                    fixNamedSortedOrder(code, insn.ip, .attrs_new_named_pos, attr_names[names_start .. names_start + count]);
+                    std.mem.sort(@import("runtime").heap.AttrPosEntry, attr_pos[pos_start .. pos_start + pos_count], {}, struct {
+                        fn lessThan(_: void, a: @import("runtime").heap.AttrPosEntry, b: @import("runtime").heap.AttrPosEntry) bool {
+                            return a.name < b.name;
+                        }
+                    }.lessThan);
+                }
+            },
+            .attr_bind, .attr_bind_w => {
+                const wide = insn.op == .attr_bind_w;
+                const pair_bytes: usize = (if (wide) @as(usize, 4) else 2) + 2;
+                const count = encoding.readU16(code, insn.ip + 3);
+                const pairs_at = insn.ip + 5;
+                var i: usize = 1;
+                while (i < count) : (i += 1) {
+                    var j = i;
+                    while (j > 0) : (j -= 1) {
+                        const a_at = pairs_at + (j - 1) * pair_bytes;
+                        const b_at = pairs_at + j * pair_bytes;
+                        const a_id = if (wide) encoding.readU32(code, a_at) else encoding.readU16(code, a_at);
+                        const b_id = if (wide) encoding.readU32(code, b_at) else encoding.readU16(code, b_at);
+                        if (a_id <= b_id) break;
+                        var tmp: [6]u8 = undefined;
+                        @memcpy(tmp[0..pair_bytes], code[a_at .. a_at + pair_bytes]);
+                        std.mem.copyForwards(u8, code[a_at .. a_at + pair_bytes], code[b_at .. b_at + pair_bytes]);
+                        @memcpy(code[b_at .. b_at + pair_bytes], tmp[0..pair_bytes]);
+                    }
+                }
             },
             .thunk_defer => {
                 const capture_count: u32 = encoding.readU16(code, insn.ip + 9);
                 const capture_start = encoding.readU32(code, insn.ip + 5);
-                const bytes = std.math.mul(u32, capture_count, 3) catch return corruptAt(@src(), debug);
-                try boundedRange(capture_start, bytes, capture_bytes_len, debug);
+                const byte_len = std.math.mul(u32, capture_count, 3) catch return corruptAt(@src(), debug);
+                try boundedRange(capture_start, byte_len, capture_bytes_len, debug);
             },
             else => {},
         }
     }
+    return meta;
 }
 
-/// Wire preflight for everything a decode reads: header, checksum, string and
-/// name tables, scopes, deferred entries, and each chunk's records. The code
-/// bytes are checked separately by `validateAndPreflightCode`, which the
-/// decoder runs once per chunk after decode.
-///
-/// What the split still guarantees: malformed code bytes are never
-/// interpreted. Decoding a chunk only copies them, and nothing runs until the
-/// code check has passed.
-///
-/// What it no longer guarantees: keeping a corrupt blob out of the load's
-/// append-only tables. `validateAndPreflightCode` runs in `CommitContext
-/// .prepare`, by which point `load` has already interned strings, built name
-/// tree nodes, adopted deferred scopes, and decoded heap constants. Those are
-/// inert leftovers from a corrupt local cache file rather than a safety
-/// problem — chunk allocations unwind via errdefer and the named batch rolls
-/// its reservation back — but a blob rejected here is not a blob that touched
-/// nothing.
-pub fn validateUnit(allocator: std.mem.Allocator, bytes: []const u8, source_len: usize, debug: bool) Error!void {
-    var r: Reader = .{ .bytes = bytes, .debug = debug };
-    if (!std.mem.eql(u8, try r.bytesN(4), "FIXC")) return r.corrupt(@src());
-    if (try r.u32_() != format_version) return error.Stale;
-    const sum = try r.u64_();
-    if (sum != std.hash.Wyhash.hash(checksum_seed, bytes[checksum_end..])) return r.corrupt(@src());
-    const chunk_count = try r.u32_();
-    const deferred_count = try r.u32_();
-    const scope_count = try r.u32_();
-    const str_count = try r.u32_();
-    const name_count = try r.u32_();
-    const top = try r.u32_();
-    if (chunk_count == 0 or top >= chunk_count) return r.corrupt(@src());
+fn fixNamedSortedOrder(code: []u8, ip: usize, unsorted_op: opcode_mod.OpCode, names: []const types.InternId) void {
+    var i: usize = 1;
+    while (i < names.len) : (i += 1) {
+        if (names[i - 1] >= names[i]) {
+            code[ip] = @intFromEnum(unsorted_op);
+            return;
+        }
+    }
+}
 
-    var i: u32 = 0;
-    while (i < str_count) : (i += 1) _ = try r.bytesN(try r.u32_());
-    i = 0;
-    while (i < name_count) : (i += 1) {
-        const parent = try r.u32_();
-        if (parent != 0 and parent - 1 >= i) return r.corrupt(@src());
-        try validateIndex(try r.u32_(), str_count, r.debug);
-        if (try r.u8_() > 1) return r.corrupt(@src());
+/// Verify narrow 2-byte chunk_id operands fit the assigned ChunkIds (cold path:
+/// wide-id cached units never carry narrow chunk_ids and skip this in O(1)).
+pub fn checkNarrowChunkIds(code: []const u8, chunk_ids: []const types.ChunkId) Error!void {
+    var ip: usize = 0;
+    while (ip < code.len) {
+        const op: opcode_mod.OpCode = @enumFromInt(code[ip]);
+        var off = ip + 1;
+        for (opcode_mod.layout(op)) |field| {
+            if (field == .chunk_id and field.chunk_id == .b2) {
+                if (chunk_ids[readW(code, off, .b2)] > 0xFFFF) return error.Unfit;
+            }
+            off += opcode_mod.fieldLen(field, code, off);
+        }
+        ip = off;
     }
+}
 
-    const lengths = allocator.alloc(u16, scope_count) catch return error.OutOfMemory;
-    defer allocator.free(lengths);
-    for (lengths) |*length| {
-        length.* = try r.u16_();
-        var c: u16 = 0;
-        while (c < length.*) : (c += 1) {
-            if (try r.u8_() > 1) return r.corrupt(@src());
-            _ = try r.u16_();
-            try validateIndex(try r.u32_(), str_count, r.debug);
+/// Patch validated `.chunk_id` and `.deferred_id` operands in place once the
+/// registry/deferred batches have assigned real ids.
+pub fn remapChunkAndDeferredIds(
+    code: []u8,
+    chunk_ids: []const types.ChunkId,
+    deferred_ids: []const u32,
+) void {
+    var ip: usize = 0;
+    while (ip < code.len) {
+        const op: opcode_mod.OpCode = @enumFromInt(code[ip]);
+        var off = ip + 1;
+        for (opcode_mod.layout(op)) |field| {
+            switch (field) {
+                .chunk_id => |w| writeW(code, off, w, chunk_ids[readW(code, off, w)]),
+                .deferred_id => |w| writeW(code, off, w, deferred_ids[readW(code, off, w)]),
+                else => {},
+            }
+            off += opcode_mod.fieldLen(field, code, off);
         }
+        ip = off;
     }
-    i = 0;
-    while (i < deferred_count) : (i += 1) {
-        const offset = try r.u32_();
-        const len = try r.u32_();
-        const end = std.math.add(u32, offset, len) catch return r.corrupt(@src());
-        if (@as(usize, end) > source_len) return r.corrupt(@src());
-        const name = try r.u32_();
-        if (name != 0) try validateIndex(name - 1, name_count, r.debug);
-        const with_count = try r.u16_();
-        const scope_ordinal = try r.u32_();
-        try validateIndex(scope_ordinal, scope_count, r.debug);
-        if (with_count > lengths[scope_ordinal]) return r.corrupt(@src());
-    }
-
-    i = 0;
-    while (i < chunk_count) : (i += 1) {
-        const name = try r.u32_();
-        if (name != 0) try validateIndex(name - 1, name_count, r.debug);
-        const local_count = try r.u16_(); // arity-1 thunks legitimately have zero locals
-        const arity = try r.u16_();
-        const strict_params = try r.u8_();
-        if (arity == 0 or arity > types.max_uncurry_arity) return r.corrupt(@src());
-        if (arity > 1 and local_count < arity) return r.corrupt(@src());
-        if (arity == 1 and strict_params != 0) return r.corrupt(@src());
-        if (arity > 1) {
-            const allowed: u8 = if (arity >= 8) std.math.maxInt(u8) else (@as(u8, 1) << @intCast(arity)) - 1;
-            if (strict_params & ~allowed != 0) return r.corrupt(@src());
-        }
-        _ = try r.u64_();
-        _ = try r.u64_();
-        if (try r.u8_() > 1 or try r.u8_() > 1 or try r.u8_() > 1) return r.corrupt(@src());
-        const svu = try r.u8_();
-        if (svu > 1) return r.corrupt(@src());
-        _ = try r.u16_();
-        switch (try r.u8_()) {
-            0 => {},
-            1 => try validateIndex(try r.u32_(), str_count, r.debug),
-            2 => {
-                try validateIndex(try r.u32_(), str_count, r.debug);
-                if (try r.u8_() > 1 or try r.u8_() > 1) return r.corrupt(@src());
-            },
-            else => return r.corrupt(@src()),
-        }
-        try validateOptSpanRecord(&r, str_count);
-        const code = try r.bytesN(try r.u32_());
-        const const_count = try r.u32_();
-        var c: u32 = 0;
-        while (c < const_count) : (c += 1) try validateConstantRecord(&r, str_count, 0);
-        const attr_names_count = try r.u32_();
-        c = 0;
-        while (c < attr_names_count) : (c += 1) try validateIndex(try r.u32_(), str_count, r.debug);
-        const attr_pos_count = try r.u32_();
-        c = 0;
-        while (c < attr_pos_count) : (c += 1) try validateAttrPosRecord(&r, str_count);
-        const function_args_count = try r.u32_();
-        c = 0;
-        while (c < function_args_count) : (c += 1) {
-            try validateIndex(try r.u32_(), str_count, r.debug);
-            if (try r.u8_() > 1) return r.corrupt(@src());
-        }
-        const function_arg_pos_count = try r.u32_();
-        c = 0;
-        while (c < function_arg_pos_count) : (c += 1) try validateAttrPosRecord(&r, str_count);
-        const capture_len = try r.u32_();
-        const captures = try r.bytesN(capture_len);
-        if (captures.len % 3 != 0) return r.corrupt(@src());
-        c = 0;
-        while (c < captures.len) : (c += 3) if (captures[@intCast(c)] > 1) return r.corrupt(@src());
-        const source_map_count = try r.u32_();
-        c = 0;
-        while (c < source_map_count) : (c += 1) {
-            const start = try r.u32_();
-            const end = try r.u32_();
-            if (start > end or end > code.len) return r.corrupt(@src());
-            try validateSpanRecord(&r, str_count);
-        }
-        // The code bytes themselves are checked by `validateAndPreflightCode`,
-        // which the decoder runs over every chunk after decode and before it
-        // mutates anything. Everything a decode reads to get here is checked
-        // above, including the source-map bounds against `code.len`.
-    }
-    if (r.pos != bytes.len) return r.corrupt(@src());
 }

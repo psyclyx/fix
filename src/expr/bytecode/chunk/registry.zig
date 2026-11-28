@@ -653,7 +653,7 @@ pub const ChunkRegistry = struct {
             } },
             4 => .builtins,
             5 => .{ .literal = .{ .bits = rec.trivial_u64 } },
-            6 => .{ .attr_access = .{ .upvalue_index = rec.trivial_u16_a, .name = rec.trivial_u16_b } },
+            6 => .{ .attr_access = .{ .upvalue_index = rec.trivial_u16_a, .name = rec.trivial_u32 } },
             else => return error.ImageCorrupt,
         };
         const lambda_pattern: LambdaPattern = switch (rec.lambda_kind) {
@@ -812,7 +812,7 @@ pub const ChunkRegistry = struct {
             .attr_access => |aa| {
                 trivial_kind = 6;
                 trivial_u16_a = aa.upvalue_index;
-                trivial_u16_b = aa.name;
+                trivial_u32 = aa.name;
             },
         }
         var lambda_kind: u8 = 0;

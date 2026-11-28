@@ -54,7 +54,7 @@ const page_size: usize = std.heap.page_size_min;
 const magic: [4]u8 = "FIXI".*;
 const footer_magic: [4]u8 = "END!".*;
 pub const checksum_seed: u64 = 0x1a6e_c4ec;
-const format_version: u32 = 14;
+const format_version: u32 = 15;
 
 pub const BaseSegLayout = struct {
     present: bool = false,

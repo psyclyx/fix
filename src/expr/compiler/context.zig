@@ -210,6 +210,10 @@ pub const Compiler = struct {
     /// import, not a repl/debug overlay), inherited by children. The repl's
     /// ambient scope keeps this false, so builtins stay visible there.
     scoped_base: bool = false,
+    /// Emit 4-byte ChunkId / InternId operands unconditionally so serialized
+    /// chunk-cache units never reject with `error.Unfit` when reloaded later
+    /// past 65,535 chunks or interned strings.
+    emit_wide_ids: bool = false,
 
     pub fn init(
         driver: *const Driver,
@@ -270,6 +274,7 @@ pub const Compiler = struct {
         );
         child.parent = self;
         child.scoped_base = self.scoped_base;
+        child.emit_wide_ids = self.emit_wide_ids;
         child.base_path = self.base_path;
         child.source_path = self.source_path;
         child.home_dir = self.home_dir;

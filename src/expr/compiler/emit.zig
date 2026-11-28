@@ -200,7 +200,7 @@ pub fn emitRet(self: *Compiler) !void {
 }
 
 pub fn emitInternOp(self: *Compiler, short_op: OpCode, long_op: OpCode, id: InternId) !void {
-    if (id <= std.math.maxInt(u16)) {
+    if (!self.emit_wide_ids and id <= std.math.maxInt(u16)) {
         try emitOpU16(self, short_op, @intCast(id));
     } else {
         try emitOp(self, long_op);
@@ -209,42 +209,39 @@ pub fn emitInternOp(self: *Compiler, short_op: OpCode, long_op: OpCode, id: Inte
 }
 
 /// Emit `attr_get name`, fusing with an immediately-preceding source
-/// op into a compound super-op (`up_get_attr`, `loc_get_attr`,
-/// `loc_get_attr_w`). Only fuses when the attr name InternId
-/// fits in u16; there's no long-name form yet.
+/// op into a compound super-op (`up_get_attr[_w]`, `loc_get_attr[_iw|_w]`).
 pub fn emitGetAttr(self: *Compiler, id: InternId) !void {
-    if (id <= std.math.maxInt(u16)) {
-        if (self.builder.last_op_offset) |offset| {
-            const code = self.builder.code.items;
-            if (offset < code.len) {
-                const last_op: OpCode = @enumFromInt(code[offset]);
-                const fused: ?OpCode = switch (last_op) {
-                    .up_get => .up_get_attr,
-                    .loc_get => .loc_get_attr,
-                    .loc_get_w => .loc_get_attr_w,
-                    else => null,
-                };
-                if (fused) |op| {
-                    code[offset] = @intFromEnum(op);
-                    try self.builder.writeU16(self.allocator, @intCast(id));
-                    self.builder.last_op_offset = null;
-                    // The unfused encoding would have been 3 bytes
-                    // (attr_get op + 2-byte name); we wrote 2 bytes.
-                    self.builder.fused_dispatch_weight += 1;
-                    return;
-                }
+    const wide = self.emit_wide_ids or id > std.math.maxInt(u16);
+    if (self.builder.last_op_offset) |offset| {
+        const code = self.builder.code.items;
+        if (offset < code.len) {
+            const last_op: OpCode = @enumFromInt(code[offset]);
+            const fused: ?OpCode = if (!wide) switch (last_op) {
+                .up_get => .up_get_attr,
+                .loc_get => .loc_get_attr,
+                .loc_get_w => .loc_get_attr_w,
+                else => null,
+            } else switch (last_op) {
+                .up_get => .up_get_attr_w,
+                .loc_get => .loc_get_attr_iw,
+                else => null,
+            };
+            if (fused) |op| {
+                code[offset] = @intFromEnum(op);
+                try writeInternId(self, id, wide);
+                self.builder.last_op_offset = null;
+                self.builder.fused_dispatch_weight += 1;
+                return;
             }
         }
     }
     try emitInternOp(self, .attr_get, .attr_get_w, id);
 }
 
-/// Emit `arg_or_lit <name_id>`: bind an attrset-pattern formal with a trivial
-/// literal default without a thunk. Only the narrow (u16) name form exists; the
-/// caller must guarantee `id` fits in a u16.
+/// Emit `arg_or_lit[_w] <name_id>`: bind an attrset-pattern formal with a trivial
+/// literal default without a thunk.
 pub fn emitArgOrLit(self: *Compiler, id: InternId) !void {
-    try emitOp(self, .arg_or_lit);
-    try self.builder.writeU16(self.allocator, @intCast(id));
+    try emitInternOp(self, .arg_or_lit, .arg_or_lit_w, id);
 }
 
 pub fn writeInternId(self: *Compiler, id: InternId, wide: bool) !void {
@@ -252,7 +249,7 @@ pub fn writeInternId(self: *Compiler, id: InternId, wide: bool) !void {
 }
 
 pub fn emitClosure(self: *Compiler, chunk_id: types.ChunkId, upvalue_count: u16) !void {
-    if (chunk_id <= std.math.maxInt(u16)) {
+    if (!self.emit_wide_ids and chunk_id <= std.math.maxInt(u16)) {
         try emitOpU16(self, .closure, @intCast(chunk_id));
     } else {
         try emitOp(self, .closure_w);
@@ -268,7 +265,7 @@ pub fn emitClosure(self: *Compiler, chunk_id: types.ChunkId, upvalue_count: u16)
 /// rewrites the just-emitted op byte in place.
 fn emitCaptureOp(self: *Compiler, narrow: OpCode, wide: OpCode, chunk_id: types.ChunkId, captures: []const Capture) !void {
     const upvalue_count = try captureCount(captures.len);
-    if (chunk_id <= std.math.maxInt(u16)) {
+    if (!self.emit_wide_ids and chunk_id <= std.math.maxInt(u16)) {
         try emitOpU16(self, narrow, @intCast(chunk_id));
     } else {
         try emitOp(self, wide);
@@ -342,7 +339,7 @@ pub fn emitCaptureDescriptors(self: *Compiler, captures: []const Capture) !void 
 /// capture descriptor — the elided form of an `up_get_attr; ret; halt`
 /// wrapper chunk.
 pub fn emitThunkAttr(self: *Compiler, base: Capture, name: InternId) !void {
-    const wide = name > std.math.maxInt(u16);
+    const wide = self.emit_wide_ids or name > std.math.maxInt(u16);
     try emitOp(self, if (wide) .thunk_attr_w else .thunk_attr);
     try emitCaptureDescriptors(self, &.{base});
     try writeInternId(self, name, wide);

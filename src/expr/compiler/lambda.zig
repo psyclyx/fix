@@ -387,7 +387,7 @@ pub fn compileLambdaAttrs(self: *Compiler, node: *const Node) !void {
     const param_bindings = try self.allocator.alloc(ParamBinding, lambda.params.len);
     defer self.allocator.free(param_bindings);
 
-    var wide_params = false;
+    var wide_params = self.emit_wide_ids;
     var function_args: std.ArrayListUnmanaged(heap_mod.AttrEntry) = .empty;
     defer function_args.deinit(self.allocator);
     try function_args.ensureTotalCapacity(self.allocator, lambda.params.len);
@@ -546,7 +546,7 @@ fn defaultIsTrivialLiteral(self: *Compiler, default: *const Node) bool {
 /// else keeps the lazy per-formal thunk.
 fn compileAttrParam(self: *Compiler, arg_slot: u16, name_id: InternId, default: ?*const Node) !void {
     if (default) |default_expr| {
-        if (name_id <= std.math.maxInt(u16) and defaultIsTrivialLiteral(self, default_expr)) {
+        if (defaultIsTrivialLiteral(self, default_expr)) {
             try emit.emitGetLocal(self, arg_slot); // push args attrset
             const pushed = try access.compileImmediateContainerValue(self, ast.unwrapParens(default_expr), .{});
             std.debug.assert(pushed); // trivial literals always emit an immediate value
@@ -567,10 +567,11 @@ fn compileAttrParamThunk(self: *Compiler, arg_slot: u16, name_id: InternId, defa
     _ = try scope.addCapture(&child, "\x00args", .local, arg_slot);
     try emit.emitOpU16(&child, .up_get, 0);
     if (default) |default_expr| {
+        const wide = self.emit_wide_ids or name_id > std.math.maxInt(u16);
         try thunks.compileThunk(&child, default_expr);
-        try emit.emitOp(&child, if (name_id > std.math.maxInt(u16)) .attr_get_path_or_w else .attr_get_path_or);
+        try emit.emitOp(&child, if (wide) .attr_get_path_or_w else .attr_get_path_or);
         try child.builder.writeByte(child.allocator, 1);
-        try emit.writeInternId(&child, name_id, name_id > std.math.maxInt(u16));
+        try emit.writeInternId(&child, name_id, wide);
     } else {
         try emit.emitGetAttr(&child, name_id);
     }

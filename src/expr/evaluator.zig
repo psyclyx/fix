@@ -1350,6 +1350,7 @@ pub const Engine = struct {
         // repl/debug overlay also carries a scope but no source_path, and must
         // keep builtins visible; hence the source_path conjunct.
         compiler.scoped_base = scope != null and source_path != null;
+        compiler.emit_wide_ids = cache_key != null;
         compiler.deferred_table = &self.compilation.deferred_table;
         // Elided bodies materialize into the file's AST arena (retained
         // below alongside deferred bodies); this compile is single-threaded,

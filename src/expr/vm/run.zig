@@ -136,7 +136,7 @@ fn opPop(vm: *VM, frame: *Frame, code: []const u8, ip: usize, stop_depth: usize)
 
 // ---- handlers: locals ----
 
-const SlotOp = enum { get, grab, set, cell_set, cell_init, get_ret, get_attr };
+const SlotOp = enum { get, grab, set, cell_set, cell_init, get_ret, get_attr, get_attr_iw };
 
 /// Specialize the repeated narrow/wide local-slot operations at comptime. The
 /// width changes only operand decoding and the following instruction offset;
@@ -196,6 +196,12 @@ fn slotOp(comptime operation: SlotOp, comptime wide: bool) HandlerFn {
                     const result = try access.getAttrValue(vm, vm.stack[frame.frame_base + slot], @intCast(name_id));
                     try stack.push(vm, result);
                     return dispatch(vm, frame, code, ip + operand_len + 2, stop_depth);
+                },
+                .get_attr_iw => {
+                    const name_id = readU32(code, ip + operand_len);
+                    const result = try access.getAttrValue(vm, vm.stack[frame.frame_base + slot], name_id);
+                    try stack.push(vm, result);
+                    return dispatch(vm, frame, code, ip + operand_len + 4, stop_depth);
                 },
             }
         }
@@ -1089,25 +1095,29 @@ fn attrBindOp(comptime wide: bool) HandlerFn {
     }.op;
 }
 
-fn opArgOrLit(vm: *VM, frame: *Frame, code: []const u8, ip: usize, stop_depth: usize) anyerror!void {
-    frame.ip = ip;
-    const name_id = readU16(code, ip);
-    // Stack: [args_attrset, literal_default]. Bind the formal to the stored
-    // argument value WITHOUT forcing it (preserving argument laziness), or to
-    // the literal default if the argument is absent — Nix's `maybeThunk` for a
-    // literal default binds the value directly instead of a thunk.
-    const default_val = vm.stack[vm.sp - 1];
-    const attrs = try force.forceValue(vm, vm.stack[vm.sp - 2]);
-    var result: Value = default_val;
-    if (attrs.isAttrs()) {
-        result = vm.heap.getAttrValue(attrs.asObjectId(), @intCast(name_id)) catch |err| switch (err) {
-            error.MissingAttribute => default_val,
-            else => return err,
-        };
-    }
-    vm.sp -= 2;
-    try stack.push(vm, result);
-    return dispatch(vm, frame, code, ip + 2, stop_depth);
+fn argOrLitOp(comptime wide: bool) HandlerFn {
+    return struct {
+        fn op(vm: *VM, frame: *Frame, code: []const u8, ip: usize, stop_depth: usize) anyerror!void {
+            frame.ip = ip;
+            const name_id: types.InternId = if (wide) readU32(code, ip) else @intCast(readU16(code, ip));
+            // Stack: [args_attrset, literal_default]. Bind the formal to the stored
+            // argument value WITHOUT forcing it (preserving argument laziness), or to
+            // the literal default if the argument is absent — Nix's `maybeThunk` for a
+            // literal default binds the value directly instead of a thunk.
+            const default_val = vm.stack[vm.sp - 1];
+            const attrs = try force.forceValue(vm, vm.stack[vm.sp - 2]);
+            var result: Value = default_val;
+            if (attrs.isAttrs()) {
+                result = vm.heap.getAttrValue(attrs.asObjectId(), name_id) catch |err| switch (err) {
+                    error.MissingAttribute => default_val,
+                    else => return err,
+                };
+            }
+            vm.sp -= 2;
+            try stack.push(vm, result);
+            return dispatch(vm, frame, code, ip + (if (wide) @as(usize, 4) else 2), stop_depth);
+        }
+    }.op;
 }
 
 fn opGetAttrPathMixedOr(vm: *VM, frame: *Frame, code: []const u8, ip: usize, stop_depth: usize) anyerror!void {
@@ -1181,14 +1191,18 @@ fn opConstantRet(vm: *VM, frame: *Frame, code: []const u8, ip: usize, stop_depth
     return retEpilogue(vm, stop_depth, result);
 }
 
-fn opGetUpvalueAttr(vm: *VM, frame: *Frame, code: []const u8, ip: usize, stop_depth: usize) anyerror!void {
-    frame.ip = ip;
-    const slot = readU16(code, ip);
-    const name_id = readU16(code, ip + 2);
-    const upvalues = frame.upvalues orelse return error.MissingClosure;
-    const result = try access.getAttrValue(vm, upvalues[slot], @intCast(name_id));
-    try stack.push(vm, result);
-    return dispatch(vm, frame, code, ip + 4, stop_depth);
+fn getUpvalueAttrOp(comptime wide: bool) HandlerFn {
+    return struct {
+        fn op(vm: *VM, frame: *Frame, code: []const u8, ip: usize, stop_depth: usize) anyerror!void {
+            frame.ip = ip;
+            const slot = readU16(code, ip);
+            const name_id: types.InternId = if (wide) readU32(code, ip + 2) else @intCast(readU16(code, ip + 2));
+            const upvalues = frame.upvalues orelse return error.MissingClosure;
+            const result = try access.getAttrValue(vm, upvalues[slot], name_id);
+            try stack.push(vm, result);
+            return dispatch(vm, frame, code, ip + (if (wide) @as(usize, 6) else 4), stop_depth);
+        }
+    }.op;
 }
 
 fn opHalt(vm: *VM, frame: *Frame, code: []const u8, ip: usize, stop_depth: usize) anyerror!void {
@@ -1321,8 +1335,10 @@ fn handlerFor(comptime op: OpCode) HandlerFn {
         .loc_get_ret => slotOp(.get_ret, false),
         .loc_get_ret_w => slotOp(.get_ret, true),
         .up_get_ret => opGetUpvalueRet,
-        .up_get_attr => opGetUpvalueAttr,
+        .up_get_attr => getUpvalueAttrOp(false),
+        .up_get_attr_w => getUpvalueAttrOp(true),
         .loc_get_attr => slotOp(.get_attr, false),
+        .loc_get_attr_iw => slotOp(.get_attr_iw, false),
         .loc_get_attr_w => slotOp(.get_attr, true),
         .cell_new => opMakeCell,
         .thunk_shell => opMakeLazyShell,
@@ -1349,7 +1365,8 @@ fn handlerFor(comptime op: OpCode) HandlerFn {
         .with_lookup => internOp(.lookup_with, false),
         .with_lookup_w => internOp(.lookup_with, true),
         .thunk_defer => opDeferAttrValue,
-        .arg_or_lit => opArgOrLit,
+        .arg_or_lit => argOrLitOp(false),
+        .arg_or_lit_w => argOrLitOp(true),
         .attrs_apply_overrides => opApplyOverrides,
         .ret => opRet,
         .halt => opHalt,

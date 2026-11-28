@@ -249,9 +249,13 @@ pub const OpCode = enum(u8) {
     /// Saves the intermediate attrs stack value and one dispatch for common
     /// chains such as `lib.foo` and `config.bar`.
     up_get_attr,
+    /// Wide-intern form of `up_get_attr` (2-byte upvalue index + 4-byte InternId).
+    up_get_attr_w,
     /// Fused `loc_get + attr_get` (narrow slot — 1-byte). Operand:
     /// 1-byte slot + 2-byte name InternId.
     loc_get_attr,
+    /// Wide-intern form of `loc_get_attr` (1-byte slot + 4-byte InternId).
+    loc_get_attr_iw,
     /// Fused `loc_get_w + attr_get` (wide slot — 2-byte). Operand:
     /// 2-byte slot + 2-byte name InternId.
     loc_get_attr_w,
@@ -362,6 +366,8 @@ pub const OpCode = enum(u8) {
     /// Operand: 2-byte InternId of the formal name.
     /// Stack layout before: [args_attrset, literal_default].
     arg_or_lit,
+    /// Wide-intern form of `arg_or_lit` (4-byte InternId).
+    arg_or_lit_w,
     /// Recursive-set `__overrides`: after the rec object is built (on the
     /// stack) and its binding cells filled, apply the `__overrides` attrset.
     /// Force `built.__overrides` (must be a set, else error); for each entry
@@ -512,7 +518,9 @@ pub fn layout(op: OpCode) []const Operand {
 
         // Fused slot/upvalue + attribute.
         .up_get_attr => comptime &[_]Operand{ slot(.b2, .upvalue), .{ .intern = .b2 } },
+        .up_get_attr_w => comptime &[_]Operand{ slot(.b2, .upvalue), .{ .intern = .b4 } },
         .loc_get_attr => comptime &[_]Operand{ slot(.b1, .local), .{ .intern = .b2 } },
+        .loc_get_attr_iw => comptime &[_]Operand{ slot(.b1, .local), .{ .intern = .b4 } },
         .loc_get_attr_w => comptime &[_]Operand{ slot(.b2, .local), .{ .intern = .b2 } },
 
         // Attribute access.
@@ -524,6 +532,7 @@ pub fn layout(op: OpCode) []const Operand {
         .attr_get_path_or_w, .attr_get_path_dyn_or_w, .attr_has_path_w => comptime &[_]Operand{.{ .attr_path = .b4 }},
         .attr_get_path_mix_or, .attr_has_path_mix => comptime &[_]Operand{.mix},
         .arg_or_lit => comptime &[_]Operand{.{ .intern = .b2 }},
+        .arg_or_lit_w => comptime &[_]Operand{.{ .intern = .b4 }},
         .attr_bind => comptime &[_]Operand{.{ .bind = .b2 }},
         .attr_bind_w => comptime &[_]Operand{.{ .bind = .b4 }},
         .with_lookup => comptime &[_]Operand{ .{ .intern = .b2 }, cnt(.b1, "scopes") },

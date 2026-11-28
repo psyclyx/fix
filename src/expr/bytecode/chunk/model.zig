@@ -194,7 +194,7 @@ pub const TrivialBody = union(enum) {
 
 pub const AttrAccessShape = struct {
     upvalue_index: u16,
-    name: u16,
+    name: types.InternId,
 };
 
 pub const ClosureCaptures = struct {

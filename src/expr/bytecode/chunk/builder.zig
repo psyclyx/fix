@@ -295,6 +295,16 @@ pub fn classifyTrivialBody(code: []const u8, constants: []const Value, local_cou
                 .name = readU16Inline(code, 3),
             } };
         },
+        // `up_get_attr_w U N(4); ret; halt` — 1 + 2 + 4 + 1 + 1 = 9 bytes.
+        .up_get_attr_w => {
+            if (code.len != 9) return .none;
+            if (@as(OpCode, @enumFromInt(code[7])) != .ret) return .none;
+            if (@as(OpCode, @enumFromInt(code[8])) != .halt) return .none;
+            return .{ .attr_access = .{
+                .upvalue_index = readU16Inline(code, 1),
+                .name = readU32Inline(code, 3),
+            } };
+        },
         // `push_builtins; ret; halt` — 1 + 1 + 1 = 3 bytes.
         .push_builtins => {
             if (code.len != 3) return .none;

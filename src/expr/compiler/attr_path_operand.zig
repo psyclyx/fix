@@ -15,6 +15,7 @@ const Compiler = compiler_mod.Compiler;
 const Node = compiler_mod.Node;
 
 pub fn isWide(self: *Compiler, segments: []const Node.Atom) !bool {
+    if (self.emit_wide_ids) return true;
     var wide = false;
     for (segments) |segment| {
         if (try attr_names.intern(self, segment) > std.math.maxInt(u16)) wide = true;
