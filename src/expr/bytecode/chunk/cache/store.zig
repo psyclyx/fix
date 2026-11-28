@@ -38,11 +38,15 @@ pub const Store = struct {
     dir_handle: std.Io.Dir,
     home: ?[]u8,
     key_ctx: codec.KeyContext,
-    /// Serializes writer submission against the one-way close in `flush`.
-    /// Producers may finish serialization after a fast-exit flush; they see
-    /// `writer == null` and free their blob instead of touching a dead pool.
+    /// Serializes lazy writer startup and submission against the one-way close
+    /// in `flush`. Warm runs that never write a unit skip spawning the pool.
+    /// Producers finishing after a fast-exit flush see `closed == true` and
+    /// drop their work without touching a dead pool.
     writer_mu: SpinMutex = .{},
-    writer: ?*BlockingPool,
+    writer: ?*BlockingPool = null,
+    closed: bool = false,
+    staging_nonce: [16]u8,
+    staging_seq: std.atomic.Value(u64) = .init(0),
     pending_bytes: std.atomic.Value(usize) = .init(0),
     max_pending_bytes: usize,
 
@@ -59,13 +63,8 @@ pub const Store = struct {
         const home: ?[]u8 = if (options.home) |value| try options.allocator.dupe(u8, value) else null;
         errdefer if (home) |value| options.allocator.free(value);
 
-        const writer = try options.allocator.create(BlockingPool);
-        errdefer options.allocator.destroy(writer);
-        writer.* = BlockingPool.init(options.allocator, 1);
-        writer.start() catch |err| {
-            writer.deinit();
-            return err;
-        };
+        var random_nonce: [8]u8 = undefined;
+        std.Io.random(options.io, &random_nonce);
 
         return .{
             .allocator = options.allocator,
@@ -84,7 +83,7 @@ pub const Store = struct {
                 .chain_split = options.chain_split,
                 .home = home,
             },
-            .writer = writer,
+            .staging_nonce = std.fmt.bytesToHex(random_nonce, .lower),
             .max_pending_bytes = options.max_pending_bytes,
         };
     }
@@ -101,14 +100,14 @@ pub const Store = struct {
 
     pub fn flush(self: *Store) void {
         self.writer_mu.lock();
-        const writer = self.writer orelse {
-            self.writer_mu.unlock();
-            return;
-        };
+        self.closed = true;
+        const writer = self.writer;
         self.writer = null;
         self.writer_mu.unlock();
-        writer.deinit();
-        self.allocator.destroy(writer);
+        if (writer) |pool| {
+            pool.deinit();
+            self.allocator.destroy(pool);
+        }
         std.debug.assert(self.pending_bytes.load(.acquire) == 0);
     }
 
@@ -147,19 +146,60 @@ pub const Store = struct {
 
     /// Best-effort atomic replace (staging + rename), so concurrent
     /// evaluators never observe a torn manifest.
-    pub fn writeManifest(self: *const Store, name: []const u8, bytes: []const u8) void {
-        const path = std.fs.path.join(self.allocator, &.{ self.dir, name }) catch return;
-        defer self.allocator.free(path);
-        _ = publish(self.io, self.allocator, path, bytes);
+    pub fn writeManifest(self: *Store, name: []const u8, bytes: []const u8) void {
+        _ = self.publishRelative(name, bytes);
     }
 
-    fn claimPending(self: *Store, bytes: usize) bool {
+    /// Best-effort atomic publish of a compiled unit keyed by `key_value`,
+    /// using stack-formatted relative filenames on `dir_handle`.
+    pub fn publishKey(self: *Store, key_value: codec.Key, bytes: []const u8) bool {
+        var name_buf: [69]u8 = undefined;
+        const hex = std.fmt.bytesToHex(key_value, .lower);
+        @memcpy(name_buf[0..64], &hex);
+        @memcpy(name_buf[64..69], ".unit");
+        return self.publishRelative(&name_buf, bytes);
+    }
+
+    pub fn claimPending(self: *Store, bytes: usize) bool {
         if (bytes > self.max_pending_bytes) return false;
         var current = self.pending_bytes.load(.acquire);
         while (true) {
             if (current > self.max_pending_bytes - bytes) return false;
             current = self.pending_bytes.cmpxchgWeak(current, current + bytes, .acq_rel, .acquire) orelse return true;
         }
+    }
+
+    pub fn releasePending(self: *Store, bytes: usize) void {
+        _ = self.pending_bytes.fetchSub(bytes, .release);
+    }
+
+    /// Submit a background cache job to the lazily-started 4-thread writer pool.
+    /// Returns false if the store has already closed (flushed) or pool startup
+    /// failed; the caller must release any claimed pending bytes and free `job`.
+    pub fn submitWork(self: *Store, job: *BlockingPool.Job) bool {
+        self.writer_mu.lock();
+        if (self.closed) {
+            self.writer_mu.unlock();
+            return false;
+        }
+        const writer = self.writer orelse blk: {
+            const pool = self.allocator.create(BlockingPool) catch {
+                self.writer_mu.unlock();
+                return false;
+            };
+            pool.* = BlockingPool.init(self.allocator, 1);
+            pool.start() catch {
+                pool.deinit();
+                self.allocator.destroy(pool);
+                self.writer_mu.unlock();
+                return false;
+            };
+            self.writer = pool;
+            break :blk pool;
+        };
+        writer.submit(job);
+        self.writer_mu.unlock();
+        return true;
     }
 
     /// Best-effort bounded enqueue. Always consumes `bytes`: queued jobs own
@@ -170,36 +210,40 @@ pub const Store = struct {
             self.allocator.free(bytes);
             return false;
         }
-        const path = self.pathAlloc(self.allocator, key_value) catch {
-            _ = self.pending_bytes.fetchSub(bytes.len, .release);
-            self.allocator.free(bytes);
-            return false;
-        };
         const job = self.allocator.create(WriteJob) catch {
-            self.allocator.free(path);
-            _ = self.pending_bytes.fetchSub(bytes.len, .release);
+            self.releasePending(bytes.len);
             self.allocator.free(bytes);
             return false;
         };
         job.* = .{
             .job = .{ .run = WriteJob.run, .context = job },
             .store = self,
-            .path = path,
+            .key_value = key_value,
             .bytes = bytes,
             .writes = writes,
         };
-
-        self.writer_mu.lock();
-        const writer = self.writer orelse {
-            self.writer_mu.unlock();
+        if (!self.submitWork(&job.job)) {
             self.allocator.destroy(job);
-            self.allocator.free(path);
-            _ = self.pending_bytes.fetchSub(bytes.len, .release);
+            self.releasePending(bytes.len);
             self.allocator.free(bytes);
             return false;
+        }
+        return true;
+    }
+
+    fn publishRelative(self: *Store, final_name: []const u8, bytes: []const u8) bool {
+        var staging_buf: [160]u8 = undefined;
+        const seq = self.staging_seq.fetchAdd(1, .monotonic);
+        const staging = std.fmt.bufPrint(&staging_buf, "{s}.tmp-{s}-{x}", .{
+            final_name,
+            self.staging_nonce,
+            seq,
+        }) catch return false;
+        self.dir_handle.writeFile(self.io, .{ .sub_path = staging, .data = bytes }) catch return false;
+        self.dir_handle.rename(staging, self.dir_handle, final_name, self.io) catch {
+            self.dir_handle.deleteFile(self.io, staging) catch {};
+            return false;
         };
-        writer.submit(&job.job);
-        self.writer_mu.unlock();
         return true;
     }
 
@@ -241,7 +285,7 @@ pub const Store = struct {
 const WriteJob = struct {
     job: BlockingPool.Job,
     store: *Store,
-    path: []u8,
+    key_value: codec.Key,
     bytes: []u8,
     writes: *std.atomic.Value(u64),
 
@@ -250,27 +294,13 @@ const WriteJob = struct {
         const store = self.store;
         const byte_count = self.bytes.len;
         defer {
-            store.allocator.free(self.path);
             store.allocator.free(self.bytes);
             store.allocator.destroy(self);
-            _ = store.pending_bytes.fetchSub(byte_count, .release);
+            store.releasePending(byte_count);
         }
-        if (publish(store.io, store.allocator, self.path, self.bytes)) _ = self.writes.fetchAdd(1, .monotonic);
+        if (store.publishKey(self.key_value, self.bytes)) _ = self.writes.fetchAdd(1, .monotonic);
     }
 };
-
-fn publish(io: std.Io, allocator: std.mem.Allocator, path: []const u8, bytes: []const u8) bool {
-    var random: [8]u8 = undefined;
-    std.Io.random(io, &random);
-    const staging = std.fmt.allocPrint(allocator, "{s}.tmp-{s}", .{ path, std.fmt.bytesToHex(random, .lower) }) catch return false;
-    defer allocator.free(staging);
-    std.Io.Dir.cwd().writeFile(io, .{ .sub_path = staging, .data = bytes }) catch return false;
-    std.Io.Dir.renameAbsolute(staging, path, io) catch {
-        std.Io.Dir.deleteFileAbsolute(io, staging) catch {};
-        return false;
-    };
-    return true;
-}
 
 test "bounded background store transfers blob ownership and flushes publication" {
     const testing = std.testing;

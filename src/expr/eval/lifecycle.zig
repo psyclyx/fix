@@ -49,6 +49,9 @@ fn destroy(engine: anytype) void {
     engine.execution.scheduler.deinit();
     if (engine.execution.main_worker) |worker| worker.deinit();
     engine.execution.main_worker = null;
+    // Drain background chunk-cache serialization/writes BEFORE freeing heap,
+    // deferred_table, registry, and intern (which SerializeUnitJob reads).
+    engine.flushChunkCacheWrites();
     // The import registry is complete and stable now — persist this run's
     // import set so the next run can prefetch it (chunk-cache preload).
     engine.writeChunkCacheManifest();

@@ -1807,13 +1807,58 @@ pub const Engine = struct {
         return result.top;
     }
 
-    /// Serialize and publish a freshly-compiled unit (best-effort: a cache
-    /// write failure never fails the compile). Serialization is inline — it
-    /// reads live compiler/registry state — but the file IO goes to the
-    /// bounded background writer lane, so the demanding evaluation resumes
-    /// without waiting on disk or accumulating unbounded queued blobs. The `writes`
-    /// census counter is bumped by the lane, so it is only final after
-    /// `flushChunkCacheWrites`.
+    const SerializeUnitJob = struct {
+        job: @import("base").BlockingPool.Job,
+        engine: *Engine,
+        key: chunk_cache.Key,
+        source_path: []u8,
+        chunk_ids: []ChunkId,
+        deferred_ids: []u32,
+        budget_bytes: usize,
+
+        fn run(raw: *anyopaque) void {
+            const self: *SerializeUnitJob = @ptrCast(@alignCast(raw));
+            const engine = self.engine;
+            const store = &(engine.compilation.chunk_cache.?);
+            const budget = self.budget_bytes;
+            defer {
+                engine.allocator.free(self.source_path);
+                engine.allocator.free(self.chunk_ids);
+                engine.allocator.free(self.deferred_ids);
+                engine.allocator.destroy(self);
+                store.releasePending(budget);
+            }
+            const bytes = chunk_cache.serialize(
+                engine.allocator,
+                &engine.registry,
+                &engine.intern,
+                &engine.heap,
+                &engine.compilation.deferred_table,
+                .{
+                    .source_path = self.source_path,
+                    .chunk_ids = self.chunk_ids,
+                    .deferred_ids = self.deferred_ids,
+                },
+            ) catch {
+                _ = engine.compilation.cache_rejects.fetchAdd(1, .monotonic);
+                return;
+            };
+            defer engine.allocator.free(bytes);
+            if (store.publishKey(self.key, bytes)) {
+                _ = engine.compilation.cache_writes.fetchAdd(1, .monotonic);
+            } else {
+                _ = engine.compilation.cache_rejects.fetchAdd(1, .monotonic);
+            }
+        }
+    };
+
+    /// Schedule serialization and publication of a freshly-compiled unit on the
+    /// bounded background chunk-cache pool (best-effort: a cache write failure
+    /// never fails the compile). All read tables (`registry`, `intern`,
+    /// `deferred_table`, immortal chunk-constant `heap` slots) are append-only
+    /// `StableSegments` and outlive `flushChunkCacheWrites` in `lifecycle.destroy`,
+    /// so offloading serialization removes both encoding and disk IO from the
+    /// demanding fiber's cold-compile path.
     fn writeCachedUnit(
         self: *Engine,
         key: chunk_cache.Key,
@@ -1821,25 +1866,56 @@ pub const Engine = struct {
         source_path: []const u8,
         top: ChunkId,
     ) void {
-        const scratch = compiler.allocator;
-
-        var ids = scratch.alloc(ChunkId, compiler.unit_chunks.items.len + 1) catch return;
+        const store = &(self.compilation.chunk_cache orelse return);
+        const chunk_len = compiler.unit_chunks.items.len + 1;
+        const deferred_len = compiler.unit_deferred.items.len;
+        const budget = @max(@as(usize, 256), chunk_len * 64 + deferred_len * 48 + source_path.len);
+        if (!store.claimPending(budget)) {
+            _ = self.compilation.cache_rejects.fetchAdd(1, .monotonic);
+            return;
+        }
+        const ids = self.allocator.alloc(ChunkId, chunk_len) catch {
+            store.releasePending(budget);
+            return;
+        };
         @memcpy(ids[0..compiler.unit_chunks.items.len], compiler.unit_chunks.items);
         ids[compiler.unit_chunks.items.len] = top;
 
-        // Serialize directly into the allocation the background job will own;
-        // there is no scratch blob followed by a full duplicate.
-        const bytes = chunk_cache.serialize(self.allocator, &self.registry, &self.intern, &self.heap, &self.compilation.deferred_table, .{
-            .source_path = source_path,
-            .chunk_ids = ids,
-            .deferred_ids = compiler.unit_deferred.items,
-        }) catch {
-            _ = self.compilation.cache_rejects.fetchAdd(1, .monotonic);
+        const deferred_ids = self.allocator.dupe(u32, compiler.unit_deferred.items) catch {
+            self.allocator.free(ids);
+            store.releasePending(budget);
             return;
         };
-
-        if (!self.compilation.chunk_cache.?.enqueueOwned(key, bytes, &self.compilation.cache_writes))
+        const path_copy = self.allocator.dupe(u8, source_path) catch {
+            self.allocator.free(deferred_ids);
+            self.allocator.free(ids);
+            store.releasePending(budget);
+            return;
+        };
+        const job = self.allocator.create(SerializeUnitJob) catch {
+            self.allocator.free(path_copy);
+            self.allocator.free(deferred_ids);
+            self.allocator.free(ids);
+            store.releasePending(budget);
+            return;
+        };
+        job.* = .{
+            .job = .{ .run = SerializeUnitJob.run, .context = job },
+            .engine = self,
+            .key = key,
+            .source_path = path_copy,
+            .chunk_ids = ids,
+            .deferred_ids = deferred_ids,
+            .budget_bytes = budget,
+        };
+        if (!store.submitWork(&job.job)) {
+            self.allocator.destroy(job);
+            self.allocator.free(path_copy);
+            self.allocator.free(deferred_ids);
+            self.allocator.free(ids);
+            store.releasePending(budget);
             _ = self.compilation.cache_rejects.fetchAdd(1, .monotonic);
+        }
     }
 
     /// Where the heap image for `key_text` lives (null: no cache root).
