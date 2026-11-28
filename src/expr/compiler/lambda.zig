@@ -163,7 +163,13 @@ fn isCompactEagerArgBudget(source: []const u8, expr_in: *const Node, budget: *u8
         // Lambdas compile into their own child chunk and emit only a tiny
         // `closure`/`closure_cap` in the parent (smaller than `thunk_shell`).
         .integer, .float_val, .uri, .identifier, .lambda, .lambda_attrs => true,
-        .string, .path => blk: {
+        .string => blk: {
+            const atom = expr.data.atom;
+            const text = source[atom.offset .. atom.offset + atom.len];
+            if (std.mem.indexOf(u8, text, "${") == null) break :blk true;
+            break :blk isCompactInterpolatedString(text);
+        },
+        .path => blk: {
             const atom = expr.data.atom;
             const text = source[atom.offset .. atom.offset + atom.len];
             break :blk std.mem.indexOf(u8, text, "${") == null;
@@ -192,6 +198,51 @@ fn isCompactEagerArgBudget(source: []const u8, expr_in: *const Node, budget: *u8
         },
         else => false,
     };
+}
+
+/// True for a short double-quoted string with at most 4 tiny interpolations
+/// (identifiers, static attr paths, or simple 1-arg calls like `${toString i}`),
+/// safe to evaluate inline as a saturated strict-builtin argument without
+/// bloating caller chunks past `speculation_min_code_bytes`.
+fn isCompactInterpolatedString(text: []const u8) bool {
+    if (text.len < 2 or text.len > 128 or text[0] != '"' or text[text.len - 1] != '"') return false;
+    const inner = text[1 .. text.len - 1];
+    var i: usize = 0;
+    var interps: u8 = 0;
+    while (i < inner.len) {
+        if (inner[i] == '\\') {
+            if (i + 1 >= inner.len) return false;
+            i += 2;
+            continue;
+        }
+        if (inner[i] == '$' and i + 1 < inner.len and inner[i + 1] == '{') {
+            interps += 1;
+            if (interps > 4) return false;
+            const start = i + 2;
+            var j = start;
+            var tokens: u8 = 0;
+            var in_tok = false;
+            while (j < inner.len and inner[j] != '}') : (j += 1) {
+                const c = inner[j];
+                if (c == ' ') {
+                    in_tok = false;
+                } else if (std.ascii.isAlphanumeric(c) or c == '_' or c == '.' or c == '\'' or c == '-') {
+                    if (!in_tok) {
+                        tokens += 1;
+                        if (tokens > 2) return false;
+                        in_tok = true;
+                    }
+                } else {
+                    return false;
+                }
+            }
+            if (j >= inner.len or j == start or j - start > 32 or tokens == 0) return false;
+            i = j + 1;
+            continue;
+        }
+        i += 1;
+    }
+    return interps > 0;
 }
 
 /// Lower a saturated multi-arg call (`k >= 2`) to a known strict builtin by
@@ -486,10 +537,22 @@ pub fn compileLambda(self: *Compiler, node: *const Node) !void {
     var child = self.initChild(&child_builder);
     defer child.deinit();
 
+    // Which parameters does the body unconditionally force? A saturated call
+    // may then evaluate those argument positions eagerly instead of thunking
+    // them. `strictParamsMask` folds in a self-recursion fixpoint keyed off the
+    // lambda's own binding name (`self_name_id`), so a tail-recursive
+    // accumulator is seen as strict in its accumulator — evaluated eagerly
+    // rather than left to build a lazy `+`-thunk chain.
+    // Computed before compiling `body` so an uncurried (`n > 1`) chunk's
+    // `demand_prefix` knows its strict parameter slots are already in WHNF on
+    // entry (every `arity > 1` call site runs `forceStrictArgs` before `ip = 0`).
+    const strict_mask = try strictness.strictParamsMask(self.allocator, self.intern, self.source, body, param_ids[0..n], self_name_id, self);
+
     var pi: u16 = 0;
     while (pi < n) : (pi += 1) {
         _ = try scope.declareLocal(&child, params[pi], param_ids[pi]);
     }
+    if (n > 1) child.known_whnf_locals = strict_mask;
     compileTailExpression(&child, body) catch |err| {
         try diagnostics.absorbChildDiagnostics(self, &child);
         return err;
@@ -498,13 +561,6 @@ pub fn compileLambda(self: *Compiler, node: *const Node) !void {
     // Strict-param / forwarding analysis only applies to the single-param
     // (curried) shape — `finish` gates `strict_param` to `local_count == 1`
     // anyway, and an uncurried chunk's params are locals, not upvalues.
-    // Which parameters does the body unconditionally force? A saturated call
-    // may then evaluate those argument positions eagerly instead of thunking
-    // them. `strictParamsMask` folds in a self-recursion fixpoint keyed off the
-    // lambda's own binding name (`self_name_id`), so a tail-recursive
-    // accumulator is seen as strict in its accumulator — evaluated eagerly
-    // rather than left to build a lazy `+`-thunk chain.
-    const strict_mask = try strictness.strictParamsMask(self.allocator, self.intern, self.source, body, param_ids[0..n], self_name_id, self);
     if (n == 1) {
         child_builder.strict_param = if (child.slot_count == 1)
             (strict_mask & 1) != 0

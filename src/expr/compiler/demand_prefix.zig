@@ -11,6 +11,7 @@ const types = @import("runtime").types;
 const InternTable = @import("runtime").intern.InternTable;
 const compiler_mod = @import("context.zig");
 const builtin_strictness = @import("builtin_strictness.zig");
+const scope = @import("scope.zig");
 
 const Compiler = compiler_mod.Compiler;
 const Node = ast.Node;
@@ -311,6 +312,13 @@ const Context = struct {
         return self.isBaseConstant(text, name_id);
     }
 
+    fn isKnownWhnfOuterLocal(self: *const Context, name_id: InternId) bool {
+        const outer = self.outer orelse return false;
+        if (outer.known_whnf_locals == 0) return false;
+        const slot = scope.resolveLocalId(outer, name_id) orelse return false;
+        return slot < 8 and (outer.known_whnf_locals & (@as(u8, 1) << @as(u3, @intCast(slot)))) != 0;
+    }
+
     fn isBaseConstant(self: *Context, text: []const u8, name_id: InternId) bool {
         if (!std.mem.eql(u8, text, "true") and !std.mem.eql(u8, text, "false") and !std.mem.eql(u8, text, "null"))
             return false;
@@ -489,6 +497,7 @@ const Context = struct {
                     }
                 }
                 const index = self.findBinding(name_id) orelse {
+                    if (self.isKnownWhnfOuterLocal(name_id)) return true;
                     if (text) |t| return self.isBaseConstant(t, name_id);
                     return false;
                 };

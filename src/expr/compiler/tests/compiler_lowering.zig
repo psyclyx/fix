@@ -1391,3 +1391,57 @@ test "demand_prefix crosses nested lets and static attrsets; let_float inlines l
         ev.evaluate("let s = { k = s.k; }; in s.k"),
     );
 }
+
+test "known-WHNF strict lambda params propagate demand_prefix and compact interpolated builtin args lower eagerly" {
+    var ev = try Engine.init(testing.allocator, .{ .worker_count = 0 });
+    defer ev.deinit();
+
+    // Multi-arg strict lambda (`step = acc: i: let ... in acc + adj ...`):
+    // `acc` is forced before ip=0 by `forceStrictArgs`, so `demand_prefix`
+    // continues past `acc` into `adj` and eagerizes `half = i / 2` with zero thunks.
+    {
+        var d = try disassemble(
+            &ev,
+            "acc: i: let sq = i * i; half = i / 2; adj = if half * 2 == i then sq else sq - half; in acc + adj",
+        );
+        defer d.deinit(testing.allocator);
+        try testing.expect(!d.contains("thunk_st"));
+        try testing.expect(!d.contains("thunk "));
+    }
+    try testing.expectEqual(
+        @as(i64, 26),
+        (try ev.evaluate("(acc: i: let sq = i * i; half = i / 2; adj = if half * 2 == i then sq else sq - half; in acc + adj) 10 4")).asInt(),
+    );
+    try testing.expectEqual(
+        @as(i64, 33),
+        (try ev.evaluate("(acc: i: let sq = i * i; half = i / 2; adj = if half * 2 == i then sq else sq - half; in acc + adj) 10 5")).asInt(),
+    );
+    // Shadowing a strict outer param in an enclosing `let` must NOT inherit
+    // known-WHNF status — error order must still hit the shadowing binding first.
+    try testing.expectError(
+        error.NixThrow,
+        ev.evaluate("(a: b: let a = builtins.throw \"shadow\"; in let x = 1 / 0; in a + x) 1 2"),
+    );
+    // Non-strict param + unused failing binding stays completely lazy.
+    try testing.expectEqual(
+        @as(i64, 9),
+        (try ev.evaluate("(a: b: let x = 1 / 0; in a) 9 (builtins.throw \"unused\")")).asInt(),
+    );
+
+    // Compact interpolated string passed to a saturated strict builtin
+    // (`builtins.substring 0 64 "u${toString i}-${acc}"`) lowers eagerly
+    // without allocating a thunk.
+    {
+        var d = try disassemble(&ev, "acc: i: builtins.substring 0 64 \"u${toString i}-${acc}\"");
+        defer d.deinit(testing.allocator);
+        try testing.expect(!d.contains("thunk "));
+        try testing.expect(!d.contains("thunk_st"));
+        try testing.expect(d.contains("str_cat"));
+    }
+    try testing.expect((try ev.evaluate("((acc: i: builtins.substring 0 64 \"u${toString i}-${acc}\") \"seed\" 7) == \"u7-seed\"")).asBool());
+    // Negative start index must fail before evaluating the interpolated string.
+    try testing.expectError(
+        error.TypeError,
+        ev.evaluate("builtins.substring (-1) 64 \"u${builtins.throw \"late\"}\""),
+    );
+}

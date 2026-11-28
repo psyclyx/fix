@@ -214,6 +214,11 @@ pub const Compiler = struct {
     /// chunk-cache units never reject with `error.Unfit` when reloaded later
     /// past 65,535 chunks or interned strings.
     emit_wide_ids: bool = false,
+    /// Bitmask of local slots (bits 0..7) guaranteed to hold WHNF values on
+    /// entry to THIS chunk (`strict_params` of an uncurried `arity > 1` value
+    /// lambda, forced by `forceStrictArgs` before `ip = 0`). Never inherited by
+    /// child compilers.
+    known_whnf_locals: u8 = 0,
 
     pub fn init(
         driver: *const Driver,
