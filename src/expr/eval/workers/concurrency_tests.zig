@@ -3,6 +3,8 @@
 const std = @import("std");
 const scheduler_mod = @import("scheduler.zig");
 const gc_barrier = @import("scheduler/gc_barrier.zig");
+const ChunkRegistry = @import("../../bytecode.zig").chunk.ChunkRegistry;
+const force_speculate = @import("../../vm/force_speculate.zig");
 
 const Scheduler = scheduler_mod.Scheduler;
 const ReadyNode = scheduler_mod.ReadyNode;
@@ -317,4 +319,82 @@ test "concurrency: Tier-2 wide demand expands past spec_helper_cap" {
 
     ctx.hold.store(false, .release);
     try waitFor(&ctx.done, 7);
+}
+
+test "concurrency: adaptive ChunkSlot transitions and spec_probes are race-free under contention" {
+    var sched = try Scheduler.init(std.testing.allocator, 8);
+    defer sched.deinit();
+    sched.configure(.{ .spec_adaptive = true });
+
+    const slot_count = 16;
+    var slots: [slot_count]ChunkRegistry.ChunkSlot = undefined;
+    for (&slots, 0..) |*slot, i| {
+        const substantial = (i & 1) == 0;
+        slot.* = .{
+            .ptr = undefined,
+            .trivial = .none,
+            .body_is_substantial = substantial,
+            .spec_band_small = !substantial,
+            .strict_param = false,
+            .strict_via_upvalue = null,
+        };
+    }
+
+    var start: std.atomic.Value(u32) = .init(0);
+    const thread_count = 8;
+    var threads: [thread_count]std.Thread = undefined;
+
+    const Actor = struct {
+        fn run(s: *Scheduler, all: *[slot_count]ChunkRegistry.ChunkSlot, tid: usize, gate: *std.atomic.Value(u32)) void {
+            while (gate.load(.acquire) == 0) std.atomic.spinLoopHint();
+            var iter: u32 = 0;
+            while (iter < 500) : (iter += 1) {
+                const slot_idx = (tid + iter) % slot_count;
+                const thunk_id: u32 = @intCast(tid * 1024 + iter);
+                const slot = &all[slot_idx];
+                if (slot_idx < 4) {
+                    // Pure cold substantial slots (trials only, never hit).
+                    force_speculate.recordProbationTrialOnSlot(slot);
+                } else if (slot_idx < 8) {
+                    // Contended probe-table + hot/cold substantial slots.
+                    s.recordSpecProbe(thunk_id, @intCast(slot_idx));
+                    force_speculate.recordProbationTrialOnSlot(slot);
+                    if (s.takeSpecProbe(thunk_id)) |cid| {
+                        force_speculate.recordDemandHitOnSlot(&all[cid]);
+                    }
+                } else if (slot_idx < 12) {
+                    // Small heavy slots promoting and racing hits vs trials.
+                    force_speculate.recordSmallHeavyDemandOnSlot(slot);
+                    force_speculate.recordProbationTrialOnSlot(slot);
+                    if ((iter & 3) == 0) force_speculate.recordDemandHitOnSlot(slot);
+                } else {
+                    // Small slots hitting budget bail -> must lock cold+vetoed.
+                    force_speculate.recordSmallHeavyDemandOnSlot(slot);
+                    force_speculate.recordBudgetBailOnSlot(slot);
+                }
+            }
+        }
+    };
+
+    for (&threads, 0..) |*t, i| t.* = try std.Thread.spawn(.{}, Actor.run, .{ &sched, &slots, i, &start });
+    start.store(1, .release);
+    for (threads) |t| t.join();
+
+    // Pure cold substantial slots must have latched cold.
+    for (slots[0..4]) |*slot| {
+        if (slot.body_is_substantial) try std.testing.expect(force_speculate.isSlotCold(slot));
+    }
+    // Budget-bailed small slots must be permanently cold + vetoed.
+    for (slots[12..16]) |*slot| {
+        if (!slot.body_is_substantial) {
+            const st: ChunkRegistry.AdaptiveSpecState = @bitCast(slot.spec_adaptive.load(.acquire));
+            try std.testing.expectEqual(ChunkRegistry.AdaptiveSpecMode.cold, st.mode);
+            try std.testing.expect(st.vetoed);
+        }
+    }
+
+    // Quiescent GC clear must wipe all residual probe entries.
+    sched.recordSpecProbe(12345, 7);
+    sched.clearSpecProbesQuiescent();
+    try std.testing.expectEqual(@as(?u32, null), sched.takeSpecProbe(12345));
 }

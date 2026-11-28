@@ -15,6 +15,9 @@ pub const Config = struct {
     readdir_prefetch_min: u32 = 0,
     spec_band_budget: u64 = 512,
     spec_novel: bool = false,
+    spec_adaptive: bool = false,
+    spec_adaptive_demote: bool = false,
+    spec_adaptive_promote: bool = true,
     spec_helper_cap: u8 = 255,
     trace_flows: bool = false,
 };

@@ -58,6 +58,18 @@ pub const Runtime = struct {
         return self.scheduler.config.spec_novel;
     }
 
+    pub inline fn adaptiveSpeculationEnabled(self: Runtime) bool {
+        return self.scheduler.config.spec_adaptive and !self.scheduler.config.disable_speculation;
+    }
+
+    pub inline fn adaptivePromotionEnabled(self: Runtime) bool {
+        return self.scheduler.config.spec_adaptive_promote;
+    }
+
+    pub inline fn adaptiveDemotionEnabled(self: Runtime) bool {
+        return self.scheduler.config.spec_adaptive_demote;
+    }
+
     pub inline fn rescueSpeculationEnabled(self: Runtime) bool {
         return self.scheduler.config.spec_rescue;
     }
@@ -68,6 +80,10 @@ pub const Runtime = struct {
 
     pub inline fn backgroundSuppressed(self: Runtime) bool {
         return self.scheduler.backgroundSuppressed();
+    }
+
+    pub inline fn noFanout(self: Runtime) bool {
+        return self.scheduler.noFanout();
     }
 
     pub inline fn readDirPrefetchMin(self: Runtime) u32 {
@@ -151,6 +167,26 @@ pub const Runtime = struct {
 
     pub inline fn noteSpeculativeBail(self: Runtime, worker_id: u8) void {
         self.scheduler.noteSpecBail(worker_id);
+    }
+
+    pub inline fn noteAdaptiveSkipped(self: Runtime, worker_id: u8) void {
+        self.scheduler.noteAdaptiveSkipped(worker_id);
+    }
+
+    pub inline fn noteAdaptivePromoted(self: Runtime, worker_id: u8) void {
+        self.scheduler.noteAdaptivePromoted(worker_id);
+    }
+
+    pub inline fn noteAdaptiveHit(self: Runtime, worker_id: u8) void {
+        self.scheduler.noteAdaptiveHit(worker_id);
+    }
+
+    pub inline fn recordSpecProbe(self: Runtime, thunk_id: types.ObjectId, chunk_id: types.ChunkId) void {
+        self.scheduler.recordSpecProbe(thunk_id, chunk_id);
+    }
+
+    pub inline fn takeSpecProbe(self: Runtime, thunk_id: types.ObjectId) ?types.ChunkId {
+        return self.scheduler.takeSpecProbe(thunk_id);
     }
 
     pub inline fn promoteFiber(self: Runtime, fiber_id: u32) void {

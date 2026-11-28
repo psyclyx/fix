@@ -293,7 +293,11 @@ pub inline fn forceValueImpl(self: *VM, value: Value, demand: bool) anyerror!Val
                     if (raw_state & future_mod.flag_demanded == 0) prof_census.disc.resolved_ahead += 1;
                 }
             }
-            if (raw_state & future_mod.flag_demanded == 0) markDemandedDispatch(self, thunk);
+            if (raw_state & future_mod.flag_demanded == 0) {
+                markDemandedDispatch(self, thunk);
+                if (!self.solo and self.workers.adaptiveSpeculationEnabled())
+                    speculate.noteDemandedResolved(self, value.asObjectId());
+            }
         }
         const r = thunk.payload.result;
         // A resolved thunk should hold WHNF, but a tail `call`/functor/builtin
@@ -346,7 +350,11 @@ fn derefForwarder(self: *VM, start: Value, demand: bool) anyerror!Value {
         if (self.incremental) |inc| if (inc.isSuspect(r.asObjectId())) return forceValueImpl(self, r, demand);
         incObserve(self, r.asObjectId());
         if (raw & future_mod.flag_has_effects != 0) try observeEffectGroup(self, self.heap.effect_groups.of(r.asObjectId()), demand and !self.speculation.active);
-        if (demand and (raw & future_mod.flag_demanded == 0)) markDemandedDispatch(self, t);
+        if (demand and (raw & future_mod.flag_demanded == 0)) {
+            markDemandedDispatch(self, t);
+            if (!self.solo and self.workers.adaptiveSpeculationEnabled())
+                speculate.noteDemandedResolved(self, r.asObjectId());
+        }
         r = t.payload.result;
     }
     return r;
@@ -835,7 +843,11 @@ pub fn forceThunkImpl(self: *VM, thunk_val: Value, demand: bool) anyerror!Value 
                     incObserve(self, thunk_id);
                 }
                 if (thunk.hasEffects()) try observeEffectGroup(self, self.heap.effect_groups.of(thunk_id), real_demand);
-                if (real_demand) markDemandedDispatch(self, thunk);
+                if (real_demand) {
+                    const was_undemanded = !self.solo and self.workers.adaptiveSpeculationEnabled() and !thunk.isDemanded();
+                    markDemandedDispatch(self, thunk);
+                    if (was_undemanded) speculate.noteDemandedResolved(self, thunk_id);
+                }
                 return if (v.isThunk()) try derefForwarder(self, v, real_demand) else v;
             },
             .blackhole => {
@@ -895,11 +907,24 @@ fn forceClaimedThunkAs(comptime tracked: bool, self: *VM, thunk: *Thunk, thunk_i
     defer if (comptime prof.enabled) prof.ageForceEnd(age_t);
 
     try enforceSpeculationBudget(self, thunk, thunk_id);
+    // Adaptive speculation feedback (`FIX_ADAPTIVE_SPEC`): extract the
+    // effective chunk id while `thunk.payload.target` is exclusively owned and
+    // still live (resolution overwrites the union arm with `.result`).
+    const adaptive_on = !self.solo and self.workers.adaptiveSpeculationEnabled();
+    const adaptive_chunk: ?ChunkId = if (adaptive_on)
+        speculate.effectiveChunkId(self, thunk)
+    else
+        null;
+    const adaptive_is_root = self.frames_len == 0;
     // The cross-thunk result memo would hand this thunk another thunk's value
     // without its footprint; incremental evaluation always runs the body.
     const memo_key = if (!tracked) claimedMemoKey(self, thunk) else null;
     if (memo_key) |key|
-        if (reuseMemoizedThunk(self, thunk, thunk_id, key, real_demand)) |value| return value;
+        if (reuseMemoizedThunk(self, thunk, thunk_id, key, real_demand, adaptive_chunk, adaptive_is_root)) |value| return value;
+    const adaptive_track_work = adaptive_chunk != null and real_demand and
+        self.workers.adaptivePromotionEnabled() and !self.policy.allow_rec_set_overrides;
+    const adaptive_start_wid: u8 = if (adaptive_track_work) self.workerId() else 0;
+    const adaptive_created_before: u64 = if (adaptive_track_work) self.heap.currentLocal().thunks_created else 0;
 
     // Duplicate-resolve census (full-laziness payoff probe): key this
     // evaluation by chunk + ALL upvalue bits BEFORE the body runs (the
@@ -962,10 +987,12 @@ fn forceClaimedThunkAs(comptime tracked: bool, self: *VM, thunk: *Thunk, thunk_i
             thunk_id,
             effect_checkpoint,
             vm_trace.stackOverflow(self),
+            null,
+            false,
         );
     // Inlined as it was before the claimed body gained a tracked twin.
     const result = @call(.always_inline, evalThunkTarget, .{ self, &thunk.payload.target, thunk.targetKind() }) catch |err|
-        return finishClaimedThunkFailure(self, inc_frame, thunk, thunk_id, effect_checkpoint, err);
+        return finishClaimedThunkFailure(self, inc_frame, thunk, thunk_id, effect_checkpoint, err, adaptive_chunk, adaptive_is_root);
 
     // A tail call may leave a forwarding thunk. Force through it before
     // publishing. The outer thunk still contains its evaluation target, so the
@@ -975,7 +1002,7 @@ fn forceClaimedThunkAs(comptime tracked: bool, self: *VM, thunk: *Thunk, thunk_i
     rootKeep(self, result);
     const whnf = if (result.isThunk())
         derefForwarder(self, result, real_demand) catch |err|
-            return finishClaimedThunkFailure(self, inc_frame, thunk, thunk_id, effect_checkpoint, err)
+            return finishClaimedThunkFailure(self, inc_frame, thunk, thunk_id, effect_checkpoint, err, adaptive_chunk, adaptive_is_root)
     else
         result;
     rootKeep(self, whnf);
@@ -1000,6 +1027,18 @@ fn forceClaimedThunkAs(comptime tracked: bool, self: *VM, thunk: *Thunk, thunk_i
             trace_log.forceExit(self.vm_trace, self.workerId(), thunk_id, false);
             return whnf;
         },
+    }
+    if (adaptive_chunk) |cid| {
+        if (!real_demand) {
+            if (adaptive_is_root and self.speculation.claim_budget == vm_mod.no_spec_budget)
+                speculate.noteSpecResolved(self, thunk_id, cid);
+        } else {
+            const created_delta: u64 = if (adaptive_track_work and self.workerId() == adaptive_start_wid)
+                self.heap.currentLocal().thunks_created -| adaptive_created_before
+            else
+                0;
+            speculate.noteDemandClaimed(self, cid, created_delta);
+        }
     }
     resolveDispatch(self, thunk, whnf, real_demand);
     self.heap.gcRecordEdge(thunk_id, whnf);
@@ -1033,7 +1072,19 @@ fn finishClaimedThunkFailure(
     thunk_id: types.ObjectId,
     effect_checkpoint: usize,
     err: anyerror,
+    adaptive_chunk: ?ChunkId,
+    adaptive_is_root: bool,
 ) anyerror {
+    if (err == error.SpeculativeBail and self.speculation.active and adaptive_is_root) {
+        if (adaptive_chunk) |cid| {
+            if (!self.workers.backgroundSuppressed() and
+                self.speculation.create_left == 0 and
+                self.speculation.claim_budget == vm_mod.no_spec_budget)
+            {
+                speculate.noteSpecBudgetBail(self, cid);
+            }
+        }
+    }
     if (self.speculation.active and !isTransientThunkError(err)) {
         attachSpeculativeEffects(self, thunk, thunk_id, effect_checkpoint) catch |effect_err| {
             self.executionContext().clearFailure();
@@ -1088,6 +1139,8 @@ fn reuseMemoizedThunk(
     thunk_id: types.ObjectId,
     key: MemoKey,
     demand: bool,
+    adaptive_chunk: ?ChunkId,
+    adaptive_is_root: bool,
 ) ?Value {
     const slot = &thread_caches.getForToken(self.allocator, self.heap.token).thunk_memo[key.idx];
     if (comptime prof.enabled) {
@@ -1099,6 +1152,14 @@ fn reuseMemoizedThunk(
 
     if (comptime prof.enabled) {
         if (self.workerId() == 0) prof_census.memo_hits += 1;
+    }
+    if (adaptive_chunk) |cid| {
+        if (!demand) {
+            if (adaptive_is_root and self.speculation.claim_budget == vm_mod.no_spec_budget)
+                speculate.noteSpecResolved(self, thunk_id, cid);
+        } else {
+            speculate.noteDemandClaimed(self, cid, 0);
+        }
     }
     resolveDispatch(self, thunk, slot.value, demand);
     self.heap.gcRecordEdge(thunk_id, slot.value);

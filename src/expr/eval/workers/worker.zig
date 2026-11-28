@@ -49,6 +49,7 @@ const VM = vm_mod.VM;
 const exec_context = @import("context.zig");
 const ExecutionContext = exec_context.ExecutionContext;
 const vm_force = @import("../../vm/force.zig");
+const vm_force_speculate = @import("../../vm/force_speculate.zig");
 const sweep_diag = @import("sweep_diag.zig");
 const vm_errors = @import("../../vm/errors.zig");
 const fiber_mod = @import("base").fiber;
@@ -1145,24 +1146,32 @@ fn censusScanTask(f: *WorkerFiber, task: Task, live: *u64, total: *u64, busy: *b
     }
 }
 
-/// Untrusted-band admission for the creation budget: true when this
-/// speculative task's root thunk is an unresolved BYTECODE thunk whose
-/// chunk sits below the trusted size (`ChunkSlot.spec_band_small`).
+/// Pre-claim inspection of a non-urgent speculative `force_thunk` root:
+/// decides whether to drop the task before claiming (stale target or already
+/// latched `.cold` under `FIX_ADAPTIVE_SPEC`) and whether to arm the
+/// untrusted-band creation budget (`ChunkSlot.spec_band_small`).
+///
 /// Racy-benign union read, same pattern as `force.sweepMemberAdmissible`:
-/// the thunk may resolve concurrently; a torn read at worst arms (or
-/// skips) a budget on a task whose force takes the resolved fast path
-/// anyway. `registry.slot` is bounds-guarded, so a stale chunk id cannot
-/// fault.
-fn specRootBandSmall(f: *WorkerFiber, thunk_id: types.ObjectId) bool {
+/// the thunk may resolve concurrently; `targetLeadingRacy` avoids safe-build
+/// active-arm traps and `registry.slot` bounds-guards stale chunk ids.
+const SpecRootDecision = enum { run_unbudgeted, run_budgeted, skip_stale, skip_cold };
+
+fn classifySpecRoot(f: *WorkerFiber, thunk_id: types.ObjectId, adaptive: bool) SpecRootDecision {
     const th = f.vm.heap.getThunkAssumeValid(thunk_id);
-    if (@intFromEnum(th.future.stateField(.monotonic)) != @intFromEnum(future_mod.FutureState.unresolved)) return false;
-    if (th.targetKind() != .bytecode) return false;
-    // Racy union read (see `Thunk.targetLeadingRacy`): a peer may resolve the
-    // thunk between the state load above and here, flipping the payload to
-    // `.result`. Reinterpret the raw storage so safe builds don't panic on the
-    // torn arm; a stale chunk id is bounds-guarded by `registry.slot`.
-    const slot = f.vm.registry.slot(th.targetLeadingRacy(types.ChunkId)) orelse return false;
-    return slot.spec_band_small;
+    if (@intFromEnum(th.future.stateField(.monotonic)) != @intFromEnum(future_mod.FutureState.unresolved)) {
+        return if (adaptive) .skip_stale else .run_unbudgeted;
+    }
+    if (th.targetKind() != .bytecode) return .run_unbudgeted;
+    const cid = th.targetLeadingRacy(types.ChunkId);
+    const slot = f.vm.registry.slot(cid) orelse return .run_unbudgeted;
+    if (adaptive and f.current_lane == .spec and
+        cid != f.vm.registry.well_known.genlist_apply and
+        cid != f.vm.registry.well_known.mapattrs_apply and
+        vm_force_speculate.isSlotCold(slot))
+    {
+        return .skip_cold;
+    }
+    return if (slot.spec_band_small) .run_budgeted else .run_unbudgeted;
 }
 
 /// Run one scheduled task's body (the entry's dispatch switch, factored
@@ -1203,12 +1212,23 @@ fn runForceThunkTask(f: *WorkerFiber, thunk_id: types.ObjectId) void {
     const roots = vm_force.rootsBegin(&f.vm);
     defer vm_force.rootsEnd(&f.vm, roots);
     vm_force.rootKeep(&f.vm, Value.thunk(thunk_id));
-    // Limit cascades rooted at small speculative chunks. Urgent tasks and
-    // larger roots remain unbounded.
+    // Limit cascades rooted at small speculative chunks, and (under
+    // `FIX_ADAPTIVE_SPEC`) drop queued bursts whose chunk already latched cold.
+    // Urgent tasks and larger roots remain unbounded.
     if (f.current_lane != .urgent) {
-        const budget = f.worker.scheduler.config.spec_band_budget;
-        if (budget != 0 and specRootBandSmall(f, thunk_id))
-            vm_force.specCreateArm(&f.vm, budget);
+        const adaptive = f.worker.scheduler.config.spec_adaptive;
+        switch (classifySpecRoot(f, thunk_id, adaptive)) {
+            .skip_cold => {
+                f.worker.scheduler.noteAdaptiveSkipped(worker_id_mod.currentId());
+                return;
+            },
+            .skip_stale => return,
+            .run_budgeted => {
+                const budget = f.worker.scheduler.config.spec_band_budget;
+                if (budget != 0) vm_force.specCreateArm(&f.vm, budget);
+            },
+            .run_unbudgeted => {},
+        }
     }
     defer {
         f.vm.speculation.create_left = vm_mod.no_spec_budget;

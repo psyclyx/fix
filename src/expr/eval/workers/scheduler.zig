@@ -320,11 +320,25 @@ pub const Scheduler = struct {
         evicts: u64 = 0,
         novel_ok: u64 = 0,
         spec_bails: u64 = 0,
+        spec_adaptive_skipped: u64 = 0,
+        spec_adaptive_promoted: u64 = 0,
+        spec_adaptive_hits: u64 = 0,
 
         comptime {
             std.debug.assert(@sizeOf(Counters) % std.atomic.cache_line == 0);
         }
     };
+
+    /// Direct-mapped probation probe table size (`thunk_id -> chunk_id`) for
+    /// `FIX_ADAPTIVE_SPEC`. Lazily allocated (64 KiB) only when adaptive
+    /// speculation is active; cleared at STW GC exit so recycled ObjectIds
+    /// never stale-match.
+    pub const spec_probe_count: usize = 8192;
+
+    inline fn specProbeIndex(thunk_id: types.ObjectId) usize {
+        const h: u32 = thunk_id *% 0x9E37_79B9;
+        return @intCast(h >> (32 - @ctz(@as(u32, spec_probe_count))));
+    }
 
     /// Record a speculative task abandoned at its root via
     /// `error.SpeculativeBail` (budget exhausted / demanded result already
@@ -332,6 +346,18 @@ pub const Scheduler = struct {
     /// path (once per bailed TASK, not per unwound thunk).
     pub fn noteSpecBail(self: *Scheduler, id: u8) void {
         self.bump(id, "spec_bails");
+    }
+
+    pub inline fn noteAdaptiveSkipped(self: *Scheduler, id: u8) void {
+        self.bump(id, "spec_adaptive_skipped");
+    }
+
+    pub inline fn noteAdaptivePromoted(self: *Scheduler, id: u8) void {
+        self.bump(id, "spec_adaptive_promoted");
+    }
+
+    pub inline fn noteAdaptiveHit(self: *Scheduler, id: u8) void {
+        self.bump(id, "spec_adaptive_hits");
     }
 
     /// Bump one field of worker `id`'s own counter slot. `field` is the
@@ -368,6 +394,13 @@ pub const Scheduler = struct {
         /// `error.SpeculativeBail` (create/claim budget exhausted, or the
         /// demanded result arrived mid-task).
         spec_bails: u64 = 0,
+        /// Creation-time or pre-claim speculative tasks skipped because their
+        /// chunk latched cold under `FIX_ADAPTIVE_SPEC`.
+        spec_adaptive_skipped: u64 = 0,
+        /// Small-chunk speculative submissions promoted under `FIX_ADAPTIVE_SPEC`.
+        spec_adaptive_promoted: u64 = 0,
+        /// Real demand hits matched against probation speculative resolutions.
+        spec_adaptive_hits: u64 = 0,
         /// Deepest VM value-stack sp seen across all workers, in Values.
         /// Multiply by `@sizeOf(Value)` (= 8) for a byte count.
         max_vm_sp: u64,
@@ -522,6 +555,10 @@ pub const Scheduler = struct {
     /// Policy resolved once before workers start. Runtime queue and barrier
     /// state remains in dedicated fields below.
     config: Config = .{},
+    /// Lazily allocated `[spec_probe_count]std.atomic.Value(u64)` table mapping
+    /// probation-resolved `thunk_id -> chunk_id` when `config.spec_adaptive` is
+    /// enabled. Null (zero memory) when disabled.
+    spec_probes: std.atomic.Value(?[*]std.atomic.Value(u64)) = .init(null),
     /// Remaining child-listing budget (`FIX_READDIR_PREFETCH_MAX`);
     /// decremented per SUBMITTED child range so a pathological readDir
     /// fan-out can't flood the queues. Atomic — any worker's readDir
@@ -751,6 +788,9 @@ pub const Scheduler = struct {
             c.evicts += w.evicts;
             c.novel_ok += w.novel_ok;
             c.spec_bails += w.spec_bails;
+            c.spec_adaptive_skipped += w.spec_adaptive_skipped;
+            c.spec_adaptive_promoted += w.spec_adaptive_promoted;
+            c.spec_adaptive_hits += w.spec_adaptive_hits;
         }
         return .{
             .speculative_submitted = c.spec_ok,
@@ -764,6 +804,9 @@ pub const Scheduler = struct {
             .evicts = c.evicts,
             .novel_ok = c.novel_ok,
             .spec_bails = c.spec_bails,
+            .spec_adaptive_skipped = c.spec_adaptive_skipped,
+            .spec_adaptive_promoted = c.spec_adaptive_promoted,
+            .spec_adaptive_hits = c.spec_adaptive_hits,
             .max_vm_sp = self.metrics.max_vm_sp.load(.monotonic),
             .idle_ns = self.metrics.idle_ns.load(.monotonic),
             .busy_ns = self.metrics.busy_ns.load(.monotonic),
@@ -810,6 +853,10 @@ pub const Scheduler = struct {
         // pointers. Helper barriers normally drain the count, but a
         // single-worker scheduler has no helper to cross one.
         self.awaitExternalJobs();
+        if (self.spec_probes.swap(null, .acq_rel)) |ptr| {
+            const table: []std.atomic.Value(u64) = ptr[0..spec_probe_count];
+            self.allocator.free(table);
+        }
         if (self.resources.fiber_rescue.len != 0) self.allocator.free(self.resources.fiber_rescue);
         self.allocator.free(self.resources.wake_words);
         for (self.resources.urgent_queues) |*q| q.deinit(self.allocator);
@@ -924,6 +971,11 @@ pub const Scheduler = struct {
         self.controls.spawn_mu.lock();
         defer self.controls.spawn_mu.unlock();
         if (self.controls.started.load(.acquire) or self.controls.shutdown_flag.load(.acquire)) return;
+        if (self.config.spec_adaptive and self.spec_probes.load(.monotonic) == null) {
+            const table = try self.allocator.alloc(std.atomic.Value(u64), spec_probe_count);
+            @memset(std.mem.sliceAsBytes(table), 0);
+            self.spec_probes.store(table.ptr, .release);
+        }
         self.controls.helper_fn = Trampoline.run;
         self.controls.helper_ctx = @ptrCast(ctx);
         self.controls.started_once.store(true, .release);
@@ -1000,6 +1052,47 @@ pub const Scheduler = struct {
 
     pub inline fn bumpSweeps(self: *Scheduler, id: u8) void {
         self.bump(id, "sweeps");
+    }
+
+    noinline fn ensureSpecProbesSlow(self: *Scheduler) ?[*]std.atomic.Value(u64) {
+        self.controls.spawn_mu.lock();
+        defer self.controls.spawn_mu.unlock();
+        if (self.spec_probes.load(.acquire)) |existing| return existing;
+        const table = self.allocator.alloc(std.atomic.Value(u64), spec_probe_count) catch return null;
+        @memset(std.mem.sliceAsBytes(table), 0);
+        self.spec_probes.store(table.ptr, .release);
+        return table.ptr;
+    }
+
+    /// Record a probation speculative resolution (`thunk_id -> chunk_id`) BEFORE
+    /// `thunk.resolveDemanded(..., false)` publishes `.resolved` with release
+    /// semantics. The thunk's release-acquire pair orders this `.monotonic` store
+    /// before any demander's `takeSpecProbe` load on the resolved thunk.
+    pub fn recordSpecProbe(self: *Scheduler, thunk_id: types.ObjectId, chunk_id: types.ChunkId) void {
+        const ptr = self.spec_probes.load(.acquire) orelse self.ensureSpecProbesSlow() orelse return;
+        const packed_entry: u64 = (@as(u64, chunk_id) << 32) | @as(u64, thunk_id +% 1);
+        ptr[specProbeIndex(thunk_id)].store(packed_entry, .monotonic);
+    }
+
+    /// Consume a probation probe entry if `thunk_id` matches. Misses execute a
+    /// single `.monotonic` load with zero writes (cache line stays Shared); hits
+    /// atomically clear the slot to prevent duplicate credit across concurrent
+    /// demanders or recycled ObjectIds.
+    pub inline fn takeSpecProbe(self: *Scheduler, thunk_id: types.ObjectId) ?types.ChunkId {
+        const ptr = self.spec_probes.load(.acquire) orelse return null;
+        const slot = &ptr[specProbeIndex(thunk_id)];
+        const entry = slot.load(.monotonic);
+        if (@as(u32, @truncate(entry)) != (thunk_id +% 1)) return null;
+        if (slot.cmpxchgStrong(entry, 0, .monotonic, .monotonic) != null) return null;
+        return @intCast(entry >> 32);
+    }
+
+    /// STW-only: clear probation probes before releasing parked mutators so
+    /// ObjectIds swept and reused after GC cannot match pre-GC chunks.
+    pub fn clearSpecProbesQuiescent(self: *Scheduler) void {
+        if (self.spec_probes.load(.acquire)) |ptr| {
+            @memset(std.mem.sliceAsBytes(ptr[0..spec_probe_count]), 0);
+        }
     }
 
     /// Enable/configure readDir-children prefetch. Set once before helpers
@@ -1696,6 +1789,7 @@ pub const Scheduler = struct {
     /// parked (or about to re-park with a stale flag) when the next
     /// collection begins.
     pub fn gcEndCollection(self: *Scheduler, collector_id: u8) void {
+        self.clearSpecProbesQuiescent();
         self.gc_barrier.endCount(collector_id, self.activeWorkerCount());
     }
 

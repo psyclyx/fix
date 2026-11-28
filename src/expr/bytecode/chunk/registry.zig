@@ -48,6 +48,39 @@ pub const WellKnownChunks = struct {
 ///   - `get(id)` is lock-free.
 ///   - `register(chunk)` serializes on the underlying segments' writer mutex.
 pub const ChunkRegistry = struct {
+    /// Runtime-only adaptive speculation mode (`FIX_ADAPTIVE_SPEC`).
+    pub const AdaptiveSpecMode = enum(u2) {
+        /// Follow static `body_is_substantial`: substantial chunks speculate in
+        /// probation; small chunks stay lazy while counting heavy demand claims.
+        initial = 0,
+        /// Actively speculating in probation (either a promoted small chunk or
+        /// a cold substantial chunk taking its single recovery retry).
+        probation = 1,
+        /// Confirmed useful: speculate without further feedback writes.
+        hot = 2,
+        /// Latched cold: suppress speculation without further creation writes.
+        cold = 3,
+    };
+
+    /// Compact 16-bit atomic adaptive state carried in `ChunkSlot`'s trailing
+    /// padding (zero size growth on `ChunkSlot`).
+    pub const AdaptiveSpecState = packed struct(u16) {
+        mode: AdaptiveSpecMode = .initial,
+        /// Permanently suppressed (hit budget bail or failed recovery retry).
+        vetoed: bool = false,
+        /// Probation trials completed, or heavy demand claims on a small chunk.
+        trials: u6 = 0,
+        /// Real demand hits on speculatively-resolved thunks.
+        hits: u6 = 0,
+        /// True once a cold substantial chunk has used its one recovery retry.
+        recovered: bool = false,
+
+        comptime {
+            std.debug.assert(@sizeOf(AdaptiveSpecState) == 2);
+            std.debug.assert(@as(u16, @bitCast(AdaptiveSpecState{})) == 0);
+        }
+    };
+
     /// Dense per-chunk slot: the Chunk pointer plus scheduling metadata used
     /// without dereferencing the chunk. Code and constant consumers use `ptr`.
     pub const ChunkSlot = struct {
@@ -75,6 +108,14 @@ pub const ChunkRegistry = struct {
         /// ahead of the repeat-instance churn; later instances of the same
         /// chunk are the bulk speculation stream.
         spec_submitted: std.atomic.Value(u8) = .init(0),
+        /// Runtime-only adaptive demand feedback state (`FIX_ADAPTIVE_SPEC`).
+        /// Packed `AdaptiveSpecState` in existing trailing padding so
+        /// `ChunkSlot` remains 40 bytes.
+        spec_adaptive: std.atomic.Value(u16) = .init(0),
+
+        comptime {
+            std.debug.assert(@sizeOf(ChunkSlot) == 40);
+        }
     };
 
     const Store = segments.StableSegments(ChunkSlot, .{ .first_segment_size = 64 }, @import("runtime").mem_tag.vma);
@@ -1234,19 +1275,22 @@ pub const ChunkRegistry = struct {
         return self.chunks.get(local_id);
     }
 
+    /// Mutable dense-slot accessor for runtime-only atomic scheduling fields
+    /// (`spec_submitted`, `spec_adaptive`).
+    pub fn slotMut(self: *ChunkRegistry, id: ChunkId) ?*ChunkSlot {
+        if (id < self.image_chunk_count) return self.getImageSlotMut(id);
+        const local_id = id - self.image_chunk_count;
+        if (local_id >= self.chunks.count()) return null;
+        return self.chunks.getMut(local_id);
+    }
+
     /// Novelty test-and-set (`FIX_SPEC_NOVEL`): returns true exactly once
     /// per chunk — for the first caller ever to submit a creation-time
     /// speculation of this chunk. Test-before-swap keeps already-submitted
     /// `ChunkSlot` lines in shared MESI state across workers instead of
     /// bouncing the line with an unconditional `xchg` on every thunk creation.
     pub fn markSpecSubmitted(self: *ChunkRegistry, id: ChunkId) bool {
-        const slot_ptr = if (id < self.image_chunk_count)
-            self.getImageSlotMut(id)
-        else blk: {
-            const local_id = id - self.image_chunk_count;
-            if (local_id >= self.chunks.count()) return false;
-            break :blk self.chunks.getMut(local_id);
-        };
+        const slot_ptr = self.slotMut(id) orelse return false;
         if (slot_ptr.spec_submitted.load(.monotonic) != 0) return false;
         return slot_ptr.spec_submitted.swap(1, .monotonic) == 0;
     }

@@ -112,7 +112,5 @@ pub const NameIndex = struct {
 /// (lists) and `mapAttrs` (attrsets).
 pub fn isSpeculatableUserFunc(self: *VM, func: Value) bool {
     if (!func.isNixClosure()) return false;
-    const closure = @import("../closures.zig").closureRef(self, func) catch return false;
-    const slot = self.registry.slot(closure.chunk_id) orelse return false;
-    return slot.body_is_substantial;
+    return @import("../force_speculate.zig").isSpeculatableClosureChunk(self, func);
 }

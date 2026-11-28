@@ -126,6 +126,17 @@ pub fn resolve(
     // Bound thunk creation by speculative tasks rooted at small chunks.
     if (envInt(u64, env, "FIX_SPEC_BAND_BUDGET")) |value| config.spec_band_budget = value;
 
+    // Adaptive demand-feedback speculation (Ennals & Peyton Jones ICFP 2003):
+    // demotes cold substantial chunks whose speculative evaluations go
+    // undemanded or stale, and promotes recurring heavy small chunks under
+    // `spec_band_budget`. Default off until A/B qualified; `FIX_ADAPTIVE_SPEC=1`
+    // enables when helpers are available (`FIX_ADAPTIVE_SPEC_PROMOTE=0`
+    // isolates demotion-only ablation).
+    if (envValue(env, "FIX_ADAPTIVE_SPEC") != null)
+        config.spec_adaptive = worker_count > 1 and envEnabled(env, "FIX_ADAPTIVE_SPEC", false);
+    config.spec_adaptive_demote = envEnabled(env, "FIX_ADAPTIVE_SPEC_DEMOTE", false);
+    config.spec_adaptive_promote = envEnabled(env, "FIX_ADAPTIVE_SPEC_PROMOTE", true);
+
     resolveSibling(&config, env, worker_count);
 
     return .{
@@ -164,4 +175,28 @@ test "policy resolution is isolated per Engine environment" {
     try testing.expect(second.let_float_enabled);
     try testing.expect(!second.let_float_report);
     try testing.expectEqual(@as(u32, 8192), second.prefetch.import_budget);
+}
+
+test "FIX_ADAPTIVE_SPEC defaults off and requires helper workers" {
+    const testing = std.testing;
+    const default_policy = resolve(.{}, null, 8);
+    try testing.expect(!default_policy.scheduler.spec_adaptive);
+    try testing.expect(default_policy.scheduler.spec_adaptive_promote);
+
+    var env = EnvMap.init(testing.allocator);
+    defer env.deinit();
+    try env.put("FIX_ADAPTIVE_SPEC", "1");
+    try env.put("FIX_ADAPTIVE_SPEC_PROMOTE", "0");
+
+    const parallel = resolve(.{}, &env, 4);
+    try testing.expect(parallel.scheduler.spec_adaptive);
+    try testing.expect(!parallel.scheduler.spec_adaptive_promote);
+
+    // Solo mode never enables adaptive speculation even when requested.
+    const solo = resolve(.{}, &env, 1);
+    try testing.expect(!solo.scheduler.spec_adaptive);
+
+    try env.put("FIX_ADAPTIVE_SPEC", "0");
+    const disabled = resolve(.{}, &env, 4);
+    try testing.expect(!disabled.scheduler.spec_adaptive);
 }

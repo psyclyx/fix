@@ -26,6 +26,7 @@ const errors = @import("errors.zig");
 const stack = @import("stack.zig");
 const trace = @import("trace.zig");
 const force = @import("force.zig");
+const force_speculate = @import("force_speculate.zig");
 const trace_log = @import("trace_log.zig");
 const prof = @import("../probe.zig").prof;
 const prof_census = @import("../probe.zig").prof_census;
@@ -173,7 +174,7 @@ pub fn makeBytecodeThunkFromCaptures(self: *VM, chunk_id: ChunkId, descriptors: 
 
     const id = try captureBytecodeThunk(self, chunk_id, descriptors, frame);
     recordBytecodeThunkCreate(self, id, frame, chunk_id);
-    if (!self.solo and slot.body_is_substantial) {
+    if (!self.solo and force_speculate.shouldSpeculateBytecodeSlot(self, slot)) {
         // Priority inheritance (`FIX_RESCUE`): a rescued fiber is computing a
         // thunk a demand fiber blocks on — route its sub-work to the URGENT
         // lane so idle workers help clear the critical subtree instead of it
