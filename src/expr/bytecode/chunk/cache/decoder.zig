@@ -7,6 +7,7 @@ const AttrEntry = runtime.heap.AttrEntry;
 const AttrPosEntry = runtime.heap.AttrPosEntry;
 const rt_int = runtime.int;
 
+const encoding = @import("../../encoding.zig");
 const name_tree = @import("../../name_tree.zig");
 const NameId = name_tree.NameId;
 const root_name_id = name_tree.root_name_id;
@@ -37,11 +38,9 @@ fn mapStr(idx: u32, strtab: []const types.InternId, debug: bool) Error!types.Int
     return strtab[idx];
 }
 
-fn mapName(biased: u32, name_table: []const NameId, debug: bool) Error!NameId {
-    if (biased == 0) return root_name_id;
-    const idx = biased - 1;
-    if (idx >= name_table.len) return corruptAt(@src(), debug);
-    return name_table[idx];
+fn validateName(biased: u32, name_node_count: u32, debug: bool) Error!NameId {
+    if (biased > name_node_count) return corruptAt(@src(), debug);
+    return biased;
 }
 
 fn readBoolByte(r: *Reader) Error!bool {
@@ -129,10 +128,10 @@ fn decodeChunk(
     deps: LoadDeps,
     unit_alloc: std.mem.Allocator,
     strtab: []const types.InternId,
-    name_table: []const NameId,
+    name_node_count: u32,
     scratch: std.mem.Allocator,
 ) Error!LoadedChunk {
-    const name_id = try mapName(try r.u32_(), name_table, r.debug);
+    const name_id = try validateName(try r.u32_(), name_node_count, r.debug);
 
     const local_count = try r.u16_();
     const arity = try r.u16_();
@@ -263,7 +262,7 @@ const CommitContext = struct {
                 if (meta.has_narrow_chunk_id) try validator.checkNarrowChunkIds(chunk.code, chunk_ids[0..i]);
             }
         }
-        try self.deps.deferred.registerBatch(self.deferred_entries, self.deferred_ids);
+        if (self.deferred_entries.len > 0) try self.deps.deferred.registerBatch(self.deferred_entries, self.deferred_ids);
         for (self.chunks, self.code_meta, 0..) |*chunk, meta, i| {
             if (meta.has_chunk_or_deferred) {
                 validator.remapChunkAndDeferredIds(@constCast(chunk.code), chunk_ids[0..i], self.deferred_ids);
@@ -306,18 +305,22 @@ pub fn load(bytes: []const u8, deps: LoadDeps) Error!LoadResult {
         slot.* = deps.intern.intern(s) catch |e| return wrapErr(e);
     }
 
-    const name_table = scratch.alloc(NameId, name_node_count) catch return error.OutOfMemory;
-    for (name_table, 0..) |*slot, i| {
-        const parent_biased = try r.u32_();
-        const seg_stridx = try r.u32_();
-        const synthetic = try readBoolByte(&r);
+    const name_bytes_len = std.math.mul(usize, name_node_count, 9) catch return r.corrupt(@src());
+    const name_raw = try r.bytesN(name_bytes_len);
+    const name_nodes = scratch.alloc(name_tree.NameTree.Node, name_node_count) catch return error.OutOfMemory;
+    for (name_nodes, 0..) |*slot, i| {
+        const off = i * 9;
+        const parent_biased = encoding.readU32(name_raw, off);
+        const seg_stridx = encoding.readU32(name_raw, off + 4);
+        const syn_byte = name_raw[off + 8];
+        if (syn_byte > 1) return r.corrupt(@src());
+        if (parent_biased > i) return r.corrupt(@src()); // parent must precede child (0 or 1..=i)
         const seg_id = try mapStr(seg_stridx, strtab, r.debug);
-        const parent: NameId = if (parent_biased == 0) root_name_id else blk: {
-            const pidx = parent_biased - 1;
-            if (pidx >= i) return r.corrupt(@src()); // parent must precede child
-            break :blk name_table[pidx];
+        slot.* = .{
+            .parent = parent_biased,
+            .segment = seg_id,
+            .synthetic = syn_byte != 0,
         };
-        slot.* = deps.registry.childName(parent, seg_id, synthetic) catch |e| return wrapErr(e);
     }
 
     const scopes = scratch.alloc([]const Capture, scope_count) catch return error.OutOfMemory;
@@ -339,34 +342,36 @@ pub fn load(bytes: []const u8, deps: LoadDeps) Error!LoadResult {
         scope.* = deps.deferred.adoptScope(caps) catch |e| return wrapErr(e);
     }
 
-    const base_path = deps.deferred.internPath(deps.base_path) catch |e| return wrapErr(e);
-    const source_path = deps.deferred.internPath(deps.source_path) catch |e| return wrapErr(e);
     const deferred_entries = scratch.alloc(deferred_table.Entry, deferred_count) catch return error.OutOfMemory;
-    for (deferred_entries) |*entry| {
-        const offset = try r.u32_();
-        const span_len = try r.u32_();
-        const span_end = std.math.add(u32, offset, span_len) catch return r.corrupt(@src());
-        if (@as(usize, span_end) > deps.source.len) return r.corrupt(@src());
-        const name_biased = try r.u32_();
-        const with_count = try r.u16_();
-        const scope_ordinal = try r.u32_();
-        if (scope_ordinal >= scope_count) return r.corrupt(@src());
-        if (with_count > scopes[scope_ordinal].len) return r.corrupt(@src());
+    if (deferred_count > 0) {
+        const base_path = deps.deferred.internPath(deps.base_path) catch |e| return wrapErr(e);
+        const source_path = deps.deferred.internPath(deps.source_path) catch |e| return wrapErr(e);
+        for (deferred_entries) |*entry| {
+            const offset = try r.u32_();
+            const span_len = try r.u32_();
+            const span_end = std.math.add(u32, offset, span_len) catch return r.corrupt(@src());
+            if (@as(usize, span_end) > deps.source.len) return r.corrupt(@src());
+            const name_biased = try r.u32_();
+            const with_count = try r.u16_();
+            const scope_ordinal = try r.u32_();
+            if (scope_ordinal >= scope_count) return r.corrupt(@src());
+            if (with_count > scopes[scope_ordinal].len) return r.corrupt(@src());
 
-        const node = deps.ast_arena.createNode(.elided, .{ .atom = .{ .offset = offset, .len = span_len } }) catch return error.OutOfMemory;
-        const name_id = try mapName(name_biased, name_table, r.debug);
+            const node = deps.ast_arena.createNode(.elided, .{ .atom = .{ .offset = offset, .len = span_len } }) catch return error.OutOfMemory;
+            const name_id = try validateName(name_biased, name_node_count, r.debug);
 
-        entry.* = .{
-            .node = node,
-            .scope = scopes[scope_ordinal],
-            .with_count = with_count,
-            .source = deps.source,
-            .base_path = base_path,
-            .source_path = source_path,
-            .source_file_id = null,
-            .policy = deps.policy,
-            .name_id = name_id,
-        };
+            entry.* = .{
+                .node = node,
+                .scope = scopes[scope_ordinal],
+                .with_count = with_count,
+                .source = deps.source,
+                .base_path = base_path,
+                .source_path = source_path,
+                .source_file_id = null,
+                .policy = deps.policy,
+                .name_id = name_id,
+            };
+        }
     }
 
     var unit_arena = arena_mod.ArenaAllocator.init(deps.allocator);
@@ -378,7 +383,7 @@ pub fn load(bytes: []const u8, deps: LoadDeps) Error!LoadResult {
     const names = scratch.alloc(NameId, chunk_count) catch return error.OutOfMemory;
     const chunks = unit_alloc.alloc(Chunk, chunk_count) catch return error.OutOfMemory;
     for (names, chunks) |*name, *chunk| {
-        const item = try decodeChunk(&r, deps, unit_alloc, strtab, name_table, scratch);
+        const item = try decodeChunk(&r, deps, unit_alloc, strtab, name_node_count, scratch);
         name.* = item.name;
         chunk.* = item.chunk;
     }
@@ -399,6 +404,16 @@ pub fn load(bytes: []const u8, deps: LoadDeps) Error!LoadResult {
             deps.debug,
         );
         if (meta.has_narrow_chunk_id) any_narrow_chunk_id = true;
+    }
+
+    if (name_node_count > 0) {
+        const first_name_idx = deps.registry.registerNameBatch(name_nodes) catch |e| return wrapErr(e);
+        for (names) |*name| {
+            if (name.* != root_name_id) name.* += first_name_idx;
+        }
+        for (deferred_entries) |*entry| {
+            if (entry.name_id != root_name_id) entry.name_id += first_name_idx;
+        }
     }
 
     const new_deferred_ids = scratch.alloc(u32, deferred_count) catch return error.OutOfMemory;

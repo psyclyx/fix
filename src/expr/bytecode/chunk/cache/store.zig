@@ -32,6 +32,10 @@ pub const Store = struct {
     root: []u8,
     generation: []u8,
     dir: []u8,
+    /// Open directory handle for `dir`, so warm `readAlloc` / `readManifestAlloc`
+    /// lookups issue relative `openat` against a stack-formatted filename with
+    /// zero per-lookup path heap allocation or parent-directory walk.
+    dir_handle: std.Io.Dir,
     home: ?[]u8,
     key_ctx: codec.KeyContext,
     /// Serializes writer submission against the one-way close in `flush`.
@@ -50,6 +54,8 @@ pub const Store = struct {
         const dir = try std.fs.path.join(options.allocator, &.{ root, generation });
         errdefer options.allocator.free(dir);
         try std.Io.Dir.cwd().createDirPath(options.io, dir);
+        var dir_handle = try std.Io.Dir.cwd().openDir(options.io, dir, .{});
+        errdefer dir_handle.close(options.io);
         const home: ?[]u8 = if (options.home) |value| try options.allocator.dupe(u8, value) else null;
         errdefer if (home) |value| options.allocator.free(value);
 
@@ -67,6 +73,7 @@ pub const Store = struct {
             .root = root,
             .generation = generation,
             .dir = dir,
+            .dir_handle = dir_handle,
             .home = home,
             .key_ctx = .{
                 .policy_fp = options.policy_fp,
@@ -84,6 +91,7 @@ pub const Store = struct {
 
     pub fn deinit(self: *Store) void {
         self.flush();
+        self.dir_handle.close(self.io);
         self.allocator.free(self.root);
         self.allocator.free(self.generation);
         self.allocator.free(self.dir);
@@ -113,9 +121,11 @@ pub const Store = struct {
     }
 
     pub fn readAlloc(self: *const Store, allocator: std.mem.Allocator, key_value: codec.Key, limit: std.Io.Limit) ![]u8 {
-        const path = try self.pathAlloc(allocator, key_value);
-        defer allocator.free(path);
-        return std.Io.Dir.cwd().readFileAlloc(self.io, path, allocator, limit);
+        var name_buf: [69]u8 = undefined;
+        const hex = std.fmt.bytesToHex(key_value, .lower);
+        @memcpy(name_buf[0..64], &hex);
+        @memcpy(name_buf[64..69], ".unit");
+        return self.dir_handle.readFileAlloc(self.io, &name_buf, allocator, limit);
     }
 
     /// An import manifest: the absolute source paths one entry expression's
@@ -132,9 +142,7 @@ pub const Store = struct {
     }
 
     pub fn readManifestAlloc(self: *const Store, allocator: std.mem.Allocator, name: []const u8, limit: std.Io.Limit) ![]u8 {
-        const path = try std.fs.path.join(allocator, &.{ self.dir, name });
-        defer allocator.free(path);
-        return std.Io.Dir.cwd().readFileAlloc(self.io, path, allocator, limit);
+        return self.dir_handle.readFileAlloc(self.io, name, allocator, limit);
     }
 
     /// Best-effort atomic replace (staging + rename), so concurrent

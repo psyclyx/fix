@@ -479,6 +479,52 @@ pub const ChunkRegistry = struct {
         return self.name_tree.child(self.allocator, parent, segment, synthetic);
     }
 
+    /// Append a topologically ordered batch of unit-local name-tree nodes in
+    /// one `write_mu` acquisition. Each input node's `parent` is unit-local
+    /// biased (`0` = root, else `1 + parent_ordinal`). Returns the 0-based
+    /// `first_idx` in `name_tree.nodes`; a non-zero unit-local biased id `b`
+    /// maps to global `NameId` `first_idx + b`.
+    pub fn registerNameBatch(
+        self: *ChunkRegistry,
+        nodes: []const name_tree_mod.NameTree.Node,
+    ) !u32 {
+        if (nodes.len == 0) return 0;
+        const BatchNames = struct {
+            store: *name_tree_mod.NameTree.Store,
+            nodes: []const name_tree_mod.NameTree.Node,
+
+            fn run(raw: *anyopaque, first_id: u32, len: u32) anyerror!void {
+                const ctx: *@This() = @ptrCast(@alignCast(raw));
+                std.debug.assert(len == ctx.nodes.len);
+                var done: u32 = 0;
+                while (done < len) {
+                    const loc = name_tree_mod.NameTree.Store.locationOf(first_id + done);
+                    const seg_cap = name_tree_mod.NameTree.Store.segmentCap(loc.segment);
+                    const take = @min(len - done, seg_cap - loc.offset);
+                    const dst = ctx.store.sliceMut(.{ .segment = loc.segment, .offset = loc.offset, .len = take });
+                    for (dst, ctx.nodes[done .. done + take]) |*out, in| {
+                        out.* = .{
+                            .parent = if (in.parent == name_tree_mod.root_name_id)
+                                name_tree_mod.root_name_id
+                            else
+                                first_id + in.parent,
+                            .segment = in.segment,
+                            .synthetic = in.synthetic,
+                        };
+                    }
+                    done += take;
+                }
+            }
+        };
+        var batch: BatchNames = .{ .store = &self.name_tree.nodes, .nodes = nodes };
+        return self.name_tree.nodes.appendDenseInitialized(
+            self.allocator,
+            @intCast(nodes.len),
+            &batch,
+            BatchNames.run,
+        );
+    }
+
     /// The source file recorded for `id`, if any.
     pub fn fileOf(self: *const ChunkRegistry, id: ChunkId) ?types.InternId {
         if (!self.capture_names) return null;
@@ -1212,17 +1258,25 @@ pub const ChunkRegistry = struct {
                 defer self.registry.sidecar_mu.unlock();
                 try self.registry.owned_arenas.append(self.registry.allocator, self.unit_arena);
             }
-            for (self.chunks, self.names, 0..) |*chunk, name, i| {
-                self.registry.chunks.getMut(first_id + @as(u32, @intCast(i))).* = .{
-                    .ptr = chunk,
-                    .name = name,
-                    .trivial = chunk.scheduling.trivial,
-                    .body_is_substantial = chunk.scheduling.body_is_substantial,
-                    .spec_band_small = chunk.scheduling.spec_band_small,
-                    .strict_param = chunk.scheduling.strict_param,
-                    .arena_owned = true,
-                    .strict_via_upvalue = chunk.scheduling.strict_via_upvalue,
-                };
+            var done: u32 = 0;
+            while (done < len) {
+                const loc = Store.locationOf(first_id + done);
+                const seg_cap = Store.segmentCap(loc.segment);
+                const take = @min(len - done, seg_cap - loc.offset);
+                const dst = self.registry.chunks.sliceMut(.{ .segment = loc.segment, .offset = loc.offset, .len = take });
+                for (dst, self.chunks[done .. done + take], self.names[done .. done + take]) |*slot_out, *chunk, name| {
+                    slot_out.* = .{
+                        .ptr = chunk,
+                        .name = name,
+                        .trivial = chunk.scheduling.trivial,
+                        .body_is_substantial = chunk.scheduling.body_is_substantial,
+                        .spec_band_small = chunk.scheduling.spec_band_small,
+                        .strict_param = chunk.scheduling.strict_param,
+                        .arena_owned = true,
+                        .strict_via_upvalue = chunk.scheduling.strict_via_upvalue,
+                    };
+                }
+                done += take;
             }
         }
     };
