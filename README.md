@@ -273,12 +273,15 @@ Every evaluator runs in its best default configuration, one row each.
 `fix (warm)` and `fix (cold)` are fix at its automatic worker count with the
 persistent compile cache warm (populated by a warmup run) or cold (the cache
 directory is wiped before every timed run) — the cache is a real speedup, so
-it is shown explicitly rather than baked invisibly into one number. `nix` and
-`lix` are the pinned CppNix and Lix; `detsys` is
-[Determinate Nix](https://github.com/DeterminateSystems/nix-src) with
-`--eval-cores 0` (all cores). The realworld suite also runs `all-configs`:
-every configuration passed on a single command line, where a parallel
-evaluator can overlap independent evaluations. Every harness run
+it is shown explicitly rather than baked invisibly into one number.
+`iets (warm)` and `iets (cold)` are [iets](https://github.com/numtide/iets)
+with its full-result tracing cache disabled (`--no-tracing-cache`) and its
+compiled-file IR cache warm or cold. `nix` and `lix` are the pinned CppNix and
+Lix; `detsys` is [Determinate Nix](https://github.com/DeterminateSystems/nix-src)
+with `--eval-cores 0` (all cores). The realworld suite also runs `all-configs`:
+every configuration passed on a single command line, where a parallel evaluator
+can overlap independent evaluations (`iets` is omitted from `all-configs`
+because `iets eval` accepts one file per invocation). Every harness run
 (`./bench/run`) writes a `provenance.md` next to the results recording the
 date, hardware, run settings, tool versions, pins, and measured commit —
 reproduce and compare against your own hardware rather than trusting these

@@ -23,6 +23,8 @@
   detsys ? (builtins.getFlake (builtins.unsafeDiscardStringContext (toString sources.determinate-nix)))
     .packages.${pkgs.stdenv.hostPlatform.system}.nix-cli,
   lix ? pkgs.lix,
+  iets ? (builtins.getFlake (builtins.unsafeDiscardStringContext (toString sources.iets)))
+    .packages.${pkgs.stdenv.hostPlatform.system}.default,
 }: let
   inherit (lib) optional optionals;
 
@@ -54,6 +56,24 @@
       ]
     );
 
+  # iets ships two caches: a tracing cache (full eval-result memoization, which
+  # would short-circuit repeated benchmark runs) and an IR cache (compiled-file
+  # cache, directly comparable to fix's compile cache). Disable the tracing
+  # cache in both lanes and expose the IR cache explicitly as warm vs cold.
+  ietsTools = json:
+    optionals (iets != null) (
+      let
+        base = "${iets}/bin/iets eval --impure --strict${
+          if json
+          then " --json"
+          else ""
+        } --no-tracing-cache";
+      in [
+        "iets (warm)|iets|${base} --cache-dir @IETS_CACHE_WARM@"
+        "iets (cold)|iets|${base} --cache-dir @IETS_CACHE_COLD@"
+      ]
+    );
+
   detsysTools = {json ? false}:
     optionals (detsys != null) [
       (
@@ -65,6 +85,7 @@
 
   scalarTools =
     fixTools false
+    ++ ietsTools false
     ++ optional (nix != null) "nix|nix|${nix}/bin/nix-instantiate --eval --strict"
     ++ optional (lix != null) "lix|lix|${lix}/bin/nix-instantiate --eval --strict"
     ++ detsysTools {};
@@ -77,6 +98,7 @@
   # is the path on which Determinate performs parallel deep forcing.
   jsonTools =
     fixTools true
+    ++ ietsTools true
     ++ optional (nix != null) "nix|nix|${nix}/bin/nix eval --json --file"
     ++ optional (lix != null) "lix|lix|${lix}/bin/nix eval --json --file"
     ++ detsysTools {json = true;};
@@ -171,12 +193,14 @@ in
         TOOLS=RULE,...      select evaluator rows: group, exact name, or /Bash ERE/;
                             prefix a rule with - to exclude it. If every rule
                             is negative, all tools start included.
-                            Default rows: fix (warm), fix (cold), nix, lix,
-                            detsys — every tool in its best configuration; the
-                            fix rows make the compile cache explicit (cold is
-                            wiped before every timed run).
-                            Groups: fix, detsys
-                            Examples: TOOLS=fix,lix
+                            Default rows: fix (warm), fix (cold), iets (warm),
+                            iets (cold), nix, lix, detsys — every tool in its
+                            best default configuration; the fix and iets rows
+                            make the compile/IR cache explicit (cold is wiped
+                            before every timed run; iets disables its tracing
+                            cache).
+                            Groups: fix, iets, detsys
+                            Examples: TOOLS=fix,iets,lix
                                       TOOLS='fix (warm)',detsys
                                       TOOLS=-lix
         WORKLOADS=a,b,c     include only these workload names
@@ -234,7 +258,10 @@ in
       trap 'rm -rf -- "$cache_scratch"' EXIT
       warm_cache_dir="$cache_scratch/warm"
       cold_cache_dir="$cache_scratch/cold"
+      iets_warm_cache_dir="$cache_scratch/iets-warm"
+      iets_cold_cache_dir="$cache_scratch/iets-cold"
       cold_prepare="${prepareCold} $reclaim_flag $hugetlb_min_available $cold_cache_dir"
+      iets_cold_prepare="${prepareCold} $reclaim_flag $hugetlb_min_available $iets_cold_cache_dir"
 
       pinned_nix_path=${lib.escapeShellArg "nixpkgs=${nixpkgs}:home-manager=${homeManager}"}
       export NIX_PATH="''${BENCH_NIX_PATH:-$pinned_nix_path}"
@@ -261,6 +288,7 @@ in
         echo "- kernel: $(uname -srm)"
         echo "- runs: $runs measured, $warmup warmup, memory reclaim: $reclaim_memory"
         echo "- fix: ${strippedName fix}"
+        ${lib.optionalString (iets != null) ''echo "- iets: ${strippedName iets}"''}
         ${lib.optionalString (nix != null) ''echo "- nix: ${strippedName nix}"''}
         ${lib.optionalString (lix != null) ''echo "- lix: ${strippedName lix}"''}
         ${lib.optionalString (detsys != null) ''echo "- detsys: ${strippedName detsys}"''}
@@ -414,11 +442,20 @@ in
             tool_fields="''${tool#*|}"
             group="''${tool_fields%%|*}"
             tool_selected "$label" "$group" || continue
+            # iets eval accepts a single positional file (passing multiple
+            # silently evaluates only the last), so skip it on multi-file lanes.
+            if [[ "$group" == "iets" && "$#" -gt 1 ]]; then
+              continue
+            fi
             cmd="''${tool_fields#*|} $*"
             cmd="''${cmd//@CACHE_WARM@/$warm_cache_dir}"
+            cmd="''${cmd//@IETS_CACHE_WARM@/$iets_warm_cache_dir}"
             if [[ "$cmd" == *@CACHE_COLD@* ]]; then
               cmd="''${cmd//@CACHE_COLD@/$cold_cache_dir}"
               prepare_flags+=(--prepare "$cold_prepare")
+            elif [[ "$cmd" == *@IETS_CACHE_COLD@* ]]; then
+              cmd="''${cmd//@IETS_CACHE_COLD@/$iets_cold_cache_dir}"
+              prepare_flags+=(--prepare "$iets_cold_prepare")
             else
               prepare_flags+=(--prepare "$base_prepare")
             fi
@@ -426,11 +463,15 @@ in
           done
 
           if [[ "''${#args[@]}" -eq 0 ]]; then
+            if [[ "$#" -gt 1 ]]; then
+              echo "skipping $name (no selected tool supports multi-file evaluation)"
+              return
+            fi
             echo "no tools selected for $suite" >&2
             exit 2
           fi
 
-          hyperfine --shell=none --warmup "$warmup" --runs "$runs" --sort command \
+          hyperfine --shell=none --warmup "$warmup" --runs "$runs" \
             "''${prepare_flags[@]}" \
             --export-json "$suite_out/$name.json" \
             --export-markdown "$suite_out/$name.md" \

@@ -42,6 +42,8 @@ THEMES = {
         "series": {
             "fix (warm)": "#534AB7",
             "fix (cold)": "#8577DC",
+            "iets (warm)": "#2c7a6b",
+            "iets (cold)": "#68ad9f",
             "nix": "#3a5f80",
             "lix": "#d3a3c8",
             "detsys": "#8a6a38",
@@ -57,6 +59,8 @@ THEMES = {
         "series": {
             "fix (warm)": "#8577DC",
             "fix (cold)": "#ab9ff0",
+            "iets (warm)": "#4ca696",
+            "iets (cold)": "#84c7ba",
             "nix": "#5d87ad",
             "lix": "#c795bb",
             "detsys": "#a1854f",
@@ -67,7 +71,7 @@ THEMES = {
 
 # Fixed row order — identity by position across every panel. Unknown tool
 # names (explicit TOOLS selections) append after, in first-seen order.
-TOOL_ORDER = ["fix (warm)", "fix (cold)", "nix", "lix", "detsys"]
+TOOL_ORDER = ["fix (warm)", "fix (cold)", "iets (warm)", "iets (cold)", "nix", "lix", "detsys"]
 
 SUITE_BLURBS = {
     "torture": "synthetic evaluator hot paths",
@@ -96,15 +100,27 @@ def load_result(path: Path) -> dict:
     payload = json.loads(path.read_text())
     rows = []
     for result in payload["results"]:
-        stddev = result.get("stddev")
-        rows.append(
-            {
-                "name": result["command"],
-                "mean": float(result["mean"]),
-                "stddev": 0.0 if stddev is None else float(stddev),
-                "runs": len(result.get("times", [])),
-            }
-        )
+        if "summary" in result and "time_wall_clock" in result["summary"]:
+            wall = result["summary"]["time_wall_clock"]
+            stddev = wall.get("stddev")
+            rows.append(
+                {
+                    "name": result.get("name") or result["command"],
+                    "mean": float(wall["mean"]),
+                    "stddev": 0.0 if stddev is None else float(stddev),
+                    "runs": int(wall.get("count", len(result.get("measurements", [])))),
+                }
+            )
+        else:
+            stddev = result.get("stddev")
+            rows.append(
+                {
+                    "name": result["command"],
+                    "mean": float(result["mean"]),
+                    "stddev": 0.0 if stddev is None else float(stddev),
+                    "runs": len(result.get("times", [])),
+                }
+            )
     return {"name": path.stem, "suite": path.parent.name, "rows": rows}
 
 

@@ -11,10 +11,23 @@
       "version_upper_bound": null,
       "release_prefix": null,
       "submodules": false,
-      "version": "v3.24.2",
-      "revision": "f43bee4f45c2d42e7d1f4e37908ec5c7bb0fdba1",
-      "url": "https://api.github.com/repos/DeterminateSystems/nix-src/tarball/refs/tags/v3.24.2",
-      "hash": "sha256-QY69Nw0WhXSvT2n2ldI5gt0h4ofbAVoi7EYGJGyNLl0="
+      "version": "v3.24.3",
+      "revision": "4176767670de8766080d972a97b0cd9411c482d2",
+      "url": "https://api.github.com/repos/DeterminateSystems/nix-src/tarball/refs/tags/v3.24.3",
+      "hash": "sha256-mZiNGyjdUVlfEvllLQKVK0ZbkxWIAC42jjERazi+lfU="
+    },
+    "iets": {
+      "type": "Git",
+      "repository": {
+        "type": "GitHub",
+        "owner": "numtide",
+        "repo": "iets"
+      },
+      "branch": "main",
+      "submodules": false,
+      "revision": "fb2a374830e8c644e7c29b546ad0e6198ba2d603",
+      "url": "https://github.com/numtide/iets/archive/fb2a374830e8c644e7c29b546ad0e6198ba2d603.tar.gz",
+      "hash": "sha256-MgGPeMQ9ky9G1uEIk8DA7xJcadOVipoSYrDtaz2le34="
     },
     "lix": {
       "type": "Git",
@@ -24,16 +37,16 @@
       },
       "branch": "main",
       "submodules": false,
-      "revision": "d435bc5e6549f92a55386c4f37908c5515206e4c",
+      "revision": "3df9bbf31b74c53053c87d55fb7c0dcfd1f54799",
       "url": null,
-      "hash": "sha256-DVUPRZT7rKpGUwWb81Vriu+8dTKbNeJPQ+6bbMM4/a8="
+      "hash": "sha256-l9PixPKyd1X7cMLJ+LyCA6928Rlwf5SzTl1R/OJw028="
     },
     "nixpkgs": {
       "type": "Channel",
       "name": "nixpkgs-unstable",
       "artifact": "nixexprs.tar.xz",
-      "url": "https://releases.nixos.org/nixpkgs/nixpkgs-26.11pre1059574.a831408e6378/nixexprs.tar.xz",
-      "hash": "sha256-YfYkbkJcUQ1wzXVX4BcIsLJ+xvB2yHdEbkRl7nPUXA4="
+      "url": "https://releases.nixos.org/nixpkgs/nixpkgs-26.11pre1126808.619c39f6eac5/nixexprs.tar.xz",
+      "hash": "sha256-3Xq+XlDu5l+UJ0cc+Jigs84+tz7Qu92NgXVHgJwC52M="
     },
     "snix": {
       "type": "Git",
@@ -43,9 +56,9 @@
       },
       "branch": "canon",
       "submodules": false,
-      "revision": "8c622ed162787eb886cd4926937d7c5b2547a128",
+      "revision": "3d607aae8a7691cdec6f85c9b8bd0499bbdb35a2",
       "url": null,
-      "hash": "sha256-wom004aRIjp193UUAPcFzhMwhS+f7s54oZOo6hQQPzw="
+      "hash": "sha256-Wqxm8tX92ozB3BccN4XlHUZv9fiNGuI151K7J3BRBgQ="
     }
   },
   "version": 8

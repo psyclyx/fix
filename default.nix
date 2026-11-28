@@ -11,6 +11,7 @@ in
     determinate-nix ? sources.determinate-nix,
     lix ? sources.lix,
     snix ? sources.snix,
+    iets ? sources.iets,
     pkgs ? import nixpkgs {},
     ...
   }: let
@@ -18,7 +19,7 @@ in
     # The pins map threaded to consumers that read more than one pin (the
     # bench harness): own pins as the base, then the batch seam, then the
     # named dep args so single-dep overrides win.
-    allSources = npins // sources // {inherit determinate-nix lix snix;};
+    allSources = npins // sources // {inherit determinate-nix lix snix iets;};
     inherit (finalPkgs) fix;
     vhsDemo = finalPkgs.callPackage ./nix/vhs-demo.nix {inherit fix;};
     bench = finalPkgs.callPackage ./bench/harness.nix {inherit fix; sources = allSources;};
@@ -28,6 +29,7 @@ in
       nix = null;
       detsys = null;
       lix = null;
+      iets = null;
     };
     demos = {
       explorer = vhsDemo {tape = ./demo/explorer.tape;};

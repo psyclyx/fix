@@ -8,10 +8,13 @@ The benchmark harness has three independent suites:
 
 Each suite compares one row per evaluator, each in its best default
 configuration: `fix (warm)` / `fix (cold)` (automatic worker count, with the
-persistent compile cache warm or wiped before every timed run), `nix`, `lix`,
-and `detsys` (`--eval-cores 0`). The realworld suite adds an `all-configs`
-workload — every configuration on one command line, where a parallel
-evaluator can overlap independent evaluations.
+persistent compile cache warm or wiped before every timed run), `iets (warm)` /
+`iets (cold)` ([`iets`](https://github.com/numtide/iets) with `--no-tracing-cache`
+and its compiled-file IR cache warm or wiped before every timed run), `nix`,
+`lix`, and `detsys` (`--eval-cores 0`). The realworld suite adds an
+`all-configs` workload — every configuration on one command line, where a
+parallel evaluator can overlap independent evaluations (`iets` is omitted from
+`all-configs` because `iets eval` accepts one file per invocation).
 
 These fixtures are also reused for a *correctness* check, separate from the
 timing harness: `zig build test-bench-fixtures` evaluates every workload under
@@ -48,12 +51,13 @@ environment variables are:
   hugetlb pages required before each run when a pool is configured. It defaults
   to 1024 (2 GiB); set it to 0 to disable the capacity check. Other programs may
   use the pool as long as this much capacity remains available.
-- With no `TOOLS` selector, all five rows run. `TOOLS` selects rows by group
-  (`fix`, `detsys`), exact name (`TOOLS='fix (warm)',lix`), or `/ERE/` regex;
-  a leading `-` excludes (`TOOLS=-lix`). `./bench/run` recognizes fix-only
-  selector lists and builds the lightweight `benchFix` harness, so unrelated
-  evaluator packages are not realized before filtering. During focused
-  development, set `TOOLS=fix` and a small `WORKLOADS` selection.
+- With no `TOOLS` selector, all seven rows run. `TOOLS` selects rows by group
+  (`fix`, `iets`, `detsys`), exact name (`TOOLS='fix (warm)',iets,lix`), or
+  `/ERE/` regex; a leading `-` excludes (`TOOLS=-lix`). `./bench/run`
+  recognizes fix-only selector lists and builds the lightweight `benchFix`
+  harness, so unrelated evaluator packages are not realized before filtering.
+  During focused development, set `TOOLS=fix` and a small `WORKLOADS`
+  selection.
 - `WORKLOADS=call-heavy,string-heavy` selects workloads by basename
   (`all-configs` selects the realworld combined lane).
 - `OUT=/path` redirects output for a scratch run; the default is
