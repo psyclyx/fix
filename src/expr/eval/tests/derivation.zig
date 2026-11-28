@@ -520,3 +520,20 @@ test "derivationStrict rejects non-attrset argument" {
     try std.testing.expectError(error.TypeError, renderForTest("builtins.derivationStrict 1"));
     try std.testing.expectError(error.TypeError, renderForTest("builtins.derivationStrict [ ]"));
 }
+
+test "structuredAttrs __json escapes ASCII control characters identically to Nix" {
+    // ANSI ESC (0x1b), backspace (0x08), form-feed (0x0c), and SOH (0x01) must
+    // be JSON-escaped (\u001b, \b, \f, \u0001) so the resulting __json env var
+    // is valid RFC 8259 JSON and produces the exact same drvPath as CppNix.
+    const drv_path = try renderForTest(
+        \\(builtins.derivation {
+        \\  name = "ctrl-json";
+        \\  system = "x86_64-linux";
+        \\  builder = "/bin/sh";
+        \\  __structuredAttrs = true;
+        \\  text = builtins.fromJSON "\"\\u001b[1;32mhi\\b\\f\\u0001\"";
+        \\}).drvPath
+    );
+    defer std.testing.allocator.free(drv_path);
+    try std.testing.expectEqualStrings("\"/nix/store/78x067g700zvs6jxxc36c41i5ak0f8j5-ctrl-json.drv\"", drv_path);
+}

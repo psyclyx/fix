@@ -798,12 +798,19 @@ fn appendStructuredJsonStringValue(
 
 fn appendJsonString(self: *VM, out: *std.ArrayListUnmanaged(u8), text: []const u8) !void {
     try out.append(self.allocator, '"');
+    const hex = "0123456789abcdef";
     for (text) |char| switch (char) {
         '"' => try out.appendSlice(self.allocator, "\\\""),
         '\\' => try out.appendSlice(self.allocator, "\\\\"),
+        0x08 => try out.appendSlice(self.allocator, "\\b"),
+        0x0c => try out.appendSlice(self.allocator, "\\f"),
         '\n' => try out.appendSlice(self.allocator, "\\n"),
         '\r' => try out.appendSlice(self.allocator, "\\r"),
         '\t' => try out.appendSlice(self.allocator, "\\t"),
+        0x00...0x07, 0x0b, 0x0e...0x1f => {
+            const esc = [_]u8{ '\\', 'u', '0', '0', hex[char >> 4], hex[char & 0x0f] };
+            try out.appendSlice(self.allocator, &esc);
+        },
         else => try out.append(self.allocator, char),
     };
     try out.append(self.allocator, '"');
