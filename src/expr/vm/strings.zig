@@ -127,6 +127,7 @@ fn useHeapStringAt(threshold: usize, len: usize, speculative: bool, collection_e
 }
 
 test "speculative assembled strings wait for collection tracking" {
+    _ = context_merge;
     try std.testing.expect(useHeapStringAt(64, 64, false, false));
     try std.testing.expect(!useHeapStringAt(64, 64, true, false));
     try std.testing.expect(useHeapStringAt(64, 64, true, true));
@@ -293,14 +294,11 @@ pub fn concatPathLike(self: *VM, left: Value, right: Value) !Value {
         break :text_id try self.intern.intern(normalized);
     } else raw_text_id;
 
-    var context: std.ArrayListUnmanaged(heap_mod.AttrEntry) = .empty;
-    defer context.deinit(self.allocator);
-    if (right_like.isContextString()) {
-        if (try hasStorePathContext(self, right_like)) return error.InvalidPathConcatenation;
-        try appendStringContext(self, &context, right_like);
-    }
-    if (context.items.len == 0) return Value.path(text_id);
-    return Value.contextString(try self.heap.addContextStringEntries(text_id, context.items));
+    if (!right_like.isContextString()) return Value.path(text_id);
+    if (try hasStorePathContext(self, right_like)) return error.InvalidPathConcatenation;
+    const ctx = (try self.heap.getContextString(right_like.asObjectId())).context;
+    if (ctx.len() == 0) return Value.path(text_id);
+    return Value.contextString(try self.heap.addContextString(text_id, ctx));
 }
 
 pub fn concatStringLike(self: *VM, left: Value, right: Value) !Value {
@@ -325,16 +323,41 @@ pub fn concatStringLike(self: *VM, left: Value, right: Value) !Value {
     else
         try textStringLike(self, right);
     force.rootKeep(self, right_like); // held across appendStringContext forces
+    const left_has_ctx = left_like.isContextString() or left_like.isPath();
+    const right_has_ctx = right_like.isContextString() or right_like.isPath();
     if (comptime prof.enabled) {
         prof_census.ctxInc(&prof_census.ctx.concat_like_calls, 1);
-        const l_has = left_like.isContextString() or left_like.isPath();
-        const r_has = right_like.isContextString() or right_like.isPath();
-        if (!l_has and !r_has)
+        if (!left_has_ctx and !right_has_ctx)
             prof_census.ctxInc(&prof_census.ctx.concat_like_plain, 1)
-        else if (l_has and r_has)
+        else if (left_has_ctx and right_has_ctx)
             prof_census.ctxInc(&prof_census.ctx.concat_like_both_ctx, 1)
         else
             prof_census.ctxInc(&prof_census.ctx.concat_like_one_ctx, 1);
+    }
+    // Provenance semiring identity: `∅ ∪ ∅ = ∅`, `c ∪ ∅ = c`, `∅ ∪ c = c`.
+    // Plain + plain and single-context + plain skip ArrayList allocation,
+    // appendContextEntry scans, and per-entry GC rooting.
+    if (!left_has_ctx and !right_has_ctx) {
+        const left_bytes = try stringBytes(self, left_like);
+        const right_bytes = try stringBytes(self, right_like);
+        const total = left_bytes.len + right_bytes.len;
+        if (comptime prof.enabled) if (self.workerId() == 0)
+            prof_census.recordLongString(total, false);
+        return makeConcatString(self, &.{ left_bytes, right_bytes }, total);
+    }
+    if ((left_like.isContextString() and !right_has_ctx) or (right_like.isContextString() and !left_has_ctx)) {
+        const ctx_val = if (left_like.isContextString()) left_like else right_like;
+        const ctx = (try self.heap.getContextString(ctx_val.asObjectId())).context;
+        const left_bytes = try stringBytes(self, left_like);
+        const right_bytes = try stringBytes(self, right_like);
+        const total = left_bytes.len + right_bytes.len;
+        if (comptime prof.enabled) if (self.workerId() == 0)
+            prof_census.recordLongString(total, ctx.len() != 0);
+        if (ctx.len() != 0) {
+            const text_id = try internConcatParts(self, &.{ left_bytes, right_bytes }, total);
+            return Value.contextString(try self.heap.addContextString(text_id, ctx));
+        }
+        return makeConcatString(self, &.{ left_bytes, right_bytes }, total);
     }
     var context: std.ArrayListUnmanaged(heap_mod.AttrEntry) = .empty;
     defer context.deinit(self.allocator);
@@ -394,13 +417,17 @@ pub fn concatStackStrings(self: *VM, count: u32) !Value {
 
     var total: usize = 0;
     var ctx_parts: u32 = 0;
+    var sole_ctx_idx: u32 = 0;
     i = 0;
     while (i < count) : (i += 1) {
         const v = self.stack[base + i];
         const s = try stringBytes(self, v);
         slices[i] = s;
         total += s.len;
-        if (v.isContextString()) ctx_parts += 1;
+        if (v.isContextString()) {
+            ctx_parts += 1;
+            sole_ctx_idx = i;
+        }
     }
     const any_context = ctx_parts != 0;
     if (comptime prof.enabled) {
@@ -417,6 +444,14 @@ pub fn concatStackStrings(self: *VM, count: u32) !Value {
         prof_census.recordLongString(total, any_context);
     if (!any_context) return makeConcatString(self, slices, total);
     const text_id = try internConcatParts(self, slices, total);
+
+    // Single-context fast path (`c ∪ ∅ ∪ ... = c`): copy the sole part's
+    // context view directly without ArrayList allocation or merge scans.
+    if (ctx_parts == 1) {
+        const ctx = (try self.heap.getContextString(self.stack[base + sole_ctx_idx].asObjectId())).context;
+        if (ctx.len() == 0) return Value.string(text_id);
+        return Value.contextString(try self.heap.addContextString(text_id, ctx));
+    }
 
     var context: std.ArrayListUnmanaged(heap_mod.AttrEntry) = .empty;
     defer context.deinit(self.allocator);
@@ -461,11 +496,18 @@ pub fn concatStackPath(self: *VM, count: u32) !Value {
     defer if (count > slice_buf.len) self.allocator.free(slices);
 
     var total: usize = 0;
+    var ctx_parts: u32 = 0;
+    var sole_ctx_idx: u32 = 0;
     i = 0;
     while (i < count) : (i += 1) {
-        const s = try stringBytes(self, self.stack[base + i]);
+        const v = self.stack[base + i];
+        const s = try stringBytes(self, v);
         slices[i] = s;
         total += s.len;
+        if (v.isContextString()) {
+            ctx_parts += 1;
+            sole_ctx_idx = i;
+        }
     }
     const raw_text_id = try internConcatParts(self, slices, total);
     const raw_text = self.intern.get(raw_text_id);
@@ -474,6 +516,15 @@ pub fn concatStackPath(self: *VM, count: u32) !Value {
         defer self.allocator.free(normalized);
         break :text_id try self.intern.intern(normalized);
     } else raw_text_id;
+
+    if (ctx_parts == 0) return Value.path(text_id);
+    if (ctx_parts == 1) {
+        const v = self.stack[base + sole_ctx_idx];
+        if (try hasStorePathContext(self, v)) return error.InvalidPathConcatenation;
+        const ctx = (try self.heap.getContextString(v.asObjectId())).context;
+        if (ctx.len() == 0) return Value.path(text_id);
+        return Value.contextString(try self.heap.addContextString(text_id, ctx));
+    }
 
     // Merge context from any context-string parts; store-path context is
     // illegal inside a path (matches concatPathLike).

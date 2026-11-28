@@ -89,6 +89,8 @@ pub fn mergeAttrs(self: *VM, left: Value, right: Value) !Value {
         if (l_empty) prof_census.ctxInc(&prof_census.merge_ops.merge_empty_left, 1);
         if (r_empty) prof_census.ctxInc(&prof_census.merge_ops.merge_empty_right, 1);
     }
+    // Idempotence: `A // A == A` (same entries, values, and positions).
+    if (left_id == right_id) return left;
     return Value.attrs(try self.heap.mergeAttrsLayered(left_id, right_id));
 }
 
@@ -117,6 +119,15 @@ pub fn mergeAttrsStrict(self: *VM, left: Value, right: Value) !Value {
 }
 
 pub fn mergeAttrLiteralObjects(self: *VM, left_id: types.ObjectId, right_id: types.ObjectId) anyerror!types.ObjectId {
+    // Monoid empty identity: `{} //_strict R == R` and `L //_strict {} == L`.
+    // An empty attrset is always a plain `.attrs` with `range_len == 0` and no
+    // positions, so returning the other side directly preserves entries and
+    // `unsafeGetAttrPos` without materializing, reserving, or copying.
+    const left_obj = self.heap.get(left_id);
+    if (left_obj.tag() == .attrs and left_obj.attrs.range_len == 0) return right_id;
+    const right_obj = self.heap.get(right_id);
+    if (right_obj.tag() == .attrs and right_obj.attrs.range_len == 0) return left_id;
+
     // Recursive calls receive nested attr ids that are NOT on the operand
     // stack; root the input objects so their `left`/`right` slices survive
     // the forces inside mergeAttrLiteralValue.
@@ -238,4 +249,50 @@ pub fn concatStackLists(self: *VM, count: u16) !Value {
     }
 
     return Value.list(try self.heap.addConcatenatedListValues(self.stack[base..self.sp]));
+}
+
+test "strict attrset merge empty identity preserves entries and positions" {
+    const Engine = @import("../evaluator.zig").Engine;
+    var ev = try Engine.init(std.testing.allocator, .{ .worker_count = 0 });
+    defer ev.deinit();
+
+    const pos_right_empty = try ev.evaluatePath(
+        \\let s = { a = 1; ${null} = 2; };
+        \\in s.a == 1 && (builtins.unsafeGetAttrPos "a" s).file == "/test/pos.nix" && builtins.attrNames s == [ "a" ]
+    , "/test/pos.nix");
+    try std.testing.expect(pos_right_empty.asBool());
+
+    const pos_left_empty = try ev.evaluatePath(
+        \\let s = { ${null} = 1; a = 2; };
+        \\in s.a == 2 && (builtins.unsafeGetAttrPos "a" s).file == "/test/pos.nix" && builtins.attrNames s == [ "a" ]
+    , "/test/pos.nix");
+    try std.testing.expect(pos_left_empty.asBool());
+
+    const nested = try ev.evaluatePath(
+        \\let s = { a.${null} = 1; a.b = 42; };
+        \\in s.a.b == 42 && (builtins.unsafeGetAttrPos "b" s.a).file == "/test/pos.nix"
+    , "/test/pos.nix");
+    try std.testing.expect(nested.asBool());
+
+    try std.testing.expectError(error.DuplicateAttribute, ev.evaluate("{ a = 1; ${\"a\"} = 2; }"));
+}
+
+test "lazy attrset merge idempotence reuses the operand object" {
+    const Engine = @import("../evaluator.zig").Engine;
+    var ev = try Engine.init(std.testing.allocator, .{ .worker_count = 0 });
+    defer ev.deinit();
+
+    const ok = try ev.evaluatePath(
+        \\let
+        \\  x = { a = 1; b = 2; };
+        \\  y = x // x;
+        \\in y.a == 1 && y.b == 2 && (builtins.unsafeGetAttrPos "a" y).file == "/test/pos.nix"
+    , "/test/pos.nix");
+    try std.testing.expect(ok.asBool());
+
+    const pair = try ev.evaluate("let x = { a = 1; b = 2; }; in [ x (x // x) ]");
+    const items = try ev.heap.getList(pair.asObjectId());
+    const x_val = try ev.forceValue(items[0]);
+    const y_val = try ev.forceValue(items[1]);
+    try std.testing.expectEqual(x_val.bits, y_val.bits);
 }
