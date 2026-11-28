@@ -6,6 +6,7 @@ const OpCode = @import("../opcode.zig").OpCode;
 const Value = @import("runtime").value.Value;
 const segments = @import("base").segments;
 const sync = @import("base").sync;
+const arena_mod = @import("base").arena;
 const name_tree_mod = @import("../name_tree.zig");
 const model = @import("model.zig");
 const builder_mod = @import("builder.zig");
@@ -62,6 +63,10 @@ pub const ChunkRegistry = struct {
         /// creation budget.
         spec_band_small: bool = false,
         strict_param: bool,
+        /// True when `ptr` and every slice inside `ptr.*` live in an arena
+        /// owned by `ChunkRegistry.owned_arenas` (batch-loaded cached units),
+        /// so teardown skips per-chunk frees and frees the unit arena wholesale.
+        arena_owned: bool = false,
         strict_via_upvalue: ?u16,
         /// Novelty gate (`FIX_SPEC_NOVEL`): set by the FIRST creation-time
         /// speculative submission of any thunk of this chunk (see
@@ -208,6 +213,9 @@ pub const ChunkRegistry = struct {
     /// params). Slots are monotonic per chunk, so this is a flat slot→name array.
     /// Used by the debugger to resolve breakpoint-scope identifiers.
     local_names: std.AutoHashMapUnmanaged(ChunkId, []types.InternId) = .empty,
+    /// Per-unit arenas backing batch-loaded cached chunks (`ChunkSlot.arena_owned`).
+    /// Guarded by `sidecar_mu`; freed wholesale in `deinit`.
+    owned_arenas: std.ArrayListUnmanaged(arena_mod.ArenaAllocator) = .empty,
     /// Content-addressed dedup of chunk registrations: structurally identical
     /// chunks are semantically interchangeable, so re-registrations reuse the
     /// first id. Hash shards let compiling workers register concurrently.
@@ -302,10 +310,14 @@ pub const ChunkRegistry = struct {
         var id: u32 = 0;
         const total = self.chunks.count();
         while (id < total) : (id += 1) {
-            const chunk = self.chunks.get(id).ptr;
+            const slot_ref = self.chunks.get(id);
+            if (slot_ref.arena_owned) continue;
+            const chunk = slot_ref.ptr;
             chunk.deinit(self.allocator);
             self.allocator.destroy(chunk);
         }
+        for (self.owned_arenas.items) |*unit_arena| unit_arena.deinit();
+        self.owned_arenas.deinit(self.allocator);
         self.chunks.deinit(self.allocator);
         self.files.deinit(self.allocator);
         var it = self.upvalue_names.valueIterator();
@@ -935,10 +947,15 @@ pub const ChunkRegistry = struct {
         // append into `self.chunks` starting at `id = records.len`.
         id = 0;
         while (id < startup) : (id += 1) {
-            const chunk = self.chunks.get(id).ptr;
+            const slot_ref = self.chunks.get(id);
+            if (slot_ref.arena_owned) continue;
+            const chunk = slot_ref.ptr;
             chunk.deinit(self.allocator);
             self.allocator.destroy(chunk);
         }
+        for (self.owned_arenas.items) |*unit_arena| unit_arena.deinit();
+        self.owned_arenas.deinit(self.allocator);
+        self.owned_arenas = .empty;
         self.chunks.deinit(self.allocator);
         self.chunks = .empty;
 
@@ -1131,6 +1148,75 @@ pub const ChunkRegistry = struct {
         );
         // Stored pointers and chunk fields are registry-owned from here.
         allocated = 0;
+    }
+
+    const BatchInitializeArena = struct {
+        registry: *ChunkRegistry,
+        base_id: ChunkId,
+        chunks: []Chunk,
+        names: []const name_tree_mod.NameId,
+        ids: []ChunkId,
+        unit_arena: arena_mod.ArenaAllocator,
+        prepare_context: *anyopaque,
+        prepare: BatchPrepareFn,
+
+        fn run(raw: *anyopaque, first_id: u32, len: u32) anyerror!void {
+            const self: *BatchInitializeArena = @ptrCast(@alignCast(raw));
+            std.debug.assert(len == self.chunks.len);
+            for (self.ids, 0..) |*id, i|
+                id.* = self.base_id + first_id + @as(u32, @intCast(i));
+            try self.prepare(self.prepare_context, self.ids);
+            {
+                self.registry.sidecar_mu.lock();
+                defer self.registry.sidecar_mu.unlock();
+                try self.registry.owned_arenas.append(self.registry.allocator, self.unit_arena);
+            }
+            for (self.chunks, self.names, 0..) |*chunk, name, i| {
+                self.registry.chunks.getMut(first_id + @as(u32, @intCast(i))).* = .{
+                    .ptr = chunk,
+                    .name = name,
+                    .trivial = chunk.scheduling.trivial,
+                    .body_is_substantial = chunk.scheduling.body_is_substantial,
+                    .spec_band_small = chunk.scheduling.spec_band_small,
+                    .strict_param = chunk.scheduling.strict_param,
+                    .arena_owned = true,
+                    .strict_via_upvalue = chunk.scheduling.strict_via_upvalue,
+                };
+            }
+        }
+    };
+
+    /// Publish an arena-backed compile unit in one contiguous batch without
+    /// per-chunk heap allocations. On success, `unit_arena` transfers to the
+    /// registry; on error, the caller retains ownership of `unit_arena`.
+    pub fn registerNamedBatchArena(
+        self: *ChunkRegistry,
+        chunks: []Chunk,
+        names: []const name_tree_mod.NameId,
+        out_ids: []ChunkId,
+        unit_arena: arena_mod.ArenaAllocator,
+        context: *anyopaque,
+        prepare: BatchPrepareFn,
+    ) !void {
+        if (chunks.len == 0 or names.len != chunks.len or out_ids.len != chunks.len)
+            return error.InvalidBatch;
+
+        var initialize: BatchInitializeArena = .{
+            .registry = self,
+            .base_id = self.image_chunk_count,
+            .chunks = chunks,
+            .names = names,
+            .ids = out_ids,
+            .unit_arena = unit_arena,
+            .prepare_context = context,
+            .prepare = prepare,
+        };
+        _ = try self.chunks.appendDenseInitialized(
+            self.allocator,
+            @intCast(chunks.len),
+            &initialize,
+            BatchInitializeArena.run,
+        );
     }
 
     pub fn get(self: *const ChunkRegistry, id: ChunkId) ?*const Chunk {

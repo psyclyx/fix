@@ -52,7 +52,10 @@ pub const Chunk = struct {
     /// Constant pool.
     constants: []Value,
     /// Number of stack slots reserved for locals in each frame.
-    local_count: u16,
+    /// `align(8)` keeps the hot VM call-entry fields (`code`, `constants`,
+    /// `local_count`, `arity`, `strict_params`) packed into Cache Line 0
+    /// instead of letting Zig sort the small ints past the cold slice fields.
+    local_count: u16 align(8),
     /// Number of parameters the function consumes before its body runs.
     /// 1 for curried or attrset lambdas and for
     /// thunk bodies (which are never "called"). N>1 for an *uncurried*
@@ -60,7 +63,7 @@ pub const Chunk = struct {
     /// chain (see `compiler/lambda.zig compileLambda`): a call site
     /// supplying N args runs the body in one frame, under-application
     /// builds a partial-application (PAP) value. `arity <= local_count`.
-    arity: u16 = 1,
+    arity: u16 align(8) = 1,
     /// Bitmask (bit i = param i) of which params an *uncurried* (arity>1)
     /// chunk's body unconditionally forces — the multi-param analogue of
     /// `scheduling.strict_param`. The saturated `call_n` path eagerly
@@ -68,7 +71,7 @@ pub const Chunk = struct {
     /// eager-arg optimization the single-param path gets via `thunk_arg`
     /// (and avoiding lazy-thunk-chain buildup in accumulator recursion).
     /// 0 for arity-1 chunks (handled by `strict_param`) and thunk bodies.
-    strict_params: u8 = 0,
+    strict_params: u8 align(8) = 0,
     /// Compile-time scheduling hints — `body_is_substantial`
     /// (chunk-size driven, pays the scheduler hop) and `strictness`
     /// (which upvalues the body unconditionally forces). Both are
@@ -122,6 +125,14 @@ pub const Chunk = struct {
         allocator.free(self.attr_names);
         allocator.free(self.capture_bytes);
         allocator.free(self.source_map);
+    }
+
+    comptime {
+        std.debug.assert(@offsetOf(Chunk, "code") < 64);
+        std.debug.assert(@offsetOf(Chunk, "constants") < 64);
+        std.debug.assert(@offsetOf(Chunk, "local_count") < 64);
+        std.debug.assert(@offsetOf(Chunk, "arity") < 64);
+        std.debug.assert(@offsetOf(Chunk, "strict_params") < 64);
     }
 };
 

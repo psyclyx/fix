@@ -398,7 +398,7 @@ pub const FetchCache = struct {
             const bytes = try nar.serialize(self.allocator, files, out_path, null);
             errdefer self.allocator.free(bytes);
             var digest: [std.crypto.hash.sha2.Sha256.digest_length]u8 = undefined;
-            std.crypto.hash.sha2.Sha256.hash(bytes, &digest, .{});
+            @import("base").sha256.Sha256.hash(bytes, &digest, .{});
             break :payload .{ .bytes = bytes, .digest = digest };
         } else null;
         return .{
@@ -619,7 +619,7 @@ pub const FetchCache = struct {
 
     fn urlMetadataPath(self: *FetchCache, root: []const u8, url: []const u8) ![]u8 {
         var digest: [std.crypto.hash.sha2.Sha256.digest_length]u8 = undefined;
-        std.crypto.hash.sha2.Sha256.hash(url, &digest, .{});
+        @import("base").sha256.Sha256.hash(url, &digest, .{});
         const encoded = std.fmt.bytesToHex(digest, .lower);
         return std.fs.path.join(self.allocator, &.{ root, "url-index", &encoded });
     }

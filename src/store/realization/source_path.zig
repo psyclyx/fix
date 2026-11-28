@@ -163,7 +163,7 @@ fn recordIngest(
     defer if (nar_owned) payload_allocator.free(nar_bytes);
 
     var digest: [std.crypto.hash.sha2.Sha256.digest_length]u8 = undefined;
-    std.crypto.hash.sha2.Sha256.hash(nar_bytes, &digest, .{});
+    @import("base").sha256.Sha256.hash(nar_bytes, &digest, .{});
     const hex = std.fmt.bytesToHex(digest, .lower);
     const store_path = try drv_paths.sourcePath(allocator, realization.store_dir, name, hex[0..]);
     errdefer allocator.free(store_path);
@@ -267,7 +267,7 @@ pub fn flatStorePathForFile(
     defer contents.release();
 
     var digest: [std.crypto.hash.sha2.Sha256.digest_length]u8 = undefined;
-    std.crypto.hash.sha2.Sha256.hash(contents.bytes(), &digest, .{});
+    @import("base").sha256.Sha256.hash(contents.bytes(), &digest, .{});
     const hex = std.fmt.bytesToHex(digest, .lower);
 
     const store_path = try drv_paths.fixedOutputPath(allocator, realization.store_dir, name, "out", "sha256", hex[0..]);

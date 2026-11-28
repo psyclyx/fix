@@ -1,11 +1,12 @@
 //! Nix hash builtins over byte slices.
 
 const std = @import("std");
+const BaseSha256 = @import("base").sha256.Sha256;
 
 pub fn hashBytes(allocator: std.mem.Allocator, algorithm: []const u8, bytes: []const u8) ![]u8 {
     if (std.mem.eql(u8, algorithm, "md5")) return hexDigest(allocator, std.crypto.hash.Md5, bytes);
     if (std.mem.eql(u8, algorithm, "sha1")) return hexDigest(allocator, std.crypto.hash.Sha1, bytes);
-    if (std.mem.eql(u8, algorithm, "sha256")) return hexDigest(allocator, std.crypto.hash.sha2.Sha256, bytes);
+    if (std.mem.eql(u8, algorithm, "sha256")) return hexDigest(allocator, BaseSha256, bytes);
     if (std.mem.eql(u8, algorithm, "sha512")) return hexDigest(allocator, std.crypto.hash.sha2.Sha512, bytes);
     return error.UnsupportedHashAlgorithm;
 }
@@ -13,7 +14,7 @@ pub fn hashBytes(allocator: std.mem.Allocator, algorithm: []const u8, bytes: []c
 pub fn hashBytesNixBase32(allocator: std.mem.Allocator, algorithm: []const u8, bytes: []const u8) ![]u8 {
     if (std.mem.eql(u8, algorithm, "md5")) return nixBase32Digest(allocator, std.crypto.hash.Md5, bytes);
     if (std.mem.eql(u8, algorithm, "sha1")) return nixBase32Digest(allocator, std.crypto.hash.Sha1, bytes);
-    if (std.mem.eql(u8, algorithm, "sha256")) return nixBase32Digest(allocator, std.crypto.hash.sha2.Sha256, bytes);
+    if (std.mem.eql(u8, algorithm, "sha256")) return nixBase32Digest(allocator, BaseSha256, bytes);
     if (std.mem.eql(u8, algorithm, "sha512")) return nixBase32Digest(allocator, std.crypto.hash.sha2.Sha512, bytes);
     return error.UnsupportedHashAlgorithm;
 }

@@ -122,15 +122,12 @@ fn readConstant(r: *Reader, heap: *ObjectHeap, strtab: []const types.InternId, s
 const LoadedChunk = struct {
     name: NameId,
     chunk: Chunk,
-
-    fn deinit(self: *LoadedChunk, allocator: std.mem.Allocator) void {
-        self.chunk.deinit(allocator);
-    }
 };
 
 fn decodeChunk(
     r: *Reader,
     deps: LoadDeps,
+    unit_alloc: std.mem.Allocator,
     strtab: []const types.InternId,
     name_table: []const NameId,
     scratch: std.mem.Allocator,
@@ -174,27 +171,22 @@ fn decodeChunk(
 
     const code_len = try r.u32_();
     const code_src = try r.bytesN(code_len);
-    const code = deps.allocator.dupe(u8, code_src) catch return error.OutOfMemory;
-    errdefer deps.allocator.free(code);
+    const code = unit_alloc.dupe(u8, code_src) catch return error.OutOfMemory;
 
     const const_count = try r.u32_();
-    const constants = deps.allocator.alloc(Value, const_count) catch return error.OutOfMemory;
-    errdefer deps.allocator.free(constants);
+    const constants = unit_alloc.alloc(Value, const_count) catch return error.OutOfMemory;
     for (constants) |*c| c.* = try readConstant(r, deps.heap, strtab, scratch, 0);
 
     const attr_names_count = try r.u32_();
-    const attr_names = deps.allocator.alloc(types.InternId, attr_names_count) catch return error.OutOfMemory;
-    errdefer deps.allocator.free(attr_names);
+    const attr_names = unit_alloc.alloc(types.InternId, attr_names_count) catch return error.OutOfMemory;
     for (attr_names) |*a| a.* = try mapStr(try r.u32_(), strtab, r.debug);
 
     const attr_pos_count = try r.u32_();
-    const attr_pos = deps.allocator.alloc(AttrPosEntry, attr_pos_count) catch return error.OutOfMemory;
-    errdefer deps.allocator.free(attr_pos);
+    const attr_pos = unit_alloc.alloc(AttrPosEntry, attr_pos_count) catch return error.OutOfMemory;
     for (attr_pos) |*e| e.* = try readAttrPosEntry(r, strtab);
 
     const function_args_count = try r.u32_();
-    const function_args = deps.allocator.alloc(AttrEntry, function_args_count) catch return error.OutOfMemory;
-    errdefer deps.allocator.free(function_args);
+    const function_args = unit_alloc.alloc(AttrEntry, function_args_count) catch return error.OutOfMemory;
     for (function_args) |*e| {
         const name = try mapStr(try r.u32_(), strtab, r.debug);
         const is_bool = try readBoolByte(r);
@@ -202,8 +194,7 @@ fn decodeChunk(
     }
 
     const function_arg_pos_count = try r.u32_();
-    const function_arg_pos = deps.allocator.alloc(AttrPosEntry, function_arg_pos_count) catch return error.OutOfMemory;
-    errdefer deps.allocator.free(function_arg_pos);
+    const function_arg_pos = unit_alloc.alloc(AttrPosEntry, function_arg_pos_count) catch return error.OutOfMemory;
     for (function_arg_pos) |*e| e.* = try readAttrPosEntry(r, strtab);
 
     const capture_bytes_len = try r.u32_();
@@ -215,12 +206,10 @@ fn decodeChunk(
             if (capture_src[ci] > 1) return r.corrupt(@src());
         }
     }
-    const capture_bytes = deps.allocator.dupe(u8, capture_src) catch return error.OutOfMemory;
-    errdefer deps.allocator.free(capture_bytes);
+    const capture_bytes = unit_alloc.dupe(u8, capture_src) catch return error.OutOfMemory;
 
     const source_map_count = try r.u32_();
-    const source_map = deps.allocator.alloc(Chunk.SourceMapEntry, source_map_count) catch return error.OutOfMemory;
-    errdefer deps.allocator.free(source_map);
+    const source_map = unit_alloc.alloc(Chunk.SourceMapEntry, source_map_count) catch return error.OutOfMemory;
     for (source_map) |*sm| {
         const start = try r.u32_();
         const end = try r.u32_();
@@ -380,23 +369,24 @@ pub fn load(bytes: []const u8, deps: LoadDeps) Error!LoadResult {
         };
     }
 
+    var unit_arena = arena_mod.ArenaAllocator.init(deps.allocator);
+    var unit_arena_owned = true;
+    errdefer if (unit_arena_owned) unit_arena.deinit();
+    const unit_alloc = unit_arena.allocator();
+
     const new_chunk_ids = scratch.alloc(types.ChunkId, chunk_count) catch return error.OutOfMemory;
-    const loaded = scratch.alloc(LoadedChunk, chunk_count) catch return error.OutOfMemory;
-    var loaded_count: usize = 0;
-    errdefer for (loaded[0..loaded_count]) |*chunk| chunk.deinit(deps.allocator);
-    for (loaded) |*chunk| {
-        chunk.* = try decodeChunk(&r, deps, strtab, name_table, scratch);
-        loaded_count += 1;
+    const names = scratch.alloc(NameId, chunk_count) catch return error.OutOfMemory;
+    const chunks = unit_alloc.alloc(Chunk, chunk_count) catch return error.OutOfMemory;
+    for (names, chunks) |*name, *chunk| {
+        const item = try decodeChunk(&r, deps, unit_alloc, strtab, name_table, scratch);
+        name.* = item.name;
+        chunk.* = item.chunk;
     }
     if (r.pos != bytes.len) return r.corrupt(@src());
 
-    const names = scratch.alloc(NameId, chunk_count) catch return error.OutOfMemory;
-    const chunks = scratch.alloc(Chunk, chunk_count) catch return error.OutOfMemory;
     const code_meta = scratch.alloc(validator.CodeMeta, chunk_count) catch return error.OutOfMemory;
     var any_narrow_chunk_id = false;
-    for (loaded, names, chunks, code_meta, 0..) |item, *name, *chunk, *meta, i| {
-        name.* = item.name;
-        chunk.* = item.chunk;
+    for (chunks, code_meta, 0..) |*chunk, *meta, i| {
         meta.* = try validator.validateAndRemapInterns(
             @constCast(chunk.code),
             @intCast(i),
@@ -420,14 +410,14 @@ pub fn load(bytes: []const u8, deps: LoadDeps) Error!LoadResult {
         .deferred_entries = deferred_entries,
         .deferred_ids = new_deferred_ids,
     };
-    deps.registry.registerNamedBatch(chunks, names, new_chunk_ids, &commit, CommitContext.prepare) catch |e| switch (e) {
+    deps.registry.registerNamedBatchArena(chunks, names, new_chunk_ids, unit_arena, &commit, CommitContext.prepare) catch |e| switch (e) {
         error.OutOfMemory => return error.OutOfMemory,
         error.Unfit => return error.Unfit,
         error.Corrupt => return error.Corrupt,
         error.Stale => return error.Stale,
         else => return error.Uncacheable,
     };
-    loaded_count = 0;
+    unit_arena_owned = false;
 
     return .{
         .top = new_chunk_ids[top_ordinal],

@@ -12,7 +12,11 @@ const builtin = @import("builtin");
 
 const StdSha256 = std.crypto.hash.sha2.Sha256;
 
-const hw_available = builtin.cpu.arch == .x86_64 and builtin.os.tag != .windows;
+const native_hw = builtin.cpu.arch == .x86_64 and
+    std.Target.x86.featureSetHas(builtin.cpu.features, .sha) and
+    std.Target.x86.featureSetHas(builtin.cpu.features, .avx2);
+
+const hw_available = !native_hw and builtin.cpu.arch == .x86_64 and builtin.os.tag != .windows;
 
 const hw = if (hw_available) struct {
     pub const state_bytes = 128;
@@ -83,7 +87,7 @@ fn xgetbv0() u64 {
     return (@as(u64, hi) << 32) | lo;
 }
 
-pub const Sha256 = struct {
+pub const Sha256 = if (native_hw) StdSha256 else struct {
     pub const digest_length = StdSha256.digest_length;
     pub const block_length = StdSha256.block_length;
     pub const Options = StdSha256.Options;
