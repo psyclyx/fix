@@ -238,6 +238,181 @@ pub var str: StrCensus = .{};
 
 pub const long_string_threshold: usize = 64;
 
+/// String-context provenance semiring census (piggybacks on `-Dprof-main`).
+/// Atomic across all workers so multi-worker runs get exact deterministic
+/// totals; zero-cost when `!prof.enabled`.
+pub const ContextCensus = struct {
+    // String concatenation context-cardinality breakdown.
+    concat_like_calls: u64 = 0,
+    concat_like_plain: u64 = 0,
+    concat_like_one_ctx: u64 = 0,
+    concat_like_both_ctx: u64 = 0,
+    concat_stack_calls: u64 = 0,
+    concat_stack_plain: u64 = 0,
+    concat_stack_one_ctx: u64 = 0,
+    concat_stack_multi_ctx: u64 = 0,
+    path_ctx_value_calls: u64 = 0,
+    // appendContextEntry breakdown.
+    append_calls: u64 = 0,
+    append_into_empty: u64 = 0,
+    append_disjoint: u64 = 0,
+    append_collision: u64 = 0,
+    append_scan_steps: u64 = 0,
+    append_max_ctx_len: u64 = 0,
+    // mergeContextValues breakdown.
+    merge_val_calls: u64 = 0,
+    merge_val_same_bits_pre: u64 = 0,
+    merge_val_same_bits_post: u64 = 0,
+    merge_val_both_attrs: u64 = 0,
+    merge_val_non_attrs: u64 = 0,
+    // mergeContextAttrs breakdown.
+    merge_attrs_calls: u64 = 0,
+    merge_attrs_same_id: u64 = 0,
+    merge_attrs_empty_left: u64 = 0,
+    merge_attrs_empty_right: u64 = 0,
+    merge_attrs_disjoint: u64 = 0,
+    merge_attrs_eq_left: u64 = 0,
+    merge_attrs_eq_right: u64 = 0,
+    merge_attrs_key_collisions: u64 = 0,
+    merge_attrs_key_passthrough: u64 = 0,
+    // mergeContextOutputs breakdown.
+    merge_outputs_calls: u64 = 0,
+    merge_outputs_same_id: u64 = 0,
+    merge_outputs_empty_left: u64 = 0,
+    merge_outputs_empty_right: u64 = 0,
+    merge_outputs_single_same: u64 = 0,
+    merge_outputs_eq_left: u64 = 0,
+    merge_outputs_eq_right: u64 = 0,
+    merge_outputs_grew: u64 = 0,
+};
+pub var ctx: ContextCensus = .{};
+
+pub inline fn ctxInc(field: *u64, delta: u64) void {
+    if (comptime !prof.enabled) return;
+    _ = @atomicRmw(u64, field, .Add, delta, .monotonic);
+}
+
+pub inline fn ctxMax(field: *u64, val: u64) void {
+    if (comptime !prof.enabled) return;
+    _ = @atomicRmw(u64, field, .Max, val, .monotonic);
+}
+
+/// VM-side `//` and strict attrset literal merge census (piggybacks on `-Dprof-main`).
+/// Atomic across all workers; zero-cost when `!prof.enabled`.
+pub const MergeOpsCensus = struct {
+    merge_calls: u64 = 0,
+    merge_empty_left: u64 = 0,
+    merge_empty_right: u64 = 0,
+    merge_same_id: u64 = 0,
+    merge_same_id_nonempty: u64 = 0,
+    strict_calls: u64 = 0,
+    strict_empty_left: u64 = 0,
+    strict_empty_right: u64 = 0,
+    strict_same_id: u64 = 0,
+    strict_empty_entries_skipped: u64 = 0,
+    strict_key_collisions: u64 = 0,
+    strict_key_passthrough: u64 = 0,
+};
+pub var merge_ops: MergeOpsCensus = .{};
+
+pub fn reportContextCensus() void {
+    if (comptime !prof.enabled) return;
+    const total = ctx.concat_like_calls + ctx.concat_stack_calls + ctx.append_calls + ctx.merge_attrs_calls + ctx.merge_outputs_calls;
+    if (total == 0) return;
+    std.debug.print(
+        "prof ctx-semiring concat: like={d} (plain={d} one_ctx={d} both_ctx={d}) stack={d} (plain={d} one_ctx={d} multi_ctx={d}) path_ctx_val={d}\n",
+        .{
+            ctx.concat_like_calls,    ctx.concat_like_plain,  ctx.concat_like_one_ctx,  ctx.concat_like_both_ctx,
+            ctx.concat_stack_calls,   ctx.concat_stack_plain, ctx.concat_stack_one_ctx, ctx.concat_stack_multi_ctx,
+            ctx.path_ctx_value_calls,
+        },
+    );
+    std.debug.print(
+        "prof ctx-semiring appendContextEntry: calls={d} into_empty={d} ({d:.1}%) disjoint={d} ({d:.1}%) collision={d} ({d:.1}%) scan_steps={d} max_ctx_len={d}\n",
+        .{
+            ctx.append_calls,
+            ctx.append_into_empty,
+            pct(ctx.append_into_empty, ctx.append_calls),
+            ctx.append_disjoint,
+            pct(ctx.append_disjoint, ctx.append_calls),
+            ctx.append_collision,
+            pct(ctx.append_collision, ctx.append_calls),
+            ctx.append_scan_steps,
+            ctx.append_max_ctx_len,
+        },
+    );
+    std.debug.print(
+        "prof ctx-semiring mergeContextValues: calls={d} same_bits_pre={d} ({d:.1}%) same_bits_post={d} ({d:.1}%) both_attrs={d} non_attrs={d}\n",
+        .{
+            ctx.merge_val_calls,
+            ctx.merge_val_same_bits_pre,
+            pct(ctx.merge_val_same_bits_pre, ctx.merge_val_calls),
+            ctx.merge_val_same_bits_post,
+            pct(ctx.merge_val_same_bits_post, ctx.merge_val_calls),
+            ctx.merge_val_both_attrs,
+            ctx.merge_val_non_attrs,
+        },
+    );
+    std.debug.print(
+        "prof ctx-semiring mergeContextAttrs: calls={d} same_id={d} ({d:.1}%) empty_l={d} empty_r={d} disjoint={d} ({d:.1}%) eq_left={d} ({d:.1}%) eq_right={d} ({d:.1}%) key_coll={d} key_pass={d}\n",
+        .{
+            ctx.merge_attrs_calls,
+            ctx.merge_attrs_same_id,
+            pct(ctx.merge_attrs_same_id, ctx.merge_attrs_calls),
+            ctx.merge_attrs_empty_left,
+            ctx.merge_attrs_empty_right,
+            ctx.merge_attrs_disjoint,
+            pct(ctx.merge_attrs_disjoint, ctx.merge_attrs_calls),
+            ctx.merge_attrs_eq_left,
+            pct(ctx.merge_attrs_eq_left, ctx.merge_attrs_calls),
+            ctx.merge_attrs_eq_right,
+            pct(ctx.merge_attrs_eq_right, ctx.merge_attrs_calls),
+            ctx.merge_attrs_key_collisions,
+            ctx.merge_attrs_key_passthrough,
+        },
+    );
+    std.debug.print(
+        "prof ctx-semiring mergeContextOutputs: calls={d} same_id={d} ({d:.1}%) empty_l={d} empty_r={d} single_same={d} ({d:.1}%) eq_left={d} ({d:.1}%) eq_right={d} ({d:.1}%) grew={d} ({d:.1}%)\n",
+        .{
+            ctx.merge_outputs_calls,
+            ctx.merge_outputs_same_id,
+            pct(ctx.merge_outputs_same_id, ctx.merge_outputs_calls),
+            ctx.merge_outputs_empty_left,
+            ctx.merge_outputs_empty_right,
+            ctx.merge_outputs_single_same,
+            pct(ctx.merge_outputs_single_same, ctx.merge_outputs_calls),
+            ctx.merge_outputs_eq_left,
+            pct(ctx.merge_outputs_eq_left, ctx.merge_outputs_calls),
+            ctx.merge_outputs_eq_right,
+            pct(ctx.merge_outputs_eq_right, ctx.merge_outputs_calls),
+            ctx.merge_outputs_grew,
+            pct(ctx.merge_outputs_grew, ctx.merge_outputs_calls),
+        },
+    );
+}
+
+pub fn reportMergeOpsCensus() void {
+    if (comptime !prof.enabled) return;
+    if (merge_ops.merge_calls == 0 and merge_ops.strict_calls == 0) return;
+    std.debug.print(
+        "prof merge-ops (all workers): merge_attrs={d} (empty_l={d} empty_r={d} same_id={d} same_nonempty={d}) strict_merge={d} (empty_l={d} empty_r={d} same_id={d} empty_entries={d} key_coll={d} key_pass={d})\n",
+        .{
+            merge_ops.merge_calls,
+            merge_ops.merge_empty_left,
+            merge_ops.merge_empty_right,
+            merge_ops.merge_same_id,
+            merge_ops.merge_same_id_nonempty,
+            merge_ops.strict_calls,
+            merge_ops.strict_empty_left,
+            merge_ops.strict_empty_right,
+            merge_ops.strict_same_id,
+            merge_ops.strict_empty_entries_skipped,
+            merge_ops.strict_key_collisions,
+            merge_ops.strict_key_passthrough,
+        },
+    );
+}
+
 /// Census a produced string of `len` bytes (any producer: concat,
 /// substring, readFile, serializers) with its context-ness. Worker-0-only
 /// like the rest of StrCensus; callers gate on `prof.enabled`.

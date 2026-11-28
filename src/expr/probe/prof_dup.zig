@@ -37,8 +37,10 @@ const probe_limit = 32;
 
 var table: ?[]Slot = null;
 var struct_table: ?[]Slot = null;
+var bisim_table: ?[]Slot = null;
 pub var dropped: u64 = 0;
 pub var struct_dropped: u64 = 0;
+pub var bisim_dropped: u64 = 0;
 pub var recorded: u64 = 0;
 
 fn slotsFor(which: *?[]Slot) []Slot {
@@ -62,15 +64,33 @@ fn tableSlots() []Slot {
 /// bit-census cannot see) collide here. The gap between the two tables'
 /// dup mass is the value-memoization ceiling estimate.
 pub fn recordStructural(chunk: u32, hash: u64, cycles: u64) void {
+    recordInto(&struct_table, &struct_dropped, chunk, hash, false, cycles);
+}
+
+/// Deep bisimulation structural census: hashes closures (chunk_id + upvalues),
+/// partial apps, builtin closures, resolved thunks (their WHNF result),
+/// unresolved thunks (target kind + captures), strings by content, attrs and
+/// lists (depth-limited, read-only). Bounds the true structural-sharing ceiling.
+pub fn recordBisim(chunk: u32, hash: u64, memo_eligible: bool, cycles: u64) void {
+    recordInto(&bisim_table, &bisim_dropped, chunk, hash, memo_eligible, cycles);
+}
+
+fn recordInto(which: *?[]Slot, dropped_counter: *u64, chunk: u32, hash: u64, memo_eligible: bool, cycles: u64) void {
     if (comptime !prof.enabled) return;
-    const t = slotsFor(&struct_table);
+    const t = slotsFor(which);
     if (t.len == 0) return;
     var idx: usize = @intCast((hash ^ (@as(u64, chunk) *% 0x9E3779B97F4A7C15)) & (table_len - 1));
     var step: usize = 0;
     while (step < probe_limit) : (step += 1) {
         const slot = &t[idx];
         if (slot.count == 0) {
-            slot.* = .{ .chunk = chunk, .hash = hash, .count = 1, .first_cycles = cycles };
+            slot.* = .{
+                .chunk = chunk,
+                .hash = hash,
+                .count = 1,
+                .memo_eligible = memo_eligible,
+                .first_cycles = cycles,
+            };
             return;
         }
         if (slot.chunk == chunk and slot.hash == hash) {
@@ -80,7 +100,7 @@ pub fn recordStructural(chunk: u32, hash: u64, cycles: u64) void {
         }
         idx = (idx + 1) & (table_len - 1);
     }
-    struct_dropped += 1;
+    dropped_counter.* += 1;
 }
 
 /// Record one completed worker-0 bytecode resolve. `cycles` is the
@@ -121,6 +141,7 @@ pub fn report(registry: *const ChunkRegistry, intern: *const InternTable) void {
     if (comptime !prof.enabled) return;
     reportTable(registry, intern, table orelse return, "value-bits", dropped);
     if (struct_table) |st| reportTable(registry, intern, st, "STRUCTURAL", struct_dropped);
+    if (bisim_table) |bt| reportTable(registry, intern, bt, "BISIM-STRUCT", bisim_dropped);
 }
 
 fn reportTable(registry: *const ChunkRegistry, intern: *const InternTable, t: []Slot, label: []const u8, dropped_n: u64) void {
@@ -130,15 +151,19 @@ fn reportTable(registry: *const ChunkRegistry, intern: *const InternTable, t: []
     var per_chunk = std.AutoHashMap(u32, Agg).init(std.heap.page_allocator);
     defer per_chunk.deinit();
 
+    var unique_keys: u64 = 0;
     var total_resolves: u64 = 0;
     var total_dups: u64 = 0;
+    var total_first_cycles: u64 = 0;
     var total_dup_cycles: u64 = 0;
     var memo_elig_dup_cycles: u64 = 0;
     for (t) |slot| {
         if (slot.count == 0) continue;
+        unique_keys += 1;
         total_resolves += slot.count;
         const dups = slot.count - 1;
         total_dups += dups;
+        total_first_cycles += slot.first_cycles;
         total_dup_cycles += slot.dup_cycles;
         if (slot.memo_eligible) memo_elig_dup_cycles += slot.dup_cycles;
         const gop = per_chunk.getOrPut(slot.chunk) catch continue;
@@ -151,8 +176,19 @@ fn reportTable(registry: *const ChunkRegistry, intern: *const InternTable, t: []
     if (total_resolves == 0) return;
 
     std.debug.print(
-        "prof dup-resolve [{s}] (worker 0, memo-missed only): resolves={d} dup={d} ({d:.1}%) dup_cycles={d} (memo-eligible-key dup_cycles={d}) dropped={d}\n",
-        .{ label, total_resolves, total_dups, pct(total_dups, total_resolves), total_dup_cycles, memo_elig_dup_cycles, dropped_n },
+        "prof dup-resolve [{s}] (worker 0, memo-missed only): resolves={d} unique={d} dup={d} ({d:.1}%) first_cycles={d} dup_cycles={d} ({d:.1}% of resolve_cy, memo-eligible-key dup_cycles={d}) dropped={d}\n",
+        .{
+            label,
+            total_resolves,
+            unique_keys,
+            total_dups,
+            pct(total_dups, total_resolves),
+            total_first_cycles,
+            total_dup_cycles,
+            pct(total_dup_cycles, total_first_cycles + total_dup_cycles),
+            memo_elig_dup_cycles,
+            dropped_n,
+        },
     );
 
     const top_count = 30;

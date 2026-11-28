@@ -325,6 +325,17 @@ pub fn concatStringLike(self: *VM, left: Value, right: Value) !Value {
     else
         try textStringLike(self, right);
     force.rootKeep(self, right_like); // held across appendStringContext forces
+    if (comptime prof.enabled) {
+        prof_census.ctxInc(&prof_census.ctx.concat_like_calls, 1);
+        const l_has = left_like.isContextString() or left_like.isPath();
+        const r_has = right_like.isContextString() or right_like.isPath();
+        if (!l_has and !r_has)
+            prof_census.ctxInc(&prof_census.ctx.concat_like_plain, 1)
+        else if (l_has and r_has)
+            prof_census.ctxInc(&prof_census.ctx.concat_like_both_ctx, 1)
+        else
+            prof_census.ctxInc(&prof_census.ctx.concat_like_one_ctx, 1);
+    }
     var context: std.ArrayListUnmanaged(heap_mod.AttrEntry) = .empty;
     defer context.deinit(self.allocator);
     try appendStringContext(self, &context, left_like);
@@ -382,14 +393,24 @@ pub fn concatStackStrings(self: *VM, count: u32) !Value {
     defer if (count > slice_buf.len) self.allocator.free(slices);
 
     var total: usize = 0;
-    var any_context = false;
+    var ctx_parts: u32 = 0;
     i = 0;
     while (i < count) : (i += 1) {
         const v = self.stack[base + i];
         const s = try stringBytes(self, v);
         slices[i] = s;
         total += s.len;
-        if (v.isContextString()) any_context = true;
+        if (v.isContextString()) ctx_parts += 1;
+    }
+    const any_context = ctx_parts != 0;
+    if (comptime prof.enabled) {
+        prof_census.ctxInc(&prof_census.ctx.concat_stack_calls, 1);
+        if (ctx_parts == 0)
+            prof_census.ctxInc(&prof_census.ctx.concat_stack_plain, 1)
+        else if (ctx_parts == 1)
+            prof_census.ctxInc(&prof_census.ctx.concat_stack_one_ctx, 1)
+        else
+            prof_census.ctxInc(&prof_census.ctx.concat_stack_multi_ctx, 1);
     }
 
     if (comptime prof.enabled) if (self.workerId() == 0)
@@ -563,6 +584,7 @@ pub fn hasStorePathContext(self: *VM, value: Value) !bool {
 }
 
 pub fn pathContextValue(self: *VM) !Value {
+    if (comptime prof.enabled) prof_census.ctxInc(&prof_census.ctx.path_ctx_value_calls, 1);
     const entries = [_]heap_mod.AttrEntry{
         .{ .name = try self.intern.intern("path"), .value = Value.boolVal(true) },
     };

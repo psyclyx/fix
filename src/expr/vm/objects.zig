@@ -11,6 +11,8 @@ const force = @import("force.zig");
 const stack = @import("stack.zig");
 const trace = @import("trace.zig");
 const vm_strings = @import("strings.zig");
+const prof = @import("../probe.zig").prof;
+const prof_census = @import("../probe.zig").prof_census;
 
 const VM = vm_mod.VM;
 
@@ -72,13 +74,46 @@ pub fn buildList(self: *VM, count: u16) !void {
 pub fn mergeAttrs(self: *VM, left: Value, right: Value) !Value {
     if (!left.isAttrs()) return trace.typeErrorExpected(self, "attrs", left);
     if (!right.isAttrs()) return trace.typeErrorExpected(self, "attrs", right);
-    return Value.attrs(try self.heap.mergeAttrsLayered(left.asObjectId(), right.asObjectId()));
+    const left_id = left.asObjectId();
+    const right_id = right.asObjectId();
+    if (comptime prof.enabled) {
+        prof_census.ctxInc(&prof_census.merge_ops.merge_calls, 1);
+        const l = self.heap.get(left_id);
+        const r = self.heap.get(right_id);
+        const l_empty = l.tag() == .attrs and l.attrs.range_len == 0;
+        const r_empty = r.tag() == .attrs and r.attrs.range_len == 0;
+        if (left_id == right_id) {
+            prof_census.ctxInc(&prof_census.merge_ops.merge_same_id, 1);
+            if (!l_empty) prof_census.ctxInc(&prof_census.merge_ops.merge_same_id_nonempty, 1);
+        }
+        if (l_empty) prof_census.ctxInc(&prof_census.merge_ops.merge_empty_left, 1);
+        if (r_empty) prof_census.ctxInc(&prof_census.merge_ops.merge_empty_right, 1);
+    }
+    return Value.attrs(try self.heap.mergeAttrsLayered(left_id, right_id));
 }
 
 pub fn mergeAttrsStrict(self: *VM, left: Value, right: Value) !Value {
     if (!left.isAttrs()) return trace.typeErrorExpected(self, "attrs", left);
     if (!right.isAttrs()) return trace.typeErrorExpected(self, "attrs", right);
-    return Value.attrs(try mergeAttrLiteralObjects(self, left.asObjectId(), right.asObjectId()));
+    const left_id = left.asObjectId();
+    const right_id = right.asObjectId();
+    if (comptime prof.enabled) {
+        prof_census.ctxInc(&prof_census.merge_ops.strict_calls, 1);
+        if (left_id == right_id) prof_census.ctxInc(&prof_census.merge_ops.strict_same_id, 1);
+        const l = self.heap.get(left_id);
+        const r = self.heap.get(right_id);
+        const l_empty = l.tag() == .attrs and l.attrs.range_len == 0;
+        const r_empty = r.tag() == .attrs and r.attrs.range_len == 0;
+        if (l_empty) {
+            prof_census.ctxInc(&prof_census.merge_ops.strict_empty_left, 1);
+            if (!r_empty and r.tag() == .attrs) prof_census.ctxInc(&prof_census.merge_ops.strict_empty_entries_skipped, r.attrs.range_len);
+        }
+        if (r_empty) {
+            prof_census.ctxInc(&prof_census.merge_ops.strict_empty_right, 1);
+            if (!l_empty and l.tag() == .attrs) prof_census.ctxInc(&prof_census.merge_ops.strict_empty_entries_skipped, l.attrs.range_len);
+        }
+    }
+    return Value.attrs(try mergeAttrLiteralObjects(self, left_id, right_id));
 }
 
 pub fn mergeAttrLiteralObjects(self: *VM, left_id: types.ObjectId, right_id: types.ObjectId) anyerror!types.ObjectId {
@@ -108,6 +143,7 @@ pub fn mergeAttrLiteralObjects(self: *VM, left_id: types.ObjectId, right_id: typ
     var out: usize = 0;
     var left_i: usize = 0;
     var right_i: usize = 0;
+    var collisions: u64 = 0;
     while (left_i < left_len and right_i < right_len) {
         const ln = left.names[left_i];
         const rn = right.names[right_i];
@@ -122,6 +158,7 @@ pub fn mergeAttrLiteralObjects(self: *VM, left_id: types.ObjectId, right_id: typ
             out += 1;
             right_i += 1;
         } else {
+            collisions += 1;
             // Duplicate name. `mergeAttrLiteralValue` reads from the
             // heap so it's safe to call while we hold a reserved
             // range — the merge target is its own segment of the
@@ -157,6 +194,10 @@ pub fn mergeAttrLiteralObjects(self: *VM, left_id: types.ObjectId, right_id: typ
         @memcpy(dst.names[out..][0..n], right.names[right_i..]);
         @memcpy(dst.values[out..][0..n], right.values[right_i..]);
         out += n;
+    }
+    if (comptime prof.enabled) {
+        prof_census.ctxInc(&prof_census.merge_ops.strict_key_collisions, collisions);
+        prof_census.ctxInc(&prof_census.merge_ops.strict_key_passthrough, out - collisions);
     }
 
     // Attach the merged position tables: without this, any attrset literal

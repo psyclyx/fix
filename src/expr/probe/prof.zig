@@ -396,6 +396,8 @@ pub fn report(registry: *const ChunkRegistry, intern: *const InternTable) void {
     }
     // String-machinery census.
     prof_census.reportStrConcat();
+    prof_census.reportContextCensus();
+    prof_census.reportMergeOpsCensus();
     // Top builtins by inclusive cycles on main.
     const top_count = 40;
     const BSlot = struct { id: u16, cycles: u64, incl: u64, calls: u64 };
