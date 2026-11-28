@@ -33,6 +33,117 @@ const checksum_seed = common.checksum_seed;
 
 const max_constant_depth = 1024;
 
+// Per-thread 2-way set-associative SLRU cache for short `strtab` strings.
+// Each 2-way set occupies exactly one 64-byte cache line (two 32-byte slots),
+// keyed by `InternTable.token` so recreated/restored tables invalidate cleanly.
+// Way 0 holds promoted (repeated) entries; way 1 absorbs cold first-seen
+// strings so one-shot unique literals do not evict hot identifiers.
+const str_cache_sets: usize = 4096;
+const str_cache_mask: usize = str_cache_sets - 1;
+const str_cache_max_len: usize = 23;
+
+const StrCacheSlot = struct {
+    hash32: u32 = 0,
+    id: types.InternId = 0,
+    len: u8 = 0, // 0 = empty; cached strings always have 1 <= len <= str_cache_max_len
+    bytes: [str_cache_max_len]u8 = @splat(0),
+};
+const StrCacheSet = [2]StrCacheSlot;
+
+comptime {
+    std.debug.assert(@sizeOf(StrCacheSlot) == 32);
+    std.debug.assert(@sizeOf(StrCacheSet) == 64);
+}
+
+threadlocal var str_cache: [str_cache_sets]StrCacheSet align(64) = @splat(.{ .{}, .{} });
+threadlocal var str_cache_token: u64 = 0;
+
+inline fn strSlotMatches(slot: *const StrCacheSlot, tag: u32, s: []const u8) bool {
+    return slot.len == s.len and slot.hash32 == tag and std.mem.eql(u8, slot.bytes[0..s.len], s);
+}
+
+inline fn fillStrSlot(slot: *StrCacheSlot, tag: u32, id: types.InternId, s: []const u8) void {
+    slot.hash32 = tag;
+    slot.id = id;
+    slot.len = @intCast(s.len);
+    @memcpy(slot.bytes[0..s.len], s);
+}
+
+/// Kept `noinline` so the TLS address is formed once per `load` on the OS
+/// thread currently running this fiber (safe across fiber migrations between
+/// loads, while keeping the per-string loop completely call-free on hits).
+noinline fn decodeStrtab(
+    r: *Reader,
+    intern: *runtime.intern.InternTable,
+    strtab: []types.InternId,
+) Error!void {
+    const token = intern.token;
+    if (str_cache_token != token) {
+        @memset(&str_cache, .{ .{}, .{} });
+        str_cache_token = token;
+    }
+    const cache = &str_cache;
+    const bytes = r.bytes;
+    var pos = r.pos;
+    for (strtab) |*out| {
+        if (pos >= bytes.len) {
+            r.pos = pos;
+            return r.corrupt(@src());
+        }
+        const b = bytes[pos];
+        pos += 1;
+        const len: usize = if (b < 0xFF) b else blk: {
+            if (bytes.len - pos < 4) {
+                r.pos = pos;
+                return r.corrupt(@src());
+            }
+            const v = encoding.readU32(bytes, pos);
+            pos += 4;
+            break :blk v;
+        };
+        if (len > bytes.len - pos) {
+            r.pos = pos;
+            return r.corrupt(@src());
+        }
+        const s = bytes[pos .. pos + len];
+        pos += len;
+
+        if (len == 0) {
+            out.* = 0;
+            continue;
+        }
+        if (len <= str_cache_max_len) {
+            const h = std.hash.Wyhash.hash(0, s);
+            const tag: u32 = @truncate(h >> 32);
+            const set = &cache[@truncate(h & str_cache_mask)];
+            if (strSlotMatches(&set[0], tag, s)) {
+                out.* = set[0].id;
+                continue;
+            }
+            if (strSlotMatches(&set[1], tag, s)) {
+                const hit = set[1];
+                set[1] = set[0];
+                set[0] = hit;
+                out.* = hit.id;
+                continue;
+            }
+            const id = intern.intern(s) catch |e| {
+                r.pos = pos;
+                return wrapErr(e);
+            };
+            const target = if (set[0].len == 0) &set[0] else &set[1];
+            fillStrSlot(target, tag, id, s);
+            out.* = id;
+        } else {
+            out.* = intern.intern(s) catch |e| {
+                r.pos = pos;
+                return wrapErr(e);
+            };
+        }
+    }
+    r.pos = pos;
+}
+
 inline fn mapStr(idx: u32, strtab: []const types.InternId, debug: bool) Error!types.InternId {
     if (idx >= strtab.len) return corruptAt(@src(), debug);
     return strtab[idx];
@@ -373,11 +484,7 @@ pub fn load(bytes: []const u8, deps: LoadDeps) Error!LoadResult {
     const scratch = base_arena.allocator();
 
     const strtab = scratch.alloc(types.InternId, strtab_count) catch return error.OutOfMemory;
-    for (strtab) |*slot| {
-        const len = try r.compactU32();
-        const s = try r.bytesN(len);
-        slot.* = deps.intern.intern(s) catch |e| return wrapErr(e);
-    }
+    try decodeStrtab(&r, deps.intern, strtab);
 
     const default_file: ?types.InternId = if (has_default_file)
         try mapStr(default_file_stridx, strtab, r.debug)
