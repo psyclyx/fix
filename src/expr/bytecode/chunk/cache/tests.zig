@@ -94,36 +94,63 @@ fn collectUnit(allocator: std.mem.Allocator, ev: *Engine, top: types.ChunkId) !s
 fn firstChunkCode(bytes: []u8) Error![]u8 {
     var r: Reader = .{ .bytes = bytes };
     _ = try r.bytesN(checksum_end);
-    _ = try r.u32_(); // chunk count
+    const chunk_count = try r.u32_();
     const deferred_count = try r.u32_();
     const scope_count = try r.u32_();
     const string_count = try r.u32_();
     const name_count = try r.u32_();
     _ = try r.u32_(); // top ordinal
+    _ = try r.bytesN(common.header_size - r.pos); // unit flags, default file, section totals
     var i: u32 = 0;
-    while (i < string_count) : (i += 1) _ = try r.bytesN(try r.u32_());
-    i = 0;
-    while (i < name_count) : (i += 1) _ = try r.bytesN(9);
+    while (i < string_count) : (i += 1) _ = try r.bytesN(try r.compactU32());
+    _ = try r.bytesN(@as(usize, name_count) * 9);
     i = 0;
     while (i < scope_count) : (i += 1) _ = try r.bytesN(@as(usize, try r.u16_()) * 7);
     _ = try r.bytesN(@as(usize, deferred_count) * 18);
 
-    _ = try r.bytesN(4 + 2 + 2 + 1 + 8 + 8 + 1 + 1 + 1 + 1 + 2);
-    switch (try r.u8_()) {
-        0 => {},
-        1 => _ = try r.bytesN(4),
-        2 => _ = try r.bytesN(6),
-        else => return error.Corrupt,
+    // Walk chunk metadata records to reach `code_blob`, capturing chunk 0's length.
+    var first_len: usize = 0;
+    i = 0;
+    while (i < chunk_count) : (i += 1) {
+        const prefix = try r.bytesN(10);
+        const flags = encoding.readU16(prefix, 0);
+        const code_len_small = encoding.readU16(prefix, 8);
+        const code_len: usize = if (code_len_small < 0xFFFF) code_len_small else try r.u32_();
+        if (i == 0) first_len = code_len;
+        if ((flags & common.chunk_flag_non_default_arity) != 0) _ = try r.bytesN(3);
+        if ((flags & common.chunk_flag_has_forced_upvalues) != 0) _ = try r.bytesN(8);
+        if ((flags & common.chunk_flag_deep_differs) != 0) _ = try r.bytesN(8);
+        if ((flags & common.chunk_flag_has_strict_via_upvalue) != 0) _ = try r.bytesN(2);
+        const lp_tag = (flags & common.chunk_flag_lp_mask) >> common.chunk_flag_lp_shift;
+        switch (lp_tag) {
+            0 => {},
+            1 => _ = try r.bytesN(4),
+            2 => _ = try r.bytesN(5),
+            else => return error.Corrupt,
+        }
+        if ((flags & common.chunk_flag_has_body_span) != 0) {
+            if ((flags & common.chunk_flag_body_span_compact) != 0) {
+                _ = try r.bytesN(12);
+            } else {
+                if (try r.u8_() != 0) _ = try r.bytesN(4);
+                _ = try r.bytesN(16);
+            }
+        }
+        if ((flags & common.chunk_flag_has_consts) != 0) _ = try r.compactU32();
+        if ((flags & common.chunk_flag_has_attrs) != 0) {
+            _ = try r.compactU32();
+            _ = try r.compactU32();
+        }
+        if ((flags & common.chunk_flag_has_fargs) != 0) {
+            _ = try r.compactU32();
+            _ = try r.compactU32();
+        }
+        if ((flags & common.chunk_flag_has_caps) != 0) _ = try r.compactU32();
+        if ((flags & common.chunk_flag_has_smap) != 0) _ = try r.compactU32();
     }
-    if (try r.u8_() != 0) {
-        const has_file = try r.u8_();
-        if (has_file != 0) _ = try r.bytesN(4);
-        _ = try r.bytesN(16);
-    }
-    const len = try r.u32_();
     const start = r.pos;
-    _ = try r.bytesN(len);
-    return bytes[start .. start + len];
+    _ = try r.bytesN(first_len);
+    return bytes[start .. start + first_len];
 }
 
 fn refreshChecksum(bytes: []u8) void {

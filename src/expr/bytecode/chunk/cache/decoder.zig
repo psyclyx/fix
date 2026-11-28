@@ -33,12 +33,12 @@ const checksum_seed = common.checksum_seed;
 
 const max_constant_depth = 1024;
 
-fn mapStr(idx: u32, strtab: []const types.InternId, debug: bool) Error!types.InternId {
+inline fn mapStr(idx: u32, strtab: []const types.InternId, debug: bool) Error!types.InternId {
     if (idx >= strtab.len) return corruptAt(@src(), debug);
     return strtab[idx];
 }
 
-fn validateName(biased: u32, name_node_count: u32, debug: bool) Error!NameId {
+inline fn validateName(biased: u32, name_node_count: u32, debug: bool) Error!NameId {
     if (biased > name_node_count) return corruptAt(@src(), debug);
     return biased;
 }
@@ -52,24 +52,59 @@ fn readBoolByte(r: *Reader) Error!bool {
 fn readSpan(r: *Reader, strtab: []const types.InternId) Error!Chunk.SourceSpan {
     const has_file = try readBoolByte(r);
     const file: ?types.InternId = if (has_file) try mapStr(try r.u32_(), strtab, r.debug) else null;
-    const offset = try r.u32_();
-    const len = try r.u32_();
-    const line = try r.u32_();
-    const column = try r.u32_();
-    return .{ .file = file, .offset = offset, .len = len, .line = line, .column = column };
+    const raw = try r.bytesN(16);
+    return .{
+        .file = file,
+        .offset = encoding.readU32(raw, 0),
+        .len = encoding.readU32(raw, 4),
+        .line = encoding.readU32(raw, 8),
+        .column = encoding.readU32(raw, 12),
+    };
 }
 
-fn readOptSpan(r: *Reader, strtab: []const types.InternId) Error!?Chunk.SourceSpan {
-    if (!(try readBoolByte(r))) return null;
-    return try readSpan(r, strtab);
-}
-
-fn readAttrPosEntry(r: *Reader, strtab: []const types.InternId) Error!AttrPosEntry {
-    const name = try mapStr(try r.u32_(), strtab, r.debug);
-    const file = try mapStr(try r.u32_(), strtab, r.debug);
-    const line = try r.u32_();
-    const column = try r.u32_();
-    return .{ .name = name, .pos = .{ .file = file, .line = line, .column = column } };
+fn decodeAttrPosSection(
+    r: *Reader,
+    dst: []AttrPosEntry,
+    strtab: []const types.InternId,
+    default_file: ?types.InternId,
+    omit_file: bool,
+) Error!void {
+    if (dst.len == 0) return;
+    if (omit_file) {
+        const file_id = default_file orelse return r.corrupt(@src());
+        const raw = try r.bytesN(dst.len * 12);
+        var p: usize = 0;
+        for (dst) |*e| {
+            const name_idx = encoding.readU32(raw, p);
+            if (name_idx >= strtab.len) return r.corrupt(@src());
+            e.* = .{
+                .name = strtab[name_idx],
+                .pos = .{
+                    .file = file_id,
+                    .line = encoding.readU32(raw, p + 4),
+                    .column = encoding.readU32(raw, p + 8),
+                },
+            };
+            p += 12;
+        }
+    } else {
+        const raw = try r.bytesN(dst.len * 16);
+        var p: usize = 0;
+        for (dst) |*e| {
+            const name_idx = encoding.readU32(raw, p);
+            const file_idx = encoding.readU32(raw, p + 4);
+            if (name_idx >= strtab.len or file_idx >= strtab.len) return r.corrupt(@src());
+            e.* = .{
+                .name = strtab[name_idx],
+                .pos = .{
+                    .file = strtab[file_idx],
+                    .line = encoding.readU32(raw, p + 8),
+                    .column = encoding.readU32(raw, p + 12),
+                },
+            };
+            p += 16;
+        }
+    }
 }
 
 fn readConstant(r: *Reader, heap: *ObjectHeap, strtab: []const types.InternId, scratch: std.mem.Allocator, depth: usize) Error!Value {
@@ -91,16 +126,25 @@ fn readConstant(r: *Reader, heap: *ObjectHeap, strtab: []const types.InternId, s
         6 => return Value.path(try mapStr(try r.u32_(), strtab, r.debug)),
         7 => {
             const count = try r.u32_();
-            const entries = scratch.alloc(AttrEntry, count) catch return error.OutOfMemory;
+            if (count > (r.bytes.len - r.pos) / 5) return r.corrupt(@src());
+            var stack_entries: [16]AttrEntry = undefined;
+            const entries = if (count <= stack_entries.len)
+                stack_entries[0..count]
+            else
+                scratch.alloc(AttrEntry, count) catch return error.OutOfMemory;
             for (entries) |*e| {
                 const name = try mapStr(try r.u32_(), strtab, r.debug);
                 const val = try readConstant(r, heap, strtab, scratch, depth + 1);
                 e.* = .{ .name = name, .value = val };
             }
             const position_count = try r.u32_();
-            if (position_count > count) return r.corrupt(@src());
-            const positions = scratch.alloc(AttrPosEntry, position_count) catch return error.OutOfMemory;
-            for (positions) |*position| position.* = try readAttrPosEntry(r, strtab);
+            if (position_count > count or position_count > (r.bytes.len - r.pos) / 16) return r.corrupt(@src());
+            var stack_positions: [16]AttrPosEntry = undefined;
+            const positions = if (position_count <= stack_positions.len)
+                stack_positions[0..position_count]
+            else
+                scratch.alloc(AttrPosEntry, position_count) catch return error.OutOfMemory;
+            try decodeAttrPosSection(r, positions, strtab, null, false);
             // Both arrays were serialized in the writer's intern order;
             // `addAttrsWithPositions` restores the reader's order for both.
             const id = heap.addAttrsWithPositions(entries, positions) catch |e| return wrapErr(e);
@@ -108,7 +152,12 @@ fn readConstant(r: *Reader, heap: *ObjectHeap, strtab: []const types.InternId, s
         },
         8 => {
             const count = try r.u32_();
-            const items = scratch.alloc(Value, count) catch return error.OutOfMemory;
+            if (count > r.bytes.len - r.pos) return r.corrupt(@src());
+            var stack_items: [16]Value = undefined;
+            const items = if (count <= stack_items.len)
+                stack_items[0..count]
+            else
+                scratch.alloc(Value, count) catch return error.OutOfMemory;
             for (items) |*it| it.* = try readConstant(r, heap, strtab, scratch, depth + 1);
             const id = heap.addList(items) catch |e| return wrapErr(e);
             return Value.list(id);
@@ -118,131 +167,96 @@ fn readConstant(r: *Reader, heap: *ObjectHeap, strtab: []const types.InternId, s
     }
 }
 
-const LoadedChunk = struct {
-    name: NameId,
-    chunk: Chunk,
+const UnitSlabs = struct {
+    chunks: []Chunk,
+    consts: []Value,
+    fargs: []AttrEntry,
+    attr_pos: []AttrPosEntry,
+    farg_pos: []AttrPosEntry,
+    smap: []Chunk.SourceMapEntry,
+    attr_names: []types.InternId,
+    code: []u8,
+    caps: []u8,
 };
 
-fn decodeChunk(
-    r: *Reader,
-    deps: LoadDeps,
+fn alignUp(off: usize, comptime T: type) usize {
+    return std.mem.alignForward(usize, off, @alignOf(T));
+}
+
+fn allocUnitSlabs(
     unit_alloc: std.mem.Allocator,
-    strtab: []const types.InternId,
-    name_node_count: u32,
-    scratch: std.mem.Allocator,
-) Error!LoadedChunk {
-    const name_id = try validateName(try r.u32_(), name_node_count, r.debug);
+    chunk_count: usize,
+    total_code_bytes: usize,
+    total_const_count: usize,
+    total_attr_names: usize,
+    total_attr_pos: usize,
+    total_fargs: usize,
+    total_farg_pos: usize,
+    total_capture_bytes: usize,
+    total_source_map: usize,
+) Error!UnitSlabs {
+    const max_align = comptime @max(
+        @alignOf(Chunk),
+        @max(
+            @alignOf(Value),
+            @max(
+                @alignOf(AttrEntry),
+                @max(@alignOf(AttrPosEntry), @alignOf(Chunk.SourceMapEntry)),
+            ),
+        ),
+    );
+    var off: usize = 0;
+    const chunks_off = off;
+    off += chunk_count * @sizeOf(Chunk);
+    const consts_off = alignUp(off, Value);
+    off = consts_off + total_const_count * @sizeOf(Value);
+    const fargs_off = alignUp(off, AttrEntry);
+    off = fargs_off + total_fargs * @sizeOf(AttrEntry);
+    const attr_pos_off = alignUp(off, AttrPosEntry);
+    off = attr_pos_off + total_attr_pos * @sizeOf(AttrPosEntry);
+    const farg_pos_off = alignUp(off, AttrPosEntry);
+    off = farg_pos_off + total_farg_pos * @sizeOf(AttrPosEntry);
+    const smap_off = alignUp(off, Chunk.SourceMapEntry);
+    off = smap_off + total_source_map * @sizeOf(Chunk.SourceMapEntry);
+    const attr_names_off = alignUp(off, types.InternId);
+    off = attr_names_off + total_attr_names * @sizeOf(types.InternId);
+    const code_off = off;
+    off = code_off + total_code_bytes;
+    const caps_off = off;
+    off = caps_off + total_capture_bytes;
 
-    const local_count = try r.u16_();
-    const arity = try r.u16_();
-    const strict_params = try r.u8_();
-    if (arity == 0 or arity > types.max_uncurry_arity) return r.corrupt(@src());
-    if (arity > 1 and local_count < arity) return r.corrupt(@src());
-    if (arity == 1 and strict_params != 0) return r.corrupt(@src());
-    if (arity > 1) {
-        const allowed: u8 = if (arity >= 8) std.math.maxInt(u8) else (@as(u8, 1) << @intCast(arity)) - 1;
-        if (strict_params & ~allowed != 0) return r.corrupt(@src());
-    }
+    // Single contiguous allocation for the entire unit: zero per-chunk
+    // allocator vtable traffic and zero ArenaAllocator geometric slack.
+    const raw = unit_alloc.alignedAlloc(u8, .fromByteUnits(max_align), off) catch return error.OutOfMemory;
+    const base = raw.ptr;
 
-    const forced = try r.u64_();
-    const deep = try r.u64_();
-    const body_is_substantial = try readBoolByte(r);
-    const spec_band_small = try readBoolByte(r);
-    const strict_param = try readBoolByte(r);
-    const svu_present = try readBoolByte(r);
-    const svu_val = try r.u16_();
-    const strict_via_upvalue: ?u16 = if (svu_present) svu_val else null;
-
-    const lp_tag = try r.u8_();
-    const lambda_pattern: model.LambdaPattern = switch (lp_tag) {
-        0 => .none,
-        1 => .{ .var_pat = try mapStr(try r.u32_(), strtab, r.debug) },
-        2 => blk: {
-            const bind_id = try mapStr(try r.u32_(), strtab, r.debug);
-            const has_bind = try readBoolByte(r);
-            const ellipsis = try readBoolByte(r);
-            break :blk .{ .attrs_pat = .{ .bind_name = bind_id, .has_bind = has_bind, .ellipsis = ellipsis } };
-        },
-        else => return r.corrupt(@src()),
-    };
-
-    const body_span = try readOptSpan(r, strtab);
-
-    const code_len = try r.u32_();
-    const code_src = try r.bytesN(code_len);
-    const code = unit_alloc.dupe(u8, code_src) catch return error.OutOfMemory;
-
-    const const_count = try r.u32_();
-    const constants = unit_alloc.alloc(Value, const_count) catch return error.OutOfMemory;
-    for (constants) |*c| c.* = try readConstant(r, deps.heap, strtab, scratch, 0);
-
-    const attr_names_count = try r.u32_();
-    const attr_names = unit_alloc.alloc(types.InternId, attr_names_count) catch return error.OutOfMemory;
-    for (attr_names) |*a| a.* = try mapStr(try r.u32_(), strtab, r.debug);
-
-    const attr_pos_count = try r.u32_();
-    const attr_pos = unit_alloc.alloc(AttrPosEntry, attr_pos_count) catch return error.OutOfMemory;
-    for (attr_pos) |*e| e.* = try readAttrPosEntry(r, strtab);
-
-    const function_args_count = try r.u32_();
-    const function_args = unit_alloc.alloc(AttrEntry, function_args_count) catch return error.OutOfMemory;
-    for (function_args) |*e| {
-        const name = try mapStr(try r.u32_(), strtab, r.debug);
-        const is_bool = try readBoolByte(r);
-        e.* = .{ .name = name, .value = Value.boolVal(is_bool) };
-    }
-
-    const function_arg_pos_count = try r.u32_();
-    const function_arg_pos = unit_alloc.alloc(AttrPosEntry, function_arg_pos_count) catch return error.OutOfMemory;
-    for (function_arg_pos) |*e| e.* = try readAttrPosEntry(r, strtab);
-
-    const capture_bytes_len = try r.u32_();
-    const capture_src = try r.bytesN(capture_bytes_len);
-    if (capture_src.len % 3 != 0) return r.corrupt(@src());
-    {
-        var ci: usize = 0;
-        while (ci < capture_src.len) : (ci += 3) {
-            if (capture_src[ci] > 1) return r.corrupt(@src());
+    const sliceAt = struct {
+        fn f(comptime T: type, ptr: [*]u8, byte_off: usize, count: usize) []T {
+            if (count == 0) return &.{};
+            const typed: [*]T = @ptrCast(@alignCast(ptr + byte_off));
+            return typed[0..count];
         }
-    }
-    const capture_bytes = unit_alloc.dupe(u8, capture_src) catch return error.OutOfMemory;
+    }.f;
 
-    const source_map_count = try r.u32_();
-    const source_map = unit_alloc.alloc(Chunk.SourceMapEntry, source_map_count) catch return error.OutOfMemory;
-    for (source_map) |*sm| {
-        const start = try r.u32_();
-        const end = try r.u32_();
-        if (start > end or end > code.len) return r.corrupt(@src());
-        const span = try readSpan(r, strtab);
-        sm.* = .{ .start = start, .end = end, .span = span };
-    }
-
-    const chunk: Chunk = .{
-        .code = code,
-        .constants = constants,
-        .local_count = local_count,
-        .arity = arity,
-        .strict_params = strict_params,
-        .scheduling = .{
-            .body_is_substantial = body_is_substantial,
-            .spec_band_small = spec_band_small,
-            .strictness = .{ .forced_upvalues = forced, .deep_upvalues = deep },
-            // Recomputed in the batch prepare step after ordinal remapping.
-            .trivial = .none,
-            .strict_param = strict_param,
-            .strict_via_upvalue = strict_via_upvalue,
-        },
-        .function_args = function_args,
-        .function_arg_pos = function_arg_pos,
-        .attr_pos = attr_pos,
-        .attr_names = attr_names,
-        .capture_bytes = capture_bytes,
-        .source_map = source_map,
-        .body_span = body_span,
-        .lambda_pattern = lambda_pattern,
+    return .{
+        .chunks = sliceAt(Chunk, base, chunks_off, chunk_count),
+        .consts = sliceAt(Value, base, consts_off, total_const_count),
+        .fargs = sliceAt(AttrEntry, base, fargs_off, total_fargs),
+        .attr_pos = sliceAt(AttrPosEntry, base, attr_pos_off, total_attr_pos),
+        .farg_pos = sliceAt(AttrPosEntry, base, farg_pos_off, total_farg_pos),
+        .smap = sliceAt(Chunk.SourceMapEntry, base, smap_off, total_source_map),
+        .attr_names = sliceAt(types.InternId, base, attr_names_off, total_attr_names),
+        .code = sliceAt(u8, base, code_off, total_code_bytes),
+        .caps = sliceAt(u8, base, caps_off, total_capture_bytes),
     };
+}
 
-    return .{ .name = name_id, .chunk = chunk };
+fn takeSlice(comptime T: type, slab: []T, cursor: *usize, count: usize, debug: bool) Error![]T {
+    if (count == 0) return &.{};
+    if (count > slab.len - cursor.*) return corruptAt(@src(), debug);
+    const out = slab[cursor.* .. cursor.* + count];
+    cursor.* += count;
+    return out;
 }
 
 const CommitContext = struct {
@@ -303,13 +317,56 @@ pub fn load(bytes: []const u8, deps: LoadDeps) Error!LoadResult {
     // write or bit flip never reaches the operand decoders.
     const sum = try r.u64_();
     if (sum != std.hash.Wyhash.hash(checksum_seed, bytes[checksum_end..])) return r.corrupt(@src());
-    const chunk_count = try r.u32_();
-    const deferred_count = try r.u32_();
-    const scope_count = try r.u32_();
-    const strtab_count = try r.u32_();
-    const name_node_count = try r.u32_();
-    const top_ordinal = try r.u32_();
+
+    const hdr = try r.bytesN(common.header_size - checksum_end);
+    const chunk_count = encoding.readU32(hdr, 0);
+    const deferred_count = encoding.readU32(hdr, 4);
+    const scope_count = encoding.readU32(hdr, 8);
+    const strtab_count = encoding.readU32(hdr, 12);
+    const name_node_count = encoding.readU32(hdr, 16);
+    const top_ordinal = encoding.readU32(hdr, 20);
+    const unit_flags = encoding.readU32(hdr, 24);
+    const default_file_stridx = encoding.readU32(hdr, 28);
+    const total_code_bytes = encoding.readU32(hdr, 32);
+    const total_const_count = encoding.readU32(hdr, 36);
+    const total_attr_names = encoding.readU32(hdr, 40);
+    const total_attr_pos = encoding.readU32(hdr, 44);
+    const total_fargs = encoding.readU32(hdr, 48);
+    const total_farg_pos = encoding.readU32(hdr, 52);
+    const total_capture_bytes = encoding.readU32(hdr, 56);
+    const total_source_map = encoding.readU32(hdr, 60);
+
     if (chunk_count == 0 or top_ordinal >= chunk_count) return r.corrupt(@src());
+    if (unit_flags & ~common.unit_flags_valid_mask != 0) return r.corrupt(@src());
+    if (total_capture_bytes % 3 != 0) return r.corrupt(@src());
+
+    const smap_compact = (unit_flags & common.unit_flag_smap_compact) != 0;
+    const attr_pos_default_file = (unit_flags & common.unit_flag_attr_pos_default_file) != 0;
+    const has_default_file = (unit_flags & common.unit_flag_has_default_file) != 0;
+    if (attr_pos_default_file and !has_default_file) return r.corrupt(@src());
+    if (!has_default_file and default_file_stridx != std.math.maxInt(u32)) return r.corrupt(@src());
+
+    // Bound every header total against remaining wire bytes BEFORE allocating
+    // scratch or slab buffers so a corrupt header cannot trigger OOM.
+    {
+        const attr_pos_stride: u64 = if (attr_pos_default_file) 12 else 16;
+        const smap_min_stride: u64 = if (smap_compact) 16 else 25;
+        const min_wire: u64 =
+            @as(u64, strtab_count) +
+            @as(u64, name_node_count) * 9 +
+            @as(u64, scope_count) * 2 +
+            @as(u64, deferred_count) * 18 +
+            @as(u64, chunk_count) * 10 +
+            @as(u64, total_code_bytes) +
+            @as(u64, total_capture_bytes) +
+            @as(u64, total_attr_names) * 4 +
+            @as(u64, total_attr_pos) * attr_pos_stride +
+            @as(u64, total_fargs) * 5 +
+            @as(u64, total_farg_pos) * attr_pos_stride +
+            @as(u64, total_const_count) +
+            @as(u64, total_source_map) * smap_min_stride;
+        if (min_wire > bytes.len - r.pos) return r.corrupt(@src());
+    }
 
     var base_arena = arena_mod.ArenaAllocator.init(deps.allocator);
     defer base_arena.deinit();
@@ -317,21 +374,24 @@ pub fn load(bytes: []const u8, deps: LoadDeps) Error!LoadResult {
 
     const strtab = scratch.alloc(types.InternId, strtab_count) catch return error.OutOfMemory;
     for (strtab) |*slot| {
-        const len = try r.u32_();
+        const len = try r.compactU32();
         const s = try r.bytesN(len);
         slot.* = deps.intern.intern(s) catch |e| return wrapErr(e);
     }
 
-    const name_bytes_len = std.math.mul(usize, name_node_count, 9) catch return r.corrupt(@src());
-    const name_raw = try r.bytesN(name_bytes_len);
+    const default_file: ?types.InternId = if (has_default_file)
+        try mapStr(default_file_stridx, strtab, r.debug)
+    else
+        null;
+
+    const name_raw = try r.bytesN(@as(usize, name_node_count) * 9);
     const name_nodes = scratch.alloc(name_tree.NameTree.Node, name_node_count) catch return error.OutOfMemory;
     for (name_nodes, 0..) |*slot, i| {
         const off = i * 9;
         const parent_biased = encoding.readU32(name_raw, off);
         const seg_stridx = encoding.readU32(name_raw, off + 4);
         const syn_byte = name_raw[off + 8];
-        if (syn_byte > 1) return r.corrupt(@src());
-        if (parent_biased > i) return r.corrupt(@src()); // parent must precede child (0 or 1..=i)
+        if (syn_byte > 1 or parent_biased > i) return r.corrupt(@src());
         const seg_id = try mapStr(seg_stridx, strtab, r.debug);
         slot.* = .{
             .parent = parent_biased,
@@ -343,12 +403,14 @@ pub fn load(bytes: []const u8, deps: LoadDeps) Error!LoadResult {
     const scopes = scratch.alloc([]const Capture, scope_count) catch return error.OutOfMemory;
     for (scopes) |*scope| {
         const capture_count = try r.u16_();
+        const cap_raw = try r.bytesN(@as(usize, capture_count) * 7);
         const caps = scratch.alloc(Capture, capture_count) catch return error.OutOfMemory;
-        for (caps) |*cap| {
-            const kind_byte = try r.u8_();
+        for (caps, 0..) |*cap, ci| {
+            const off = ci * 7;
+            const kind_byte = cap_raw[off];
             if (kind_byte > 1) return r.corrupt(@src());
-            const index = try r.u16_();
-            const nid = try mapStr(try r.u32_(), strtab, r.debug);
+            const index = encoding.readU16(cap_raw, off + 1);
+            const nid = try mapStr(encoding.readU32(cap_raw, off + 3), strtab, r.debug);
             cap.* = .{
                 .name = deps.intern.get(nid),
                 .name_id = nid,
@@ -363,14 +425,16 @@ pub fn load(bytes: []const u8, deps: LoadDeps) Error!LoadResult {
     if (deferred_count > 0) {
         const base_path = deps.deferred.internPath(deps.base_path) catch |e| return wrapErr(e);
         const source_path = deps.deferred.internPath(deps.source_path) catch |e| return wrapErr(e);
-        for (deferred_entries) |*entry| {
-            const offset = try r.u32_();
-            const span_len = try r.u32_();
+        const def_raw = try r.bytesN(@as(usize, deferred_count) * 18);
+        for (deferred_entries, 0..) |*entry, di| {
+            const off = di * 18;
+            const offset = encoding.readU32(def_raw, off);
+            const span_len = encoding.readU32(def_raw, off + 4);
             const span_end = std.math.add(u32, offset, span_len) catch return r.corrupt(@src());
             if (@as(usize, span_end) > deps.source.len) return r.corrupt(@src());
-            const name_biased = try r.u32_();
-            const with_count = try r.u16_();
-            const scope_ordinal = try r.u32_();
+            const name_biased = encoding.readU32(def_raw, off + 8);
+            const with_count = encoding.readU16(def_raw, off + 12);
+            const scope_ordinal = encoding.readU32(def_raw, off + 14);
             if (scope_ordinal >= scope_count) return r.corrupt(@src());
             if (with_count > scopes[scope_ordinal].len) return r.corrupt(@src());
 
@@ -396,13 +460,221 @@ pub fn load(bytes: []const u8, deps: LoadDeps) Error!LoadResult {
     errdefer if (unit_arena_owned) unit_arena.deinit();
     const unit_alloc = unit_arena.allocator();
 
+    const slabs = try allocUnitSlabs(
+        unit_alloc,
+        chunk_count,
+        total_code_bytes,
+        total_const_count,
+        total_attr_names,
+        total_attr_pos,
+        total_fargs,
+        total_farg_pos,
+        total_capture_bytes,
+        total_source_map,
+    );
+
     const new_chunk_ids = scratch.alloc(types.ChunkId, chunk_count) catch return error.OutOfMemory;
     const names = scratch.alloc(NameId, chunk_count) catch return error.OutOfMemory;
-    const chunks = unit_alloc.alloc(Chunk, chunk_count) catch return error.OutOfMemory;
-    for (names, chunks) |*name, *chunk| {
-        const item = try decodeChunk(&r, deps, unit_alloc, strtab, name_node_count, scratch);
-        name.* = item.name;
-        chunk.* = item.chunk;
+
+    // Decode compact chunk metadata and assign contiguous slices out of `slabs`.
+    var code_pos: usize = 0;
+    var const_pos: usize = 0;
+    var attr_names_pos: usize = 0;
+    var attr_pos_pos: usize = 0;
+    var fargs_pos: usize = 0;
+    var farg_pos_pos: usize = 0;
+    var caps_pos: usize = 0;
+    var smap_pos: usize = 0;
+
+    for (names, slabs.chunks) |*name_out, *chunk_out| {
+        const prefix = try r.bytesN(10);
+        const flags = encoding.readU16(prefix, 0);
+        const name_id = try validateName(encoding.readU32(prefix, 2), name_node_count, r.debug);
+        const local_count = encoding.readU16(prefix, 6);
+        const code_len_small = encoding.readU16(prefix, 8);
+        const code_len: usize = if (code_len_small < 0xFFFF) code_len_small else try r.u32_();
+
+        var arity: u16 = 1;
+        var strict_params: u8 = 0;
+        if ((flags & common.chunk_flag_non_default_arity) != 0) {
+            const ar_raw = try r.bytesN(3);
+            arity = encoding.readU16(ar_raw, 0);
+            strict_params = ar_raw[2];
+            if (arity == 0 or arity > types.max_uncurry_arity) return r.corrupt(@src());
+            if (arity > 1 and local_count < arity) return r.corrupt(@src());
+            if (arity == 1 and strict_params != 0) return r.corrupt(@src());
+            if (arity > 1) {
+                const allowed: u8 = if (arity >= 8) std.math.maxInt(u8) else (@as(u8, 1) << @intCast(arity)) - 1;
+                if (strict_params & ~allowed != 0) return r.corrupt(@src());
+            }
+        }
+
+        const forced: u64 = if ((flags & common.chunk_flag_has_forced_upvalues) != 0) try r.u64_() else 0;
+        const deep: u64 = if ((flags & common.chunk_flag_deep_differs) != 0) try r.u64_() else forced;
+        const strict_via_upvalue: ?u16 = if ((flags & common.chunk_flag_has_strict_via_upvalue) != 0) try r.u16_() else null;
+
+        const lp_tag = (flags & common.chunk_flag_lp_mask) >> common.chunk_flag_lp_shift;
+        const lambda_pattern: model.LambdaPattern = switch (lp_tag) {
+            0 => .none,
+            1 => .{ .var_pat = try mapStr(try r.u32_(), strtab, r.debug) },
+            2 => blk: {
+                const ap_raw = try r.bytesN(5);
+                const bind_id = try mapStr(encoding.readU32(ap_raw, 0), strtab, r.debug);
+                const bits = ap_raw[4];
+                if (bits > 3) return r.corrupt(@src());
+                break :blk .{ .attrs_pat = .{
+                    .bind_name = bind_id,
+                    .has_bind = (bits & 1) != 0,
+                    .ellipsis = (bits & 2) != 0,
+                } };
+            },
+            else => return r.corrupt(@src()),
+        };
+
+        const has_body_span = (flags & common.chunk_flag_has_body_span) != 0;
+        const body_span_compact = (flags & common.chunk_flag_body_span_compact) != 0;
+        if (body_span_compact and !has_body_span) return r.corrupt(@src());
+        const body_span: ?Chunk.SourceSpan = if (!has_body_span) null else if (body_span_compact) blk: {
+            const bs_raw = try r.bytesN(12);
+            break :blk .{
+                .file = default_file,
+                .offset = encoding.readU32(bs_raw, 0),
+                .len = encoding.readU16(bs_raw, 4),
+                .column = encoding.readU16(bs_raw, 6),
+                .line = encoding.readU32(bs_raw, 8),
+            };
+        } else try readSpan(&r, strtab);
+
+        const const_count: usize = if ((flags & common.chunk_flag_has_consts) != 0) try r.compactU32() else 0;
+        var attr_names_count: usize = 0;
+        var attr_pos_count: usize = 0;
+        if ((flags & common.chunk_flag_has_attrs) != 0) {
+            attr_names_count = try r.compactU32();
+            attr_pos_count = try r.compactU32();
+        }
+        var fargs_count: usize = 0;
+        var farg_pos_count: usize = 0;
+        if ((flags & common.chunk_flag_has_fargs) != 0) {
+            fargs_count = try r.compactU32();
+            farg_pos_count = try r.compactU32();
+        }
+        const caps_len: usize = if ((flags & common.chunk_flag_has_caps) != 0) try r.compactU32() else 0;
+        if (caps_len % 3 != 0) return r.corrupt(@src());
+        const smap_count: usize = if ((flags & common.chunk_flag_has_smap) != 0) try r.compactU32() else 0;
+
+        name_out.* = name_id;
+        chunk_out.* = .{
+            .code = try takeSlice(u8, slabs.code, &code_pos, code_len, r.debug),
+            .constants = try takeSlice(Value, slabs.consts, &const_pos, const_count, r.debug),
+            .local_count = local_count,
+            .arity = arity,
+            .strict_params = strict_params,
+            .scheduling = .{
+                .body_is_substantial = (flags & common.chunk_flag_body_is_substantial) != 0,
+                .spec_band_small = (flags & common.chunk_flag_spec_band_small) != 0,
+                .strictness = .{ .forced_upvalues = forced, .deep_upvalues = deep },
+                .trivial = .none,
+                .strict_param = (flags & common.chunk_flag_strict_param) != 0,
+                .strict_via_upvalue = strict_via_upvalue,
+            },
+            .function_args = try takeSlice(AttrEntry, slabs.fargs, &fargs_pos, fargs_count, r.debug),
+            .function_arg_pos = try takeSlice(AttrPosEntry, slabs.farg_pos, &farg_pos_pos, farg_pos_count, r.debug),
+            .attr_pos = try takeSlice(AttrPosEntry, slabs.attr_pos, &attr_pos_pos, attr_pos_count, r.debug),
+            .attr_names = try takeSlice(types.InternId, slabs.attr_names, &attr_names_pos, attr_names_count, r.debug),
+            .capture_bytes = try takeSlice(u8, slabs.caps, &caps_pos, caps_len, r.debug),
+            .source_map = try takeSlice(Chunk.SourceMapEntry, slabs.smap, &smap_pos, smap_count, r.debug),
+            .body_span = body_span,
+            .lambda_pattern = lambda_pattern,
+        };
+    }
+
+    if (code_pos != total_code_bytes or
+        const_pos != total_const_count or
+        attr_names_pos != total_attr_names or
+        attr_pos_pos != total_attr_pos or
+        fargs_pos != total_fargs or
+        farg_pos_pos != total_farg_pos or
+        caps_pos != total_capture_bytes or
+        smap_pos != total_source_map)
+    {
+        return r.corrupt(@src());
+    }
+
+    // Bulk section decodes: one bounds check + tight linear pass per section.
+    if (total_code_bytes > 0) {
+        const code_raw = try r.bytesN(total_code_bytes);
+        @memcpy(slabs.code, code_raw);
+    }
+    if (total_capture_bytes > 0) {
+        const caps_raw = try r.bytesN(total_capture_bytes);
+        var ci: usize = 0;
+        while (ci < caps_raw.len) : (ci += 3) {
+            if (caps_raw[ci] > 1) return r.corrupt(@src());
+        }
+        @memcpy(slabs.caps, caps_raw);
+    }
+    if (total_attr_names > 0) {
+        const an_raw = try r.bytesN(@as(usize, total_attr_names) * 4);
+        var p: usize = 0;
+        for (slabs.attr_names) |*dst| {
+            const idx = encoding.readU32(an_raw, p);
+            if (idx >= strtab.len) return r.corrupt(@src());
+            dst.* = strtab[idx];
+            p += 4;
+        }
+    }
+    try decodeAttrPosSection(&r, slabs.attr_pos, strtab, default_file, attr_pos_default_file);
+    if (total_fargs > 0) {
+        const fa_raw = try r.bytesN(@as(usize, total_fargs) * 5);
+        var p: usize = 0;
+        for (slabs.fargs) |*e| {
+            const idx = encoding.readU32(fa_raw, p);
+            const b = fa_raw[p + 4];
+            if (idx >= strtab.len or b > 1) return r.corrupt(@src());
+            e.* = .{ .name = strtab[idx], .value = Value.boolVal(b != 0) };
+            p += 5;
+        }
+    }
+    try decodeAttrPosSection(&r, slabs.farg_pos, strtab, default_file, attr_pos_default_file);
+    for (slabs.consts) |*c| c.* = try readConstant(&r, deps.heap, strtab, scratch, 0);
+
+    if (total_source_map > 0) {
+        if (smap_compact) {
+            const sm_raw = try r.bytesN(@as(usize, total_source_map) * 16);
+            var p: usize = 0;
+            for (slabs.chunks) |chunk| {
+                const limit = chunk.code.len;
+                for (@constCast(chunk.source_map)) |*sm| {
+                    const start: u32 = encoding.readU16(sm_raw, p);
+                    const end: u32 = encoding.readU16(sm_raw, p + 2);
+                    if (start > end or end > limit) return r.corrupt(@src());
+                    sm.* = .{
+                        .start = start,
+                        .end = end,
+                        .span = .{
+                            .file = default_file,
+                            .offset = encoding.readU32(sm_raw, p + 4),
+                            .len = encoding.readU16(sm_raw, p + 8),
+                            .column = encoding.readU16(sm_raw, p + 10),
+                            .line = encoding.readU32(sm_raw, p + 12),
+                        },
+                    };
+                    p += 16;
+                }
+            }
+            std.debug.assert(p == sm_raw.len);
+        } else {
+            for (slabs.chunks) |chunk| {
+                const limit = chunk.code.len;
+                for (@constCast(chunk.source_map)) |*sm| {
+                    const se_raw = try r.bytesN(8);
+                    const start = encoding.readU32(se_raw, 0);
+                    const end = encoding.readU32(se_raw, 4);
+                    if (start > end or end > limit) return r.corrupt(@src());
+                    sm.* = .{ .start = start, .end = end, .span = try readSpan(&r, strtab) };
+                }
+            }
+        }
     }
     if (r.pos != bytes.len) return r.corrupt(@src());
 
@@ -411,7 +683,7 @@ pub fn load(bytes: []const u8, deps: LoadDeps) Error!LoadResult {
     if (deferred_count > 0) {
         patches.deferred_b4.ensureTotalCapacity(scratch, deferred_count) catch return error.OutOfMemory;
     }
-    for (chunks, 0..) |*chunk, i| {
+    for (slabs.chunks, 0..) |*chunk, i| {
         try validator.validateAndRemapInterns(
             @constCast(chunk.code),
             @intCast(i),
@@ -449,12 +721,12 @@ pub fn load(bytes: []const u8, deps: LoadDeps) Error!LoadResult {
     const new_deferred_ids = scratch.alloc(u32, deferred_count) catch return error.OutOfMemory;
     var commit: CommitContext = .{
         .deps = deps,
-        .chunks = chunks,
+        .chunks = slabs.chunks,
         .patches = &patches,
         .deferred_entries = deferred_entries,
         .deferred_ids = new_deferred_ids,
     };
-    deps.registry.registerNamedBatchArena(chunks, names, new_chunk_ids, unit_arena, &commit, CommitContext.prepare) catch |e| switch (e) {
+    deps.registry.registerNamedBatchArena(slabs.chunks, names, new_chunk_ids, unit_arena, &commit, CommitContext.prepare) catch |e| switch (e) {
         error.OutOfMemory => return error.OutOfMemory,
         error.Unfit => return error.Unfit,
         error.Corrupt => return error.Corrupt,
