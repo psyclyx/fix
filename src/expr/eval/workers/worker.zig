@@ -849,7 +849,7 @@ pub const Worker = struct {
                 // When background work is suppressed (result ready, draining the
                 // tail), the queued backlog won't be pulled — don't treat it as
                 // available work and busy-spin on it.
-                if (!self.scheduler.backgroundSuppressed() and
+                if (!self.scheduler.backgroundSuppressed() and !self.scheduler.noFanout() and
                     self.scheduler.takableWork(self.worker_id)) return;
                 if (self.shouldStop()) return;
                 if (self.scheduler.gcStopRequested()) return; // park in GC barrier via run loop
@@ -1250,6 +1250,7 @@ fn runListRangeTask(f: *WorkerFiber, range: scheduler_mod.ForceListRange) void {
     const start: usize = range.offset;
     const end = @min(start + @as(usize, range.len), items.len);
     for (items[start..end]) |item| {
+        if (f.worker.scheduler.backgroundSuppressed() or f.worker.scheduler.noFanout()) break;
         if (item.isThunk()) {
             _ = vm_force.forceValueSpeculative(&f.vm, item) catch {};
             f.ctx.clearFailure();
@@ -1266,6 +1267,7 @@ fn runAttrsRangeTask(f: *WorkerFiber, range: scheduler_mod.ForceAttrsRange) void
     const start: usize = range.offset;
     const end = @min(start + @as(usize, range.len), entries.len());
     for (entries.values[start..end]) |entry_value| {
+        if (f.worker.scheduler.backgroundSuppressed() or f.worker.scheduler.noFanout()) break;
         if (entry_value.isThunk()) {
             _ = vm_force.forceValueSpeculative(&f.vm, entry_value) catch {};
             f.ctx.clearFailure();
@@ -1288,6 +1290,7 @@ fn runAttrsSweepTask(f: *WorkerFiber, attrs_id: types.ObjectId) void {
         f.vm.speculation.create_left = vm_mod.no_spec_budget;
     }
     for (entries.names, entries.values) |entry_name, entry_value| {
+        if (f.worker.scheduler.backgroundSuppressed() or f.worker.scheduler.noFanout()) break;
         if (!entry_value.isThunk()) continue;
         if (!vm_force.sweepMemberAdmissible(&f.vm, entry_value.asObjectId())) continue;
         f.vm.speculation.claim_budget = f.worker.scheduler.config.sibling_claim_budget;
@@ -1303,6 +1306,7 @@ fn runAttrsSweepTask(f: *WorkerFiber, attrs_id: types.ObjectId) void {
 }
 
 fn runImportPrefetchTask(f: *WorkerFiber, path_id: types.InternId) void {
+    if (f.worker.scheduler.backgroundSuppressed() or f.worker.scheduler.noFanout()) return;
     const host = f.vm.import_host orelse return;
     const path = f.vm.intern.get(path_id);
     // Demand replays cached deterministic failures through the same registry.

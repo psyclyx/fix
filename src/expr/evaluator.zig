@@ -3248,11 +3248,10 @@ pub const Engine = struct {
         }
         const t2 = if (inc_prof) clock_mod.monotonicNs() else 0;
         result.revision = inc.revision.fetchAdd(1, .acq_rel) + 1;
-        // Block helper task pickup BEFORE resuming the world so helpers cannot
-        // race `openVerification` / `propagate()`.
+        // Block helper task pickup and keep helpers parked across
+        // `openVerification` so no in-flight speculative helper can race
+        // `prepareMemoFast` / `buildMemo` / `prepareReverse` / `syncDeltaReverse`.
         const was_no_fanout = if (changes.mask != 0) self.execution.scheduler.swapNoFanout(true) else false;
-        if (stopped) self.execution.scheduler.gcEndCollection(0);
-        stopped = false;
         if (changes.mask != 0) {
             result.suspect_thunks = self.openVerification(was_no_fanout) catch |err| {
                 inc.suspect_mask.store(0, .release);
@@ -3261,6 +3260,8 @@ pub const Engine = struct {
                 return err;
             };
         }
+        if (stopped) self.execution.scheduler.gcEndCollection(0);
+        stopped = false;
         const t3 = if (inc_prof) clock_mod.monotonicNs() else 0;
         if (inc_prof) std.debug.print("inc-prof beginRevision: refresh={d:.1}ms markSuspects={d:.1}ms openVerify={d:.1}ms total={d:.1}ms\n", .{
             @as(f64, @floatFromInt(t1 - t0)) / 1e6,
@@ -3483,6 +3484,12 @@ pub const Engine = struct {
                     continue;
                 },
                 .claimed => {
+                    if (debug_parent.speculation.active and !debug_parent.speculation.allow_verify and
+                        (self.execution.scheduler.backgroundSuppressed() or self.execution.scheduler.noFanout()))
+                    {
+                        entry.future.reset();
+                        return error.SpeculativeBail;
+                    }
                     // Incremental evaluation: an import's value depends only on
                     // what evaluating the file reads, so its footprint starts
                     // empty; the importer inherits it either way.
@@ -3501,18 +3508,6 @@ pub const Engine = struct {
                         n.* = inc_outer_naming;
                     };
                     defer if (inc_acc) |acc| {
-                        // Edges are read only by the serial verification
-                        // pass, so recording them after publication is safe.
-                        if (entry.future.stateField(.acquire) != .unresolved) {
-                            self.allocator.free(entry.edges);
-                            entry.edges = self.allocator.dupe(u64, inc_edges.?.items[inc_edges_start..]) catch blk: {
-                                entry.footprint = std.math.maxInt(u64);
-                                break :blk &.{};
-                            };
-                            entry.edges_dirty = true;
-                            const inc = self.heap.incremental.?;
-                            inc.setEntryLevel(self.allocator, entry.index, inc.levelOf(entry.edges)) catch {};
-                        }
                         acc.* |= inc_outer;
                         inc_edges.?.items.len = inc_edges_start;
                         self.incObserveEntry(entry);
@@ -3521,16 +3516,16 @@ pub const Engine = struct {
                     const value = self.compileImportPath(path, parent_depth, debug_parent) catch |err| {
                         if (debug_parent.speculation.active and !isTransientImportError(err)) {
                             entry.effect_group = self.effects.makeGroup(debug_parent.effect_journal.items[effect_checkpoint..]) catch {
-                                self.publishClaimedImportFailure(inc_revision, entry, debug_parent, error.OutOfMemory);
+                                self.publishClaimedImportFailure(inc_revision, entry, debug_parent, error.OutOfMemory, if (inc_edges) |e| e.items[inc_edges_start..] else &.{});
                                 return error.OutOfMemory;
                             };
                         }
-                        self.publishClaimedImportFailure(inc_revision, entry, debug_parent, err);
+                        self.publishClaimedImportFailure(inc_revision, entry, debug_parent, err, if (inc_edges) |e| e.items[inc_edges_start..] else &.{});
                         return err;
                     };
                     if (debug_parent.speculation.active) {
                         entry.effect_group = self.effects.makeGroup(debug_parent.effect_journal.items[effect_checkpoint..]) catch {
-                            self.publishClaimedImportFailure(inc_revision, entry, debug_parent, error.OutOfMemory);
+                            self.publishClaimedImportFailure(inc_revision, entry, debug_parent, error.OutOfMemory, if (inc_edges) |e| e.items[inc_edges_start..] else &.{});
                             return error.OutOfMemory;
                         };
                     }
@@ -3540,12 +3535,26 @@ pub const Engine = struct {
                     }
                     entry.result = value;
                     if (real_demand) entry.demanded = true;
-                    if (inc_acc) |acc| entry.footprint = acc.*;
+                    if (inc_acc) |acc| {
+                        entry.footprint = acc.*;
+                        self.recordEntryEdges(entry, inc_edges.?.items[inc_edges_start..]);
+                    }
                     entry.future.publish();
                     return value;
                 },
             }
         }
+    }
+
+    fn recordEntryEdges(self: *Engine, entry: *imports_mod.ImportEntry, edges: []const u64) void {
+        self.allocator.free(entry.edges);
+        entry.edges = self.allocator.dupe(u64, edges) catch blk: {
+            entry.footprint = std.math.maxInt(u64);
+            break :blk &.{};
+        };
+        entry.edges_dirty = true;
+        const inc = self.heap.incremental.?;
+        inc.setEntryLevel(self.allocator, entry.index, inc.levelOf(entry.edges)) catch {};
     }
 
     /// Incremental evaluation: a claim taken before the latest revision may
@@ -3555,9 +3564,9 @@ pub const Engine = struct {
         return inc.revision.load(.acquire) != claimed_revision;
     }
 
-    fn publishClaimedImportFailure(self: *Engine, claimed_revision: u64, entry: *imports_mod.ImportEntry, vm: *VM, err: anyerror) void {
+    fn publishClaimedImportFailure(self: *Engine, claimed_revision: u64, entry: *imports_mod.ImportEntry, vm: *VM, err: anyerror, edges: []const u64) void {
         if (self.incStraddled(claimed_revision)) return entry.future.reset();
-        self.publishImportFailure(entry, vm, err);
+        self.publishImportFailure(entry, vm, err, edges);
     }
 
     /// Charge the running computation with having read import `entry`.
@@ -3573,9 +3582,8 @@ pub const Engine = struct {
         return self.importResolvedPath(path, 0, vm);
     }
 
-    fn publishImportFailure(self: *Engine, entry: *imports_mod.ImportEntry, vm: *VM, err: anyerror) void {
+    fn publishImportFailure(self: *Engine, entry: *imports_mod.ImportEntry, vm: *VM, err: anyerror, edges: []const u64) void {
         // Published with the failure, like `result` (see `forceImportEntry`).
-        if (self.heap.incremental != null) entry.footprint = self.heap.incAcc().*;
         switch (err) {
             error.OutOfMemory, error.StackOverflow, error.SpeculativeBail => {
                 const ctx = vm.executionContext();
@@ -3585,6 +3593,10 @@ pub const Engine = struct {
                 return;
             },
             else => {},
+        }
+        if (self.heap.incremental != null) {
+            entry.footprint = self.heap.incAcc().*;
+            self.recordEntryEdges(entry, edges);
         }
         const ctx = vm.executionContext();
         if (ctx.pending() == null) vm_errors.captureErrorTrace(vm, err) catch {};

@@ -1378,12 +1378,13 @@ pub const ObjectHeap = struct {
     /// previous revision's identical object if there is one (still a `tag`).
     inline fn reuseNamed(self: *ObjectHeap, code: u64, values: []const Value, extra: u64, tag: ObjectTag, name_out: *u64, sig_out: *u64) ?ObjectId {
         const inc = self.incremental.?;
-        const name = self.incNaming().next(code);
+        const naming = self.incNaming();
+        const name = naming.next(code);
         name_out.* = name;
         if (name == 0) return null;
         const sig = incremental.signature(code, values, extra);
         sig_out.* = sig;
-        const id = inc.lookup(name, sig) orelse return null;
+        const id = inc.lookup(name, sig, naming.update) orelse return null;
         if (self.objects.get(id).tag() != tag) return null;
         _ = inc.reused.fetchAdd(1, .monotonic);
         return id;
@@ -1402,7 +1403,7 @@ pub const ObjectHeap = struct {
         if (name == 0) return .fresh;
         const sig = incremental.signature(code, values, extra);
         sig_out.* = sig;
-        const id = inc.lookupName(name) orelse return .fresh;
+        const id = inc.lookupName(name, naming.update) orelse return .fresh;
         if (self.objects.get(id).tag() != .thunk) return .fresh;
         if (inc.sigs[id] == sig) {
             _ = inc.reused.fetchAdd(1, .monotonic);
@@ -1530,7 +1531,7 @@ pub const ObjectHeap = struct {
     pub fn reclaimCell(self: *ObjectHeap, name: u64, claimer: future_mod.ClaimerId) ?ObjectId {
         const inc = self.incremental.?;
         if (!inc.in_place.load(.acquire) or !self.incNaming().update) return null;
-        const id = inc.lookupName(name) orelse return null;
+        const id = inc.lookupName(name, true) orelse return null;
         const object = self.objects.getMut(id);
         if (object.tag() != .thunk) return null;
         const t = &object.thunk;
@@ -1564,7 +1565,7 @@ pub const ObjectHeap = struct {
     pub fn rebindCell(self: *ObjectHeap, id: ObjectId, value: Value) bool {
         const inc = self.incremental orelse return false;
         const t = &self.objects.getMut(id).thunk;
-        if (!inc.isMemoized(id)) return false;
+        if (!inc.isMemoized(id, self.incNaming().update)) return false;
         if (inc.reclaimed_unresolved.remove(id)) {
             // Taken unevaluated: publish as a fresh binding.
             return false;
@@ -1616,7 +1617,7 @@ pub const ObjectHeap = struct {
             const inc = self.incremental.?;
             inc.names[id] = name;
             inc.sigs[id] = sig;
-            inc.noteRevObject(self.allocator, name, id);
+            inc.noteRevObject(self.allocator, name, id, self.incNaming().update);
         }
         return id;
     }
@@ -3592,7 +3593,7 @@ pub const ObjectHeap = struct {
             var h = std.hash.Wyhash.init(string_code_tag);
             for (parts) |s| h.update(s);
             sig = h.final() | 1;
-            if (inc.lookupString(sig)) |id| {
+            if (inc.lookupString(sig, self.incNaming().update)) |id| {
                 const want: ObjectTag = if (total <= InlineStringObject.capacity) .heap_string_inline else .heap_string;
                 if (self.objects.get(id).tag() == want) {
                     _ = inc.reused.fetchAdd(1, .monotonic);
@@ -3603,7 +3604,7 @@ pub const ObjectHeap = struct {
         const id = try self.addHeapStringPartsFresh(parts, total);
         if (self.incremental) |inc| {
             inc.sigs[id] = sig; // unnamed: content-addressed
-            inc.noteRevString(self.allocator, sig, id);
+            inc.noteRevString(self.allocator, sig, id, self.incNaming().update);
         }
         return id;
     }

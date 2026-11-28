@@ -587,8 +587,8 @@ pub fn forceThunkFallible(self: *VM, thunk_val: Value) anyerror!Value {
 /// never-demanded body can't run an allocation loop to completion. Off the
 /// demand path entirely (`speculation.active` short-circuits).
 pub inline fn specBailRequested(self: *VM) bool {
-    if (!self.speculation.active) return false;
-    if (self.workers.backgroundSuppressed() or self.speculation.claim_budget == 0) return true;
+    if (!self.speculation.active or self.speculation.allow_verify) return false;
+    if (self.workers.backgroundSuppressed() or self.workers.noFanout() or self.speculation.claim_budget == 0) return true;
     return self.speculation.create_left != vm_mod.no_spec_budget and specCreateExhausted(self);
 }
 
@@ -1135,7 +1135,12 @@ fn finishClaimedThunkFailure(
 }
 
 fn enforceSpeculationBudget(self: *VM, thunk: *Thunk, thunk_id: types.ObjectId) !void {
-    if (!self.speculation.active or self.speculation.demand_rescue.load(.monotonic) != 0) return;
+    if (!self.speculation.active or self.speculation.allow_verify) return;
+    if (self.workers.noFanout()) {
+        publishThunkFailure(self, thunk, thunk_id, error.SpeculativeBail);
+        return error.SpeculativeBail;
+    }
+    if (self.speculation.demand_rescue.load(.monotonic) != 0) return;
     if (self.workers.backgroundSuppressed()) {
         publishThunkFailure(self, thunk, thunk_id, error.SpeculativeBail);
         return error.SpeculativeBail;

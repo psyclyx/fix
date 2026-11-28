@@ -413,9 +413,9 @@ pub const Tables = struct {
     /// touched page of an mmap'd image). Cleared to 0 when propagation drains.
     suspect_mask: std.atomic.Value(Footprint) = .init(0),
     /// Per-slot bitset of thunks settled during the current verification pass.
-    /// Accessed only on the single verifying fiber while `suspect_mask != 0`;
-    /// `noteFreed` clears a recycled slot's bit so GC reuse cannot alias it.
-    settled_bits: []u64,
+    /// Atomic because parallel minor GC sweep clears recycled slots' bits via
+    /// `noteFreed` -> `clearSettled` concurrently across sweep threads.
+    settled_bits: []std.atomic.Value(u64),
     /// Word indices dirtied in `settled_bits` this pass, for O(touched) reset.
     settled_words: std.ArrayListUnmanaged(u32) = .empty,
     /// Per slot, this revision: updated in place (must recompute).
@@ -448,8 +448,8 @@ pub const Tables = struct {
         const sigs = try mapZeroed(u64, max_slots);
         errdefer unmap(u64, sigs);
         const words = max_slots / 64 + 1;
-        const settled_bits = try mapZeroed(u64, words);
-        errdefer unmap(u64, settled_bits);
+        const settled_bits = try mapZeroed(std.atomic.Value(u64), words);
+        errdefer unmap(std.atomic.Value(u64), settled_bits);
         const updated = try mapZeroed(std.atomic.Value(u64), words);
         errdefer unmap(std.atomic.Value(u64), updated);
         const levels = try mapZeroed(u32, max_slots);
@@ -494,22 +494,23 @@ pub const Tables = struct {
     }
 
     pub inline fn isSettled(self: *const Tables, id: ObjectId) bool {
-        return self.settled_bits[id >> 6] & (@as(u64, 1) << @as(u6, @truncate(id))) != 0;
+        return testBit(self.settled_bits, id);
     }
 
     pub inline fn markSettled(self: *Tables, allocator: std.mem.Allocator, id: ObjectId) void {
         const w: u32 = id >> 6;
-        const prev = self.settled_bits[w];
-        if (prev == 0) self.settled_words.append(allocator, w) catch @panic("incremental: settled words exhausted");
-        self.settled_bits[w] = prev | (@as(u64, 1) << @as(u6, @truncate(id)));
+        const mask = @as(u64, 1) << @as(u6, @truncate(id));
+        if (self.settled_bits[w].fetchOr(mask, .monotonic) == 0) {
+            self.settled_words.append(allocator, w) catch @panic("incremental: settled words exhausted");
+        }
     }
 
     pub inline fn clearSettled(self: *Tables, id: ObjectId) void {
-        self.settled_bits[id >> 6] &= ~(@as(u64, 1) << @as(u6, @truncate(id)));
+        clearBit(self.settled_bits, id);
     }
 
     pub fn clearAllSettled(self: *Tables) void {
-        for (self.settled_words.items) |w| self.settled_bits[w] = 0;
+        for (self.settled_words.items) |w| self.settled_bits[w].store(0, .monotonic);
         self.settled_words.clearRetainingCapacity();
     }
 
@@ -546,9 +547,9 @@ pub const Tables = struct {
     }
 
     /// The previous revision's (or this revision's) object named `name` (any content).
-    pub inline fn lookupName(self: *const Tables, name: u64) ?ObjectId {
+    pub inline fn lookupName(self: *const Tables, name: u64, allow_rev: bool) ?ObjectId {
         if (!self.memo_active or name == 0) return null;
-        if (self.in_place.load(.acquire)) {
+        if (allow_rev and self.in_place.load(.acquire)) {
             if (self.rev_memo.get(name)) |id| {
                 if (self.names[id] == name) return id;
             }
@@ -562,19 +563,19 @@ pub const Tables = struct {
     }
 
     /// Record a freshly created object in the per-revision overlay (only while
-    /// single-threaded `in_place` verification is active) and in the pending
-    /// memo update log once `memo_built` is active.
-    pub inline fn noteRevObject(self: *Tables, allocator: std.mem.Allocator, name: u64, id: ObjectId) void {
+    /// single-threaded `in_place` verification is active on the verifying fiber)
+    /// and in the pending memo update log once `memo_built` is active.
+    pub inline fn noteRevObject(self: *Tables, allocator: std.mem.Allocator, name: u64, id: ObjectId, allow_rev: bool) void {
         if (name == 0) return;
-        if (self.in_place.load(.acquire)) {
+        if (allow_rev and self.in_place.load(.acquire)) {
             self.rev_memo.put(allocator, name, id) catch {};
         }
         if (self.memo_built) self.recordPendingMemo(allocator, id);
     }
 
-    pub inline fn noteRevString(self: *Tables, allocator: std.mem.Allocator, sig: u64, id: ObjectId) void {
+    pub inline fn noteRevString(self: *Tables, allocator: std.mem.Allocator, sig: u64, id: ObjectId, allow_rev: bool) void {
         if (sig == 0) return;
-        if (self.in_place.load(.acquire)) {
+        if (allow_rev and self.in_place.load(.acquire)) {
             self.rev_strings.put(allocator, sig, id) catch {};
         }
         if (self.memo_built) self.recordPendingMemo(allocator, id);
@@ -587,10 +588,10 @@ pub const Tables = struct {
     }
 
     /// Whether `id` is the previous revision's (or this revision's) object of its name.
-    pub inline fn isMemoized(self: *const Tables, id: ObjectId) bool {
+    pub inline fn isMemoized(self: *const Tables, id: ObjectId, allow_rev: bool) bool {
         const name = self.names[id];
         if (!self.memo_active or name == 0) return false;
-        if (self.in_place.load(.acquire)) {
+        if (allow_rev and self.in_place.load(.acquire)) {
             if (self.rev_memo.get(name) == id) return true;
         }
         if (self.delta_memo.count() != 0) {
@@ -600,9 +601,9 @@ pub const Tables = struct {
     }
 
     /// The previous revision's (or this revision's) object named `name`, if its signature is `sig`.
-    pub inline fn lookup(self: *const Tables, name: u64, sig: u64) ?ObjectId {
+    pub inline fn lookup(self: *const Tables, name: u64, sig: u64, allow_rev: bool) ?ObjectId {
         if (!self.memo_active or name == 0) return null;
-        if (self.in_place.load(.acquire)) {
+        if (allow_rev and self.in_place.load(.acquire)) {
             if (self.rev_memo.get(name)) |id| {
                 if (self.names[id] == name and self.sigs[id] == sig) return id;
             }
@@ -620,9 +621,9 @@ pub const Tables = struct {
     }
 
     /// The previous revision's (or this revision's) heap string with content signature `sig`.
-    pub inline fn lookupString(self: *const Tables, sig: u64) ?ObjectId {
+    pub inline fn lookupString(self: *const Tables, sig: u64, allow_rev: bool) ?ObjectId {
         if (!self.memo_active) return null;
-        if (self.in_place.load(.acquire)) {
+        if (allow_rev and self.in_place.load(.acquire)) {
             if (self.rev_strings.get(sig)) |id| {
                 if (self.names[id] == 0 and self.sigs[id] == sig) return id;
             }
@@ -1052,7 +1053,7 @@ pub const Tables = struct {
         unmap(EdgeRef, self.edge_refs);
         unmap(u64, self.names);
         unmap(u64, self.sigs);
-        unmap(u64, self.settled_bits);
+        unmap(std.atomic.Value(u64), self.settled_bits);
         unmap(std.atomic.Value(u64), self.updated);
         unmap(u32, self.levels);
         self.entry_levels.deinit(allocator);
