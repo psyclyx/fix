@@ -203,26 +203,33 @@ pub fn builtinReadDir(self: *VM, arg: Value) !Value {
     // A cold directory-of-directories often precedes reads of its children.
     // Prefetch only warms the cache; errors remain on the demand path.
     if (cold) maybePrefetchChildDirs(self, dir_path, dir_entries);
-    var attrs: std.ArrayListUnmanaged(heap_mod.AttrEntry) = .empty;
-    defer attrs.deinit(self.allocator);
-    try attrs.ensureTotalCapacity(self.allocator, dir_entries.len);
+
+    const attrs = try self.allocator.alloc(heap_mod.AttrEntry, dir_entries.len);
+    defer self.allocator.free(attrs);
 
     // The kind strings take one of four values; intern each once per call.
+    const no_id = FileCache.no_intern_id;
     var kind_values: [FileKindCount]?Value = @splat(null);
-    for (dir_entries) |dir_entry| {
+    for (dir_entries, attrs) |*dir_entry, *dst| {
         const ki = @intFromEnum(dir_entry.kind);
         const kv = kind_values[ki] orelse blk: {
             const v = Value.string(try self.intern.intern(dir_entry.kind.nixTypeName()));
             kind_values[ki] = v;
             break :blk v;
         };
-        attrs.appendAssumeCapacity(.{
-            .name = try self.intern.intern(dir_entry.name),
+        const cached_id = dir_entry.intern_id.load(.monotonic);
+        const name_id = if (cached_id != no_id) cached_id else blk: {
+            const id = try self.intern.intern(dir_entry.name);
+            dir_entry.intern_id.store(id, .monotonic);
+            break :blk id;
+        };
+        dst.* = .{
+            .name = name_id,
             .value = kv,
-        });
+        };
     }
 
-    return Value.attrs(try self.heap.addAttrs(attrs.items));
+    return Value.attrs(try self.heap.addAttrs(attrs));
 }
 
 const FileKindCount = @typeInfo(@import("store").FileCache.FileKind).@"enum".fields.len;

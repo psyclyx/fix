@@ -102,6 +102,35 @@ pub const NameIndex = struct {
     pub fn record(self: *NameIndex, allocator: std.mem.Allocator, name: InternId, index: usize) !void {
         if (self.built) try self.map.put(allocator, name, index);
     }
+
+    pub const GetOrPutResult = struct {
+        found_existing: bool,
+        index: usize,
+    };
+
+    /// Single-lookup find-or-insert for unique-key accumulators. When the hash
+    /// map is active this performs one hash probe instead of `find` + `record`.
+    /// When `found_existing == false`, the caller must append `name` at
+    /// `items.len` immediately so the index stays in sync.
+    pub fn getOrPut(self: *NameIndex, allocator: std.mem.Allocator, items: anytype, name: InternId) !GetOrPutResult {
+        if (!self.built) {
+            if (groupIndex(items, name)) |existing| {
+                return .{ .found_existing = true, .index = existing };
+            }
+            if (items.len < streaming_threshold) {
+                return .{ .found_existing = false, .index = items.len };
+            }
+            try self.map.ensureTotalCapacity(allocator, @intCast(items.len + 1));
+            for (items, 0..) |item, i| self.map.putAssumeCapacity(item.name, i);
+            self.map.putAssumeCapacity(name, items.len);
+            self.built = true;
+            return .{ .found_existing = false, .index = items.len };
+        }
+        const gop = try self.map.getOrPut(allocator, name);
+        if (gop.found_existing) return .{ .found_existing = true, .index = gop.value_ptr.* };
+        gop.value_ptr.* = items.len;
+        return .{ .found_existing = false, .index = items.len };
+    }
 };
 
 /// Cross-category helper: the closure half of

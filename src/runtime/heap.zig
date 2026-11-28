@@ -2949,6 +2949,16 @@ pub const ObjectHeap = struct {
         };
     }
 
+    pub fn attrHasPositions(self: *const ObjectHeap, id: ObjectId) bool {
+        const obj = self.get(id);
+        return switch (obj.tag()) {
+            .attrs => obj.attrs.pos_len != 0,
+            .merge_attrs => self.attrHasPositions(obj.merge_attrs.overlay) or self.attrHasPositions(obj.merge_attrs.base),
+            .mapped_attrs => false,
+            else => false,
+        };
+    }
+
     pub fn getAttrPos(self: *const ObjectHeap, id: ObjectId, name: InternId) ?SourcePos {
         const obj = self.get(id);
         return switch (obj.tag()) {

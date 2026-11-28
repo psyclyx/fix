@@ -33,7 +33,7 @@ pub const FileCache = struct {
     /// borrow them without retaining (source text outlives the parse), so
     /// they are freed only with the cache.
     retired_contents: std.ArrayListUnmanaged(ImmutableBytes) = .empty,
-    retired_listings: std.ArrayListUnmanaged([]DirEntry) = .empty,
+    retired_listings: std.ArrayListUnmanaged(DirListing) = .empty,
     retired_mu: sync.BlockingMutex = .{},
 
     const max_read_bytes = 128 * 1024 * 1024;
@@ -84,9 +84,24 @@ pub const FileCache = struct {
         }
     };
 
+    pub const no_intern_id: u32 = std.math.maxInt(u32);
+
     pub const DirEntry = struct {
-        name: []u8,
+        name: []const u8,
         kind: FileKind,
+        /// Cached engine-local `InternId`, populated in parallel by
+        /// `runReadDirPrefetchTask` or on first `builtinReadDir` (`no_intern_id`
+        /// when unset). Fits in trailing padding (`@sizeOf(DirEntry) == 24`).
+        intern_id: std.atomic.Value(u32) = .init(no_intern_id),
+
+        comptime {
+            std.debug.assert(@sizeOf(DirEntry) == 24);
+        }
+    };
+
+    const DirListing = struct {
+        entries: []DirEntry,
+        name_slab: []u8,
     };
 
     /// Shared ownership of an immutable byte allocation. Handles are cheap to
@@ -146,7 +161,7 @@ pub const FileCache = struct {
         exists: bool = false,
         kind: ?FileKind = null,
         contents: ?ImmutableBytes = null,
-        dir_entries: ?[]DirEntry = null,
+        dir_entries: ?DirListing = null,
     };
 
     pub fn init(allocator: std.mem.Allocator) FileCache {
@@ -203,7 +218,7 @@ pub const FileCache = struct {
         }
     }
 
-    fn retire(self: *FileCache, displaced: union(enum) { contents: ImmutableBytes, listing: []DirEntry }) void {
+    fn retire(self: *FileCache, displaced: union(enum) { contents: ImmutableBytes, listing: DirListing }) void {
         self.retired_mu.lock();
         defer self.retired_mu.unlock();
         switch (displaced) {
@@ -454,7 +469,7 @@ pub const FileCache = struct {
         return self.allocator.dupe(u8, buffer[0..len]);
     }
 
-    pub fn readDir(self: *FileCache, path: []const u8) ![]const DirEntry {
+    pub fn readDir(self: *FileCache, path: []const u8) ![]DirEntry {
         return self.readDirCold(path, null);
     }
 
@@ -463,46 +478,55 @@ pub const FileCache = struct {
     /// `cold = true` per path — concurrent readers of the same path
     /// serialise on the entry mutex and see the populated cache. Used by
     /// the readDir-children prefetch hook to fire once per directory.
-    pub fn readDirCold(self: *FileCache, path: []const u8, cold: ?*bool) ![]const DirEntry {
+    pub fn readDirCold(self: *FileCache, path: []const u8, cold: ?*bool) ![]DirEntry {
         const result = self.readDirColdImpl(path, cold);
-        self.note(path, .{ .listing = result catch null });
+        self.note(path, .{ .listing = if (result) |entries| entries else |_| null });
         return result;
     }
 
-    fn readDirColdImpl(self: *FileCache, path: []const u8, cold: ?*bool) ![]const DirEntry {
+    fn readDirColdImpl(self: *FileCache, path: []const u8, cold: ?*bool) ![]DirEntry {
         const entry = try self.entryFor(path);
         entry.mu.lock();
         defer entry.mu.unlock();
-        if (entry.dir_entries) |entries| return entries;
+        if (entry.dir_entries) |listing| return listing.entries;
         if (cold) |c| c.* = true;
 
         const io = self.io orelse return error.FileIoUnavailable;
         var dir = try std.Io.Dir.cwd().openDir(io, entry.path, .{ .iterate = true });
         defer dir.close(io);
 
-        var owned_entries: std.ArrayListUnmanaged(DirEntry) = .empty;
-        errdefer {
-            self.freeDirEntries(owned_entries.items);
-            owned_entries.deinit(self.allocator);
-        }
+        const RawSpan = struct { off: usize, len: usize, kind: FileKind };
+        var spans: std.ArrayListUnmanaged(RawSpan) = .empty;
+        defer spans.deinit(self.allocator);
+        var name_bytes: std.ArrayListUnmanaged(u8) = .empty;
+        defer name_bytes.deinit(self.allocator);
 
         var iter = dir.iterate();
         while (try iter.next(io)) |dir_entry| {
-            const name = try self.allocator.dupe(u8, dir_entry.name);
-            owned_entries.append(self.allocator, .{
-                .name = name,
+            const off = name_bytes.items.len;
+            try name_bytes.appendSlice(self.allocator, dir_entry.name);
+            try spans.append(self.allocator, .{
+                .off = off,
+                .len = dir_entry.name.len,
                 .kind = fileKindFromStd(dir_entry.kind),
-            }) catch |err| {
-                self.allocator.free(name);
-                return err;
+            });
+        }
+
+        const name_slab = try name_bytes.toOwnedSlice(self.allocator);
+        errdefer self.allocator.free(name_slab);
+        const owned_entries = try self.allocator.alloc(DirEntry, spans.items.len);
+        for (spans.items, owned_entries) |sp, *dst| {
+            dst.* = .{
+                .name = name_slab[sp.off .. sp.off + sp.len],
+                .kind = sp.kind,
             };
         }
 
         entry.exists_known = true;
         entry.exists = true;
         // See readFile: openDir follows symlinks; `kind` stays lstat-only.
-        entry.dir_entries = try owned_entries.toOwnedSlice(self.allocator);
-        return entry.dir_entries.?;
+        entry.dir_entries = .{ .entries = owned_entries, .name_slab = name_slab };
+        return owned_entries;
     }
 
     fn entryFor(self: *FileCache, path: []const u8) !*Entry {
@@ -565,9 +589,9 @@ pub const FileCache = struct {
         return false;
     }
 
-    fn freeDirEntries(self: *FileCache, entries: []DirEntry) void {
-        for (entries) |dir_entry| self.allocator.free(dir_entry.name);
-        self.allocator.free(entries);
+    fn freeDirEntries(self: *FileCache, listing: DirListing) void {
+        self.allocator.free(listing.name_slab);
+        self.allocator.free(listing.entries);
     }
 
     fn fileKindFromStd(kind: std.Io.File.Kind) FileKind {
@@ -810,8 +834,19 @@ test "FileCache writeFile replaces cached bytes and invalidates parent listing" 
     try testing.expectEqualStrings("added", try cache.readFile(added_path));
 
     var found_added = false;
-    for (try cache.readDir(root)) |entry| {
+    for (try cache.readDir(root)) |*entry| {
+        try testing.expectEqual(FileCache.no_intern_id, entry.intern_id.load(.monotonic));
+        entry.intern_id.store(77, .monotonic);
         if (std.mem.eql(u8, entry.name, "added.lock")) found_added = true;
     }
     try testing.expect(found_added);
+
+    // Cached listing preserves populated `intern_id` until invalidated.
+    for (try cache.readDir(root)) |*entry| {
+        try testing.expectEqual(@as(u32, 77), entry.intern_id.load(.monotonic));
+    }
+    cache.invalidate(root);
+    for (try cache.readDir(root)) |*entry| {
+        try testing.expectEqual(FileCache.no_intern_id, entry.intern_id.load(.monotonic));
+    }
 }

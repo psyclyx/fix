@@ -311,3 +311,42 @@ test "concurrency: lazy MappedAttrs preserves call-by-need sharing, composition,
     try testing.expectEqual(expected, actual);
     try testing.expectEqual(@as(usize, 2), par_cap.count.load(.acquire));
 }
+
+test "concurrency: groupBy and zipAttrsWith counting-sort scatter preserve order across scale" {
+    const testing = std.testing;
+    const source =
+        \\let
+        \\  # >32 unique keys so NameIndex promotes from linear scan to hash map,
+        \\  # mixing 1-element and multi-element groups.
+        \\  items = builtins.genList (i: {
+        \\    k = "g${toString (i - (i / 48) * 48)}";
+        \\    v = i;
+        \\  }) 200;
+        \\  grouped = builtins.groupBy (x: x.k) items;
+        \\  g0 = builtins.map (x: x.v) grouped.g0;
+        \\  g47 = builtins.map (x: x.v) grouped.g47;
+        \\  sets = builtins.genList (i: builtins.listToAttrs (builtins.genList (j: {
+        \\    name = "k${toString j}";
+        \\    value = i * 100 + j;
+        \\  }) 40)) 4;
+        \\  zipped = builtins.zipAttrsWith (_: vs: builtins.foldl' (a: b: a + b) 0 vs) sets;
+        \\  remEmpty = builtins.removeAttrs zipped [];
+        \\  remSome = builtins.removeAttrs zipped [ "k0" "k39" "missing" ];
+        \\in
+        \\  if g0 == [ 0 48 96 144 192 ] && g47 == [ 47 95 143 191 ]
+        \\     && remEmpty.k0 == zipped.k0
+        \\     && !(remSome ? k0) && !(remSome ? k39) && remSome.k1 == zipped.k1
+        \\  then zipped.k0 + zipped.k39 else -1
+    ;
+
+    var serial = try Engine.init(testing.allocator, .{ .worker_count = 1 });
+    defer serial.deinit();
+    const expected = (try serial.evaluate(source)).asInt();
+    // k0 = 0+100+200+300 = 600; k39 = 39+139+239+339 = 756 -> 1356.
+    try testing.expectEqual(@as(i64, 1356), expected);
+
+    var parallel = try Engine.init(testing.allocator, .{ .worker_count = 8 });
+    defer parallel.deinit();
+    const actual = (try parallel.evaluate(source)).asInt();
+    try testing.expectEqual(expected, actual);
+}

@@ -100,17 +100,6 @@ pub fn builtinListToAttrs(self: *VM, arg: Value) !Value {
     const value = try vm_force.forceValue(self, arg);
     if (!value.isList()) return error.TypeError;
 
-    const name_id = try self.intern.intern("name");
-    const value_id = try self.intern.intern("value");
-    var entries: std.ArrayListUnmanaged(heap_mod.AttrEntry) = .empty;
-    defer entries.deinit(self.allocator);
-    // Nix records each result attr's position as the position of the `value`
-    // attribute inside the corresponding list element.
-    var positions: std.ArrayListUnmanaged(heap_mod.AttrPosEntry) = .empty;
-    defer positions.deinit(self.allocator);
-    var entry_idx: shared.NameIndex = .{};
-    defer entry_idx.deinit(self.allocator);
-
     const list_id = value.asObjectId();
     const n = try self.heap.getListLen(list_id);
     if (comptime prof.enabled) {
@@ -120,26 +109,43 @@ pub fn builtinListToAttrs(self: *VM, arg: Value) !Value {
             prof_census.ctxInc(&prof_math.fusion.cons_listtoattrs_items, items.len);
         }
     }
+    if (n == 0) return Value.attrs(try self.heap.addAttrs(&.{}));
+
+    const name_id = try self.intern.intern("name");
+    const value_id = try self.intern.intern("value");
+    var entries: std.ArrayListUnmanaged(heap_mod.AttrEntry) = .empty;
+    defer entries.deinit(self.allocator);
+    try entries.ensureTotalCapacity(self.allocator, n);
+    // Nix records each result attr's position as the position of the `value`
+    // attribute inside the corresponding list element.
+    var positions: std.ArrayListUnmanaged(heap_mod.AttrPosEntry) = .empty;
+    defer positions.deinit(self.allocator);
+    var entry_idx: shared.NameIndex = .{};
+    defer entry_idx.deinit(self.allocator);
+
     var i: usize = 0;
     while (i < n) : (i += 1) {
         const item = try self.heap.getListItem(list_id, i);
         const item_value = try vm_force.forceValue(self, item);
         if (!item_value.isAttrs()) return error.TypeError;
 
-        const name_value = try vm_force.forceValue(self, try self.heap.getAttrValue(item_value.asObjectId(), name_id));
+        const item_id = item_value.asObjectId();
+        const name_value = try vm_force.forceValue(self, try self.heap.getAttrValue(item_id, name_id));
         if (!isPlainString(name_value)) return error.TypeError;
         // Constructive boundary: the name WILL exist, so heap-resident
         // text interns here.
         const name_intern = try vm_strings.stringNameId(self, name_value);
-        if ((try entry_idx.find(self.allocator, entries.items, name_intern)) != null) continue;
+        const gop = try entry_idx.getOrPut(self.allocator, entries.items, name_intern);
+        if (gop.found_existing) continue;
 
-        try entries.append(self.allocator, .{
+        entries.appendAssumeCapacity(.{
             .name = name_intern,
-            .value = try self.heap.getAttrValue(item_value.asObjectId(), value_id),
+            .value = try self.heap.getAttrValue(item_id, value_id),
         });
-        try entry_idx.record(self.allocator, name_intern, entries.items.len - 1);
-        if (self.heap.getAttrPos(item_value.asObjectId(), value_id)) |pos| {
-            try positions.append(self.allocator, .{ .name = name_intern, .pos = pos });
+        if (self.heap.attrHasPositions(item_id)) {
+            if (self.heap.getAttrPos(item_id, value_id)) |pos| {
+                try positions.append(self.allocator, .{ .name = name_intern, .pos = pos });
+            }
         }
     }
 
@@ -565,22 +571,32 @@ pub fn builtinGroupBy(self: *VM, fn_arg: Value, list_arg: Value) !Value {
     const list = try vm_force.forceValue(self, list_arg);
     if (!list.isList()) return error.TypeError;
 
+    const list_id = list.asObjectId();
+    const items = try self.heap.getList(list_id);
+    const n = items.len;
+    if (n == 0) return Value.attrs(try self.heap.addAttrs(&.{}));
+
+    // O(N) two-pass counting-sort scatter: avoids allocating one heap
+    // `ArrayList` per distinct group key (which dominates large option-merge
+    // groupings where most keys have 1 element).
     const Group = struct {
         name: InternId,
-        items: std.ArrayListUnmanaged(Value) = .empty,
+        count: u32 = 0,
+        cursor: u32 = 0,
+    };
+    const Pair = struct {
+        group: u32,
+        value: Value,
     };
     var groups: std.ArrayListUnmanaged(Group) = .empty;
-    defer {
-        for (groups.items) |*group| group.items.deinit(self.allocator);
-        groups.deinit(self.allocator);
-    }
+    defer groups.deinit(self.allocator);
     var group_idx: shared.NameIndex = .{};
     defer group_idx.deinit(self.allocator);
 
-    const list_id = list.asObjectId();
-    const items = try self.heap.getList(list_id);
+    const pairs = try self.allocator.alloc(Pair, n);
+    defer self.allocator.free(pairs);
+
     vm_force.forceListAccelerate(self, list_id, items);
-    const n = items.len;
     var i: usize = 0;
     while (i < n) : (i += 1) {
         const item = try self.heap.getListItem(list_id, i);
@@ -588,21 +604,37 @@ pub fn builtinGroupBy(self: *VM, fn_arg: Value, list_arg: Value) !Value {
         if (!isPlainString(key)) return error.TypeError;
         // Constructive name boundary: groupBy keys become attr names.
         const key_id = try vm_strings.stringNameId(self, key);
-        const index = (try group_idx.find(self.allocator, groups.items, key_id)) orelse blk: {
-            try groups.append(self.allocator, .{ .name = key_id });
-            const idx = groups.items.len - 1;
-            try group_idx.record(self.allocator, key_id, idx);
-            break :blk idx;
-        };
-        try groups.items[index].items.append(self.allocator, item);
+        const gop = try group_idx.getOrPut(self.allocator, groups.items, key_id);
+        if (!gop.found_existing) {
+            try groups.append(self.allocator, .{ .name = key_id, .count = 1 });
+        } else {
+            groups.items[gop.index].count += 1;
+        }
+        pairs[i] = .{ .group = @intCast(gop.index), .value = item };
+    }
+
+    const flat_vals = try self.allocator.alloc(Value, n);
+    defer self.allocator.free(flat_vals);
+
+    var offset: u32 = 0;
+    for (groups.items) |*g| {
+        g.cursor = offset;
+        offset += g.count;
+    }
+    for (pairs) |p| {
+        const g = &groups.items[p.group];
+        flat_vals[g.cursor] = p.value;
+        g.cursor += 1;
     }
 
     const entries = try self.allocator.alloc(heap_mod.AttrEntry, groups.items.len);
     defer self.allocator.free(entries);
+
     for (groups.items, entries) |group, *entry| {
+        const start = group.cursor - group.count;
         entry.* = .{
             .name = group.name,
-            .value = Value.list(try self.heap.addList(group.items.items)),
+            .value = Value.list(try self.heap.addList(flat_vals[start..group.cursor])),
         };
     }
     return Value.attrs(try self.heap.addAttrs(entries));

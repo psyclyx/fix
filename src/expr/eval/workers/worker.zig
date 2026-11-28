@@ -1340,7 +1340,15 @@ fn runReadDirPrefetchTask(f: *WorkerFiber, range: scheduler_mod.ReadDirPrefetch)
         if (entry.kind != .directory) continue;
         const child = std.fmt.bufPrint(&path_buf, "{s}/{s}", .{ parent, entry.name }) catch continue;
         const listing = files.readDir(child) catch continue;
-        // Warm the append-only intern table along with the directory cache.
-        for (listing) |child_entry| _ = f.vm.intern.intern(child_entry.name) catch break;
+        // Warm the append-only intern table along with the directory cache,
+        // and stash each entry's InternId so demand-side `builtinReadDir`
+        // skips re-interning thousands of directory entries serially.
+        const no_id = @TypeOf(files.*).no_intern_id;
+        for (listing) |*child_entry| {
+            if (child_entry.intern_id.load(.monotonic) == no_id) {
+                const id = f.vm.intern.intern(child_entry.name) catch break;
+                child_entry.intern_id.store(id, .monotonic);
+            }
+        }
     }
 }

@@ -78,20 +78,28 @@ pub fn builtinZipAttrsWith(self: *VM, func_arg: Value, list_arg: Value) !Value {
     const list = try vm_force.forceValue(self, list_arg);
     if (!list.isList()) return error.TypeError;
 
+    const list_id = list.asObjectId();
+    const n = try self.heap.getListLen(list_id);
+    if (n == 0) return Value.attrs(try self.heap.addAttrs(&.{}));
+
+    // O(N) two-pass counting-sort scatter: keeps one flat `(group, value)`
+    // buffer instead of one heap-allocated `ArrayList` per distinct attr name.
     const Group = struct {
         name: InternId,
-        values: std.ArrayListUnmanaged(Value) = .empty,
+        count: u32 = 0,
+        cursor: u32 = 0,
+    };
+    const Pair = struct {
+        group: u32,
+        value: Value,
     };
     var groups: std.ArrayListUnmanaged(Group) = .empty;
-    defer {
-        for (groups.items) |*group| group.values.deinit(self.allocator);
-        groups.deinit(self.allocator);
-    }
+    defer groups.deinit(self.allocator);
+    var pairs: std.ArrayListUnmanaged(Pair) = .empty;
+    defer pairs.deinit(self.allocator);
     var group_idx: shared.NameIndex = .{};
     defer group_idx.deinit(self.allocator);
 
-    const list_id = list.asObjectId();
-    const n = try self.heap.getListLen(list_id);
     var i: usize = 0;
     while (i < n) : (i += 1) {
         const item = try self.heap.getListItem(list_id, i);
@@ -99,21 +107,40 @@ pub fn builtinZipAttrsWith(self: *VM, func_arg: Value, list_arg: Value) !Value {
         if (!attrs.isAttrs()) return error.TypeError;
 
         const view = try self.heap.materializeAttrs(attrs.asObjectId());
+        try pairs.ensureUnusedCapacity(self.allocator, view.len());
         for (view.names, view.values) |entry_name, entry_value| {
-            const index = (try group_idx.find(self.allocator, groups.items, entry_name)) orelse blk: {
-                try groups.append(self.allocator, .{ .name = entry_name });
-                const idx = groups.items.len - 1;
-                try group_idx.record(self.allocator, entry_name, idx);
-                break :blk idx;
-            };
-            try groups.items[index].values.append(self.allocator, entry_value);
+            const gop = try group_idx.getOrPut(self.allocator, groups.items, entry_name);
+            if (!gop.found_existing) {
+                try groups.append(self.allocator, .{ .name = entry_name, .count = 1 });
+            } else {
+                groups.items[gop.index].count += 1;
+            }
+            pairs.appendAssumeCapacity(.{ .group = @intCast(gop.index), .value = entry_value });
         }
+    }
+
+    if (groups.items.len == 0) return Value.attrs(try self.heap.addAttrs(&.{}));
+
+    const flat_vals = try self.allocator.alloc(Value, pairs.items.len);
+    defer self.allocator.free(flat_vals);
+
+    var offset: u32 = 0;
+    for (groups.items) |*g| {
+        g.cursor = offset;
+        offset += g.count;
+    }
+    for (pairs.items) |p| {
+        const g = &groups.items[p.group];
+        flat_vals[g.cursor] = p.value;
+        g.cursor += 1;
     }
 
     const entries = try self.allocator.alloc(heap_mod.AttrEntry, groups.items.len);
     defer self.allocator.free(entries);
+
     for (groups.items, entries) |group, *entry| {
-        const values = Value.list(try self.heap.addList(group.values.items));
+        const start = group.cursor - group.count;
+        const values = Value.list(try self.heap.addList(flat_vals[start..group.cursor]));
         entry.* = .{
             .name = group.name,
             .value = try makeBuiltinThunk(self, .zipAttrsValue, &.{ func, Value.string(group.name), values }),
@@ -330,8 +357,20 @@ pub fn builtinRemoveAttrs(self: *VM, attrs_arg: Value, names_arg: Value) !Value 
     const names = try vm_force.forceValue(self, names_arg);
     if (!attrs.isAttrs() or !names.isList()) return error.TypeError;
 
+    const attrs_id = attrs.asObjectId();
+    const names_id = names.asObjectId();
+    const names_len = try self.heap.getListLen(names_id);
+    // Monoid empty identity: removing nothing returns the input attrset
+    // unchanged without flattening lazy `mapped_attrs` / `merge_attrs`.
+    if (names_len == 0) return attrs;
+
+    const initial_view = try self.heap.materializeAttrs(attrs_id);
+    const n = initial_view.len();
+    if (n == 0) return attrs;
+
     var entries: std.ArrayListUnmanaged(heap_mod.AttrEntry) = .empty;
     defer entries.deinit(self.allocator);
+    try entries.ensureTotalCapacity(self.allocator, n);
 
     // Resolve names into a prefix cache at most once. Stop extending the
     // prefix after a match so unused later names remain lazy. Switch from
@@ -343,13 +382,10 @@ pub fn builtinRemoveAttrs(self: *VM, attrs_arg: Value, names_arg: Value) !Value 
     var resolved_set: std.AutoHashMapUnmanaged(InternId, void) = .empty;
     defer resolved_set.deinit(self.allocator);
 
-    const attrs_id = attrs.asObjectId();
-    const names_id = names.asObjectId();
-    const names_len = try self.heap.getListLen(names_id);
-    const n = (try self.heap.materializeAttrs(attrs_id)).len();
+    var cur_view = initial_view;
     var i: usize = 0;
     outer: while (i < n) : (i += 1) {
-        const entry_name = (try self.heap.materializeAttrs(attrs_id)).names[i];
+        const entry_name = cur_view.names[i];
         if (resolved_set.count() > 0) {
             if (resolved_set.contains(entry_name)) continue :outer;
         } else {
@@ -357,9 +393,11 @@ pub fn builtinRemoveAttrs(self: *VM, attrs_arg: Value, names_arg: Value) !Value 
                 if (name_id == entry_name) continue :outer;
             }
         }
+        var forced_any = false;
         while (resolved.items.len < names_len) {
             const item = try self.heap.getListItem(names_id, resolved.items.len);
             const value = try vm_force.forceValue(self, item);
+            forced_any = true;
             if (!isPlainString(value)) return error.TypeError;
             // A name absent from the intern table matches no entry; the
             // sentinel keeps the resolved-names memo advancing in step
@@ -372,16 +410,22 @@ pub fn builtinRemoveAttrs(self: *VM, attrs_arg: Value, names_arg: Value) !Value 
                 try resolved_set.ensureTotalCapacity(self.allocator, @intCast(@min(names_len, 1024)));
                 for (resolved.items) |prev_id| resolved_set.putAssumeCapacity(prev_id, {});
             }
-            if (name_id == entry_name) continue :outer;
+            if (name_id == entry_name) {
+                cur_view = try self.heap.materializeAttrs(attrs_id);
+                continue :outer;
+            }
         }
-        const src = try self.heap.materializeAttrs(attrs_id);
-        try entries.append(self.allocator, .{ .name = entry_name, .value = src.values[i] });
+        if (forced_any) cur_view = try self.heap.materializeAttrs(attrs_id);
+        entries.appendAssumeCapacity(.{ .name = entry_name, .value = cur_view.values[i] });
     }
 
     // Surviving entries are a subsequence of the (sorted, unique) input,
     // so the output is sorted+unique by construction — skip the re-sort.
-    // Nix keeps each surviving attr's source position; carry them over when the
-    // source has any (falling through to the fast sorted path otherwise).
+    // Nix keeps each surviving attr's source position; skip the scan
+    // altogether when the source carries no positions.
+    if (!self.heap.attrHasPositions(attrs_id)) {
+        return Value.attrs(try self.heap.addAttrsSorted(entries.items));
+    }
     var positions: std.ArrayListUnmanaged(heap_mod.AttrPosEntry) = .empty;
     defer positions.deinit(self.allocator);
     for (entries.items) |entry| {
