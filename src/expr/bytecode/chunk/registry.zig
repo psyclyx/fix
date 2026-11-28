@@ -119,6 +119,12 @@ pub const ChunkRegistry = struct {
     };
 
     const Store = segments.StableSegments(ChunkSlot, .{ .first_segment_size = 64 }, @import("runtime").mem_tag.vma);
+    /// Single exact-sized backing slab for a cached compile unit (avoids
+    /// `ArenaAllocator`'s 1.5x growth slack while keeping allocation lock-free).
+    pub const OwnedSlab = struct {
+        allocator: std.mem.Allocator,
+        bytes: []align(8) u8,
+    };
 
     const dedup_shard_count = 64;
     /// Immutable collision-chain entry. Nodes are only prepended while the
@@ -257,6 +263,9 @@ pub const ChunkRegistry = struct {
     /// Per-unit arenas backing batch-loaded cached chunks (`ChunkSlot.arena_owned`).
     /// Guarded by `sidecar_mu`; freed wholesale in `deinit`.
     owned_arenas: std.ArrayListUnmanaged(arena_mod.ArenaAllocator) = .empty,
+    /// Exact-sized single-slab backing buffers for cached compile units.
+    /// Guarded by `sidecar_mu`; freed wholesale in `deinit`.
+    owned_slabs: std.ArrayListUnmanaged(OwnedSlab) = .empty,
     /// Content-addressed dedup of chunk registrations: structurally identical
     /// chunks are semantically interchangeable, so re-registrations reuse the
     /// first id. Hash shards let compiling workers register concurrently.
@@ -359,6 +368,8 @@ pub const ChunkRegistry = struct {
         }
         for (self.owned_arenas.items) |*unit_arena| unit_arena.deinit();
         self.owned_arenas.deinit(self.allocator);
+        for (self.owned_slabs.items) |slab| slab.allocator.free(slab.bytes);
+        self.owned_slabs.deinit(self.allocator);
         self.chunks.deinit(self.allocator);
         self.files.deinit(self.allocator);
         var it = self.upvalue_names.valueIterator();
@@ -1043,6 +1054,9 @@ pub const ChunkRegistry = struct {
         for (self.owned_arenas.items) |*unit_arena| unit_arena.deinit();
         self.owned_arenas.deinit(self.allocator);
         self.owned_arenas = .empty;
+        for (self.owned_slabs.items) |slab| slab.allocator.free(slab.bytes);
+        self.owned_slabs.deinit(self.allocator);
+        self.owned_slabs = .empty;
         self.chunks.deinit(self.allocator);
         self.chunks = .empty;
 
@@ -1311,6 +1325,82 @@ pub const ChunkRegistry = struct {
             @intCast(chunks.len),
             &initialize,
             BatchInitializeArena.run,
+        );
+    }
+
+    const BatchInitializeSlab = struct {
+        registry: *ChunkRegistry,
+        base_id: ChunkId,
+        chunks: []Chunk,
+        names: []const name_tree_mod.NameId,
+        ids: []ChunkId,
+        slab: OwnedSlab,
+        prepare_context: *anyopaque,
+        prepare: BatchPrepareFn,
+
+        fn run(raw: *anyopaque, first_id: u32, len: u32) anyerror!void {
+            const self: *BatchInitializeSlab = @ptrCast(@alignCast(raw));
+            std.debug.assert(len == self.chunks.len);
+            for (self.ids, 0..) |*id, i|
+                id.* = self.base_id + first_id + @as(u32, @intCast(i));
+            try self.prepare(self.prepare_context, self.ids);
+            {
+                self.registry.sidecar_mu.lock();
+                defer self.registry.sidecar_mu.unlock();
+                try self.registry.owned_slabs.append(self.registry.allocator, self.slab);
+            }
+            var done: u32 = 0;
+            while (done < len) {
+                const loc = Store.locationOf(first_id + done);
+                const seg_cap = Store.segmentCap(loc.segment);
+                const take = @min(len - done, seg_cap - loc.offset);
+                const dst = self.registry.chunks.sliceMut(.{ .segment = loc.segment, .offset = loc.offset, .len = take });
+                for (dst, self.chunks[done .. done + take], self.names[done .. done + take]) |*slot_out, *chunk, name| {
+                    slot_out.* = .{
+                        .ptr = chunk,
+                        .name = name,
+                        .trivial = chunk.scheduling.trivial,
+                        .body_is_substantial = chunk.scheduling.body_is_substantial,
+                        .spec_band_small = chunk.scheduling.spec_band_small,
+                        .strict_param = chunk.scheduling.strict_param,
+                        .arena_owned = true,
+                        .strict_via_upvalue = chunk.scheduling.strict_via_upvalue,
+                    };
+                }
+                done += take;
+            }
+        }
+    };
+
+    /// Publish a single-slab-backed compile unit in one contiguous batch. On
+    /// success, `slab` transfers to `owned_slabs`; on error, caller still owns it.
+    pub fn registerNamedBatchSlab(
+        self: *ChunkRegistry,
+        chunks: []Chunk,
+        names: []const name_tree_mod.NameId,
+        out_ids: []ChunkId,
+        slab: OwnedSlab,
+        context: *anyopaque,
+        prepare: BatchPrepareFn,
+    ) !void {
+        if (chunks.len == 0 or names.len != chunks.len or out_ids.len != chunks.len)
+            return error.InvalidBatch;
+
+        var initialize: BatchInitializeSlab = .{
+            .registry = self,
+            .base_id = self.image_chunk_count,
+            .chunks = chunks,
+            .names = names,
+            .ids = out_ids,
+            .slab = slab,
+            .prepare_context = context,
+            .prepare = prepare,
+        };
+        _ = try self.chunks.appendDenseInitialized(
+            self.allocator,
+            @intCast(chunks.len),
+            &initialize,
+            BatchInitializeSlab.run,
         );
     }
 

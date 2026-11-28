@@ -279,6 +279,7 @@ fn readConstant(r: *Reader, heap: *ObjectHeap, strtab: []const types.InternId, s
 }
 
 const UnitSlabs = struct {
+    backing: []align(8) u8,
     chunks: []Chunk,
     consts: []Value,
     fargs: []AttrEntry,
@@ -295,7 +296,7 @@ fn alignUp(off: usize, comptime T: type) usize {
 }
 
 fn allocUnitSlabs(
-    unit_alloc: std.mem.Allocator,
+    allocator: std.mem.Allocator,
     chunk_count: usize,
     total_code_bytes: usize,
     total_const_count: usize,
@@ -316,6 +317,7 @@ fn allocUnitSlabs(
             ),
         ),
     );
+    comptime std.debug.assert(max_align <= 8);
     var off: usize = 0;
     const chunks_off = off;
     off += chunk_count * @sizeOf(Chunk);
@@ -336,10 +338,10 @@ fn allocUnitSlabs(
     const caps_off = off;
     off = caps_off + total_capture_bytes;
 
-    // Single contiguous allocation for the entire unit: zero per-chunk
-    // allocator vtable traffic and zero ArenaAllocator geometric slack.
-    const raw = unit_alloc.alignedAlloc(u8, .fromByteUnits(max_align), off) catch return error.OutOfMemory;
-    const base = raw.ptr;
+    // Single exact-sized 8-byte-aligned backing buffer for the unit: avoids
+    // ArenaAllocator's 1.5x growth slack while remaining completely lock-free.
+    const backing = allocator.alignedAlloc(u8, .@"8", off) catch return error.OutOfMemory;
+    const base = backing.ptr;
 
     const sliceAt = struct {
         fn f(comptime T: type, ptr: [*]u8, byte_off: usize, count: usize) []T {
@@ -350,6 +352,7 @@ fn allocUnitSlabs(
     }.f;
 
     return .{
+        .backing = backing,
         .chunks = sliceAt(Chunk, base, chunks_off, chunk_count),
         .consts = sliceAt(Value, base, consts_off, total_const_count),
         .fargs = sliceAt(AttrEntry, base, fargs_off, total_fargs),
@@ -360,6 +363,17 @@ fn allocUnitSlabs(
         .code = sliceAt(u8, base, code_off, total_code_bytes),
         .caps = sliceAt(u8, base, caps_off, total_capture_bytes),
     };
+}
+
+inline fn readCompactFrom(bytes: []const u8, pos: *usize, debug: bool) Error!u32 {
+    if (pos.* >= bytes.len) return corruptAt(@src(), debug);
+    const b = bytes[pos.*];
+    pos.* += 1;
+    if (b < 0xFF) return b;
+    if (bytes.len - pos.* < 4) return corruptAt(@src(), debug);
+    const v = encoding.readU32(bytes, pos.*);
+    pos.* += 4;
+    return v;
 }
 
 fn takeSlice(comptime T: type, slab: []T, cursor: *usize, count: usize, debug: bool) Error![]T {
@@ -562,13 +576,8 @@ pub fn load(bytes: []const u8, deps: LoadDeps) Error!LoadResult {
         }
     }
 
-    var unit_arena = arena_mod.ArenaAllocator.init(deps.allocator);
-    var unit_arena_owned = true;
-    errdefer if (unit_arena_owned) unit_arena.deinit();
-    const unit_alloc = unit_arena.allocator();
-
     const slabs = try allocUnitSlabs(
-        unit_alloc,
+        deps.allocator,
         chunk_count,
         total_code_bytes,
         total_const_count,
@@ -579,11 +588,14 @@ pub fn load(bytes: []const u8, deps: LoadDeps) Error!LoadResult {
         total_capture_bytes,
         total_source_map,
     );
+    var slab_committed = false;
+    errdefer if (!slab_committed) deps.allocator.free(slabs.backing);
 
     const new_chunk_ids = scratch.alloc(types.ChunkId, chunk_count) catch return error.OutOfMemory;
     const names = scratch.alloc(NameId, chunk_count) catch return error.OutOfMemory;
 
-    // Decode compact chunk metadata and assign contiguous slices out of `slabs`.
+    // Decode compact chunk metadata using register-local cursor and assign
+    // contiguous slices out of `slabs`, skipping empty-flag slice lookups.
     var code_pos: usize = 0;
     var const_pos: usize = 0;
     var attr_names_pos: usize = 0;
@@ -592,21 +604,29 @@ pub fn load(bytes: []const u8, deps: LoadDeps) Error!LoadResult {
     var farg_pos_pos: usize = 0;
     var caps_pos: usize = 0;
     var smap_pos: usize = 0;
+    var pos = r.pos;
 
     for (names, slabs.chunks) |*name_out, *chunk_out| {
-        const prefix = try r.bytesN(10);
-        const flags = encoding.readU16(prefix, 0);
-        const name_id = try validateName(encoding.readU32(prefix, 2), name_node_count, r.debug);
-        const local_count = encoding.readU16(prefix, 6);
-        const code_len_small = encoding.readU16(prefix, 8);
-        const code_len: usize = if (code_len_small < 0xFFFF) code_len_small else try r.u32_();
+        if (bytes.len - pos < 10) return r.corrupt(@src());
+        const flags = encoding.readU16(bytes, pos);
+        const name_id = try validateName(encoding.readU32(bytes, pos + 2), name_node_count, r.debug);
+        const local_count = encoding.readU16(bytes, pos + 6);
+        const code_len_small = encoding.readU16(bytes, pos + 8);
+        pos += 10;
+        const code_len: usize = if (code_len_small < 0xFFFF) code_len_small else blk: {
+            if (bytes.len - pos < 4) return r.corrupt(@src());
+            const v = encoding.readU32(bytes, pos);
+            pos += 4;
+            break :blk v;
+        };
 
         var arity: u16 = 1;
         var strict_params: u8 = 0;
         if ((flags & common.chunk_flag_non_default_arity) != 0) {
-            const ar_raw = try r.bytesN(3);
-            arity = encoding.readU16(ar_raw, 0);
-            strict_params = ar_raw[2];
+            if (bytes.len - pos < 3) return r.corrupt(@src());
+            arity = encoding.readU16(bytes, pos);
+            strict_params = bytes[pos + 2];
+            pos += 3;
             if (arity == 0 or arity > types.max_uncurry_arity) return r.corrupt(@src());
             if (arity > 1 and local_count < arity) return r.corrupt(@src());
             if (arity == 1 and strict_params != 0) return r.corrupt(@src());
@@ -616,18 +636,39 @@ pub fn load(bytes: []const u8, deps: LoadDeps) Error!LoadResult {
             }
         }
 
-        const forced: u64 = if ((flags & common.chunk_flag_has_forced_upvalues) != 0) try r.u64_() else 0;
-        const deep: u64 = if ((flags & common.chunk_flag_deep_differs) != 0) try r.u64_() else forced;
-        const strict_via_upvalue: ?u16 = if ((flags & common.chunk_flag_has_strict_via_upvalue) != 0) try r.u16_() else null;
+        const forced: u64 = if ((flags & common.chunk_flag_has_forced_upvalues) != 0) blk: {
+            if (bytes.len - pos < 8) return r.corrupt(@src());
+            const v = std.mem.readInt(u64, bytes[pos..][0..8], .little);
+            pos += 8;
+            break :blk v;
+        } else 0;
+        const deep: u64 = if ((flags & common.chunk_flag_deep_differs) != 0) blk: {
+            if (bytes.len - pos < 8) return r.corrupt(@src());
+            const v = std.mem.readInt(u64, bytes[pos..][0..8], .little);
+            pos += 8;
+            break :blk v;
+        } else forced;
+        const strict_via_upvalue: ?u16 = if ((flags & common.chunk_flag_has_strict_via_upvalue) != 0) blk: {
+            if (bytes.len - pos < 2) return r.corrupt(@src());
+            const v = encoding.readU16(bytes, pos);
+            pos += 2;
+            break :blk v;
+        } else null;
 
         const lp_tag = (flags & common.chunk_flag_lp_mask) >> common.chunk_flag_lp_shift;
         const lambda_pattern: model.LambdaPattern = switch (lp_tag) {
             0 => .none,
-            1 => .{ .var_pat = try mapStr(try r.u32_(), strtab, r.debug) },
+            1 => blk: {
+                if (bytes.len - pos < 4) return r.corrupt(@src());
+                const sid = try mapStr(encoding.readU32(bytes, pos), strtab, r.debug);
+                pos += 4;
+                break :blk .{ .var_pat = sid };
+            },
             2 => blk: {
-                const ap_raw = try r.bytesN(5);
-                const bind_id = try mapStr(encoding.readU32(ap_raw, 0), strtab, r.debug);
-                const bits = ap_raw[4];
+                if (bytes.len - pos < 5) return r.corrupt(@src());
+                const bind_id = try mapStr(encoding.readU32(bytes, pos), strtab, r.debug);
+                const bits = bytes[pos + 4];
+                pos += 5;
                 if (bits > 3) return r.corrupt(@src());
                 break :blk .{ .attrs_pat = .{
                     .bind_name = bind_id,
@@ -642,37 +683,53 @@ pub fn load(bytes: []const u8, deps: LoadDeps) Error!LoadResult {
         const body_span_compact = (flags & common.chunk_flag_body_span_compact) != 0;
         if (body_span_compact and !has_body_span) return r.corrupt(@src());
         const body_span: ?Chunk.SourceSpan = if (!has_body_span) null else if (body_span_compact) blk: {
-            const bs_raw = try r.bytesN(12);
-            break :blk .{
+            if (bytes.len - pos < 12) return r.corrupt(@src());
+            const sp: Chunk.SourceSpan = .{
                 .file = default_file,
-                .offset = encoding.readU32(bs_raw, 0),
-                .len = encoding.readU16(bs_raw, 4),
-                .column = encoding.readU16(bs_raw, 6),
-                .line = encoding.readU32(bs_raw, 8),
+                .offset = encoding.readU32(bytes, pos),
+                .len = encoding.readU16(bytes, pos + 4),
+                .column = encoding.readU16(bytes, pos + 6),
+                .line = encoding.readU32(bytes, pos + 8),
             };
-        } else try readSpan(&r, strtab);
+            pos += 12;
+            break :blk sp;
+        } else blk: {
+            r.pos = pos;
+            const sp = try readSpan(&r, strtab);
+            pos = r.pos;
+            break :blk sp;
+        };
 
-        const const_count: usize = if ((flags & common.chunk_flag_has_consts) != 0) try r.compactU32() else 0;
-        var attr_names_count: usize = 0;
-        var attr_pos_count: usize = 0;
+        const constants: []Value = if ((flags & common.chunk_flag_has_consts) != 0)
+            try takeSlice(Value, slabs.consts, &const_pos, try readCompactFrom(bytes, &pos, r.debug), r.debug)
+        else
+            &.{};
+        var attr_names: []const types.InternId = &.{};
+        var attr_pos: []const AttrPosEntry = &.{};
         if ((flags & common.chunk_flag_has_attrs) != 0) {
-            attr_names_count = try r.compactU32();
-            attr_pos_count = try r.compactU32();
+            attr_names = try takeSlice(types.InternId, slabs.attr_names, &attr_names_pos, try readCompactFrom(bytes, &pos, r.debug), r.debug);
+            attr_pos = try takeSlice(AttrPosEntry, slabs.attr_pos, &attr_pos_pos, try readCompactFrom(bytes, &pos, r.debug), r.debug);
         }
-        var fargs_count: usize = 0;
-        var farg_pos_count: usize = 0;
+        var function_args: []const AttrEntry = &.{};
+        var function_arg_pos: []const AttrPosEntry = &.{};
         if ((flags & common.chunk_flag_has_fargs) != 0) {
-            fargs_count = try r.compactU32();
-            farg_pos_count = try r.compactU32();
+            function_args = try takeSlice(AttrEntry, slabs.fargs, &fargs_pos, try readCompactFrom(bytes, &pos, r.debug), r.debug);
+            function_arg_pos = try takeSlice(AttrPosEntry, slabs.farg_pos, &farg_pos_pos, try readCompactFrom(bytes, &pos, r.debug), r.debug);
         }
-        const caps_len: usize = if ((flags & common.chunk_flag_has_caps) != 0) try r.compactU32() else 0;
-        if (caps_len % 3 != 0) return r.corrupt(@src());
-        const smap_count: usize = if ((flags & common.chunk_flag_has_smap) != 0) try r.compactU32() else 0;
+        const capture_bytes: []const u8 = if ((flags & common.chunk_flag_has_caps) != 0) blk: {
+            const caps_len = try readCompactFrom(bytes, &pos, r.debug);
+            if (caps_len % 3 != 0) return r.corrupt(@src());
+            break :blk try takeSlice(u8, slabs.caps, &caps_pos, caps_len, r.debug);
+        } else &.{};
+        const source_map: []const Chunk.SourceMapEntry = if ((flags & common.chunk_flag_has_smap) != 0)
+            try takeSlice(Chunk.SourceMapEntry, slabs.smap, &smap_pos, try readCompactFrom(bytes, &pos, r.debug), r.debug)
+        else
+            &.{};
 
         name_out.* = name_id;
         chunk_out.* = .{
             .code = try takeSlice(u8, slabs.code, &code_pos, code_len, r.debug),
-            .constants = try takeSlice(Value, slabs.consts, &const_pos, const_count, r.debug),
+            .constants = constants,
             .local_count = local_count,
             .arity = arity,
             .strict_params = strict_params,
@@ -684,16 +741,17 @@ pub fn load(bytes: []const u8, deps: LoadDeps) Error!LoadResult {
                 .strict_param = (flags & common.chunk_flag_strict_param) != 0,
                 .strict_via_upvalue = strict_via_upvalue,
             },
-            .function_args = try takeSlice(AttrEntry, slabs.fargs, &fargs_pos, fargs_count, r.debug),
-            .function_arg_pos = try takeSlice(AttrPosEntry, slabs.farg_pos, &farg_pos_pos, farg_pos_count, r.debug),
-            .attr_pos = try takeSlice(AttrPosEntry, slabs.attr_pos, &attr_pos_pos, attr_pos_count, r.debug),
-            .attr_names = try takeSlice(types.InternId, slabs.attr_names, &attr_names_pos, attr_names_count, r.debug),
-            .capture_bytes = try takeSlice(u8, slabs.caps, &caps_pos, caps_len, r.debug),
-            .source_map = try takeSlice(Chunk.SourceMapEntry, slabs.smap, &smap_pos, smap_count, r.debug),
+            .function_args = function_args,
+            .function_arg_pos = function_arg_pos,
+            .attr_pos = attr_pos,
+            .attr_names = attr_names,
+            .capture_bytes = capture_bytes,
+            .source_map = source_map,
             .body_span = body_span,
             .lambda_pattern = lambda_pattern,
         };
     }
+    r.pos = pos;
 
     if (code_pos != total_code_bytes or
         const_pos != total_const_count or
@@ -833,14 +891,21 @@ pub fn load(bytes: []const u8, deps: LoadDeps) Error!LoadResult {
         .deferred_entries = deferred_entries,
         .deferred_ids = new_deferred_ids,
     };
-    deps.registry.registerNamedBatchArena(slabs.chunks, names, new_chunk_ids, unit_arena, &commit, CommitContext.prepare) catch |e| switch (e) {
+    deps.registry.registerNamedBatchSlab(
+        slabs.chunks,
+        names,
+        new_chunk_ids,
+        .{ .allocator = deps.allocator, .bytes = slabs.backing },
+        &commit,
+        CommitContext.prepare,
+    ) catch |e| switch (e) {
         error.OutOfMemory => return error.OutOfMemory,
         error.Unfit => return error.Unfit,
         error.Corrupt => return error.Corrupt,
         error.Stale => return error.Stale,
         else => return error.Uncacheable,
     };
-    unit_arena_owned = false;
+    slab_committed = true;
 
     return .{
         .top = new_chunk_ids[top_ordinal],
