@@ -111,17 +111,22 @@ pub fn compileListElementThunk(self: *Compiler, expr: *const Node) !void {
     var child = self.initChild(&child_builder);
     defer child.deinit();
 
-    child.compileNode(expr) catch |err| {
+    lambda.compileTailExpression(&child, expr) catch |err| {
         try diagnostics.absorbChildDiagnostics(self, &child);
         return err;
     };
     var child_chunk = try finishChildChunk(&child, &child_builder, expr);
-    // Suppress the runtime trivial-body short-circuit (`makeBytecodeThunkFromCaptures`):
-    // a `.literal`/`.closure_zero` classification would push the folded value or
-    // closure directly instead of allocating a thunk, so `[ (1 + 1) ]` / `[ (x: x) ]`
-    // would print `[ 2 ]` / `[ <LAMBDA> ]`. Forcing `.none` keeps a genuine unforced
-    // thunk, which renders as `<CODE>` (Nix parity). Under `--strict` the thunk is
-    // forced regardless, so the value is unchanged.
+    // `.attr_access` (`thunk_attr`) is still a genuine unforced thunk (renders
+    // as `<CODE>` in non-strict mode, preserving exact Nix parity) while
+    // skipping a bytecode chunk + `run_isolated_frame` when forced. Every other
+    // trivial shape (`.literal`, `.closure_*`, `.identity_upvalue`, `.builtins`)
+    // would push a resolved value instead of `<CODE>`, so suppress them to `.none`.
+    if (child_chunk.scheduling.trivial == .attr_access) {
+        if (try elideTrivialChild(self, &child, &child_chunk)) {
+            child_chunk.deinit(child.persistent);
+            return;
+        }
+    }
     child_chunk.scheduling.trivial = .none;
     const child_id = try child.registerChunk(child_chunk);
     try emit.emitThunkWithCaptures(self, child_id, child.captures.items);
@@ -172,7 +177,7 @@ pub fn compileApplyArgThunk(self: *Compiler, expr: *const Node) !void {
     var child = self.initChild(&child_builder);
     defer child.deinit();
 
-    child.compileNode(expr) catch |err| {
+    lambda.compileTailExpression(&child, expr) catch |err| {
         try diagnostics.absorbChildDiagnostics(self, &child);
         return err;
     };

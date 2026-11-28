@@ -150,24 +150,44 @@ fn compileApplyWithOp(self: *Compiler, node: *const Node, op: OpCode) !void {
 /// would flip `body_is_substantial` on tiny wrapper chunks and trigger
 /// speculative cascades) or eagerly evaluating arbitrary calls (`apply`).
 fn isCompactEagerArg(source: []const u8, expr_in: *const Node) bool {
+    var budget: u8 = 4;
+    return isCompactEagerArgBudget(source, expr_in, &budget);
+}
+
+fn isCompactEagerArgBudget(source: []const u8, expr_in: *const Node, budget: *u8) bool {
+    if (budget.* == 0) return false;
+    budget.* -= 1;
     const expr = unwrapParens(expr_in);
     return switch (expr.tag) {
-        .integer, .float_val, .string, .path, .uri, .identifier => true,
-        .unary_op => isCompactEagerArg(source, expr.data.unary.expr),
-        .binary_op => isCompactEagerArg(source, expr.data.binary.left) and isCompactEagerArg(source, expr.data.binary.right),
+        // Lambdas compile into their own child chunk and emit only a tiny
+        // `closure`/`closure_cap` in the parent (smaller than `thunk_shell`).
+        .integer, .float_val, .uri, .identifier, .lambda, .lambda_attrs => true,
+        .string, .path => blk: {
+            const atom = expr.data.atom;
+            const text = source[atom.offset .. atom.offset + atom.len];
+            break :blk std.mem.indexOf(u8, text, "${") == null;
+        },
+        .list => expr.data.list.items.len == 0,
+        .attr_set => expr.data.attr_set.entries.len == 0 and !expr.data.attr_set.recursive,
+        .unary_op => isCompactEagerArgBudget(source, expr.data.unary.expr, budget),
+        .binary_op => isCompactEagerArgBudget(source, expr.data.binary.left, budget) and isCompactEagerArgBudget(source, expr.data.binary.right, budget),
         .attr_path => blk: {
             const ap = expr.data.attr_path;
+            if (ap.segments.len > budget.*) break :blk false;
+            budget.* -= @intCast(ap.segments.len);
             for (ap.segments) |seg| {
                 if (builtin_strictness.decodeSimpleStaticSegment(source, seg) == null) break :blk false;
             }
-            break :blk isCompactEagerArg(source, ap.root);
+            break :blk isCompactEagerArgBudget(source, ap.root, budget);
         },
         .has_attr => blk: {
             const ha = expr.data.has_attr;
+            if (ha.segments.len > budget.*) break :blk false;
+            budget.* -= @intCast(ha.segments.len);
             for (ha.segments) |seg| {
                 if (builtin_strictness.decodeSimpleStaticSegment(source, seg) == null) break :blk false;
             }
-            break :blk isCompactEagerArg(source, ha.root);
+            break :blk isCompactEagerArgBudget(source, ha.root, budget);
         },
         else => false,
     };
@@ -175,8 +195,8 @@ fn isCompactEagerArg(source: []const u8, expr_in: *const Node) bool {
 
 /// Lower a saturated multi-arg call (`k >= 2`) to a known strict builtin by
 /// eagerly evaluating its compact `ordered_strict` prefix arguments in exact
-/// VM force order and folding non-effectful `builtins.<name>` heads to a
-/// direct `Value.builtin` constant.
+/// VM force order, folding non-effectful `builtins.<name>` heads to a direct
+/// `Value.builtin` constant, and specializing compact WHNF `builtins.seq`.
 fn compileSaturatedStrictBuiltin(
     self: *Compiler,
     head: *const Node,
@@ -197,6 +217,26 @@ fn compileSaturatedStrictBuiltin(
     for (0..bs.arity) |i| {
         args_in_order[i] = args_rev[bs.arity - 1 - i];
     }
+
+    // `builtins.seq a b` → `compile(a); pop; compile(b)` when both operands
+    // are compact and provably produce WHNF (preserving `seq`'s force of both
+    // operands, e.g. keeping `foldl'` lazy-seed returns on the builtin path).
+    if (resolved.id == .seq and bs.arity == 2 and
+        isCompactEagerArg(self.source, args_in_order[0]) and
+        isCompactEagerArg(self.source, args_in_order[1]) and
+        builtin_strictness.exprProducesWhnf(self.source, self.intern, args_in_order[0], self) and
+        builtin_strictness.exprProducesWhnf(self.source, self.intern, args_in_order[1], self))
+    {
+        try self.compileNode(args_in_order[0]);
+        try emit.emitOp(self, .pop);
+        if (op == .call_tail) {
+            try compileTailExpression(self, args_in_order[1]);
+        } else {
+            try self.compileNode(args_in_order[1]);
+        }
+        return true;
+    }
+
     var ordered_buf: [3]u8 = undefined;
     const ordered = builtin_strictness.effectiveOrderedStrict(resolved.id, bs, args_in_order[0..bs.arity], self.source, &ordered_buf);
     var eager_mask: u8 = 0;
