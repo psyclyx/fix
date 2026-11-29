@@ -192,6 +192,11 @@ pub const WorkerFiber = struct {
     /// (stolen from worker 0 and not a speculative `force_attrs_sweep`).
     /// Drives Tier-2 elastic expansion past `spec_helper_cap`.
     is_wide_demand: bool = false,
+    /// True when this fiber is executing a demand-originated urgent fan-out
+    /// task (from worker 0, a parent demand fan-out, or a rescued helper).
+    /// Lets critical-path derivations and collections running on helpers
+    /// fan out nested strict work (`concatMap`, `filter`, `listToAttrs`).
+    is_demand_fanout: bool = false,
     /// Free-list link. Only the owning worker manipulates this.
     next_free: ?*WorkerFiber,
     /// Stack pages were madvised away while parked on the free list
@@ -569,6 +574,13 @@ pub const Worker = struct {
             f.current_task = task;
             f.current_lane = lane;
             f.is_wide_demand = lane == .urgent and task != .force_attrs_sweep and (victim == null or victim.? == 0);
+            const task_is_demand = switch (task) {
+                .force_list_range => |r| r.demand,
+                .force_attrs_range => |r| r.demand,
+                .force_thunk, .readdir_prefetch => victim == null or victim.? == 0,
+                .force_attrs_sweep, .import_prefetch => false,
+            };
+            f.is_demand_fanout = lane == .urgent and task_is_demand;
             if (comptime census_on) f.census_class = switch (task) {
                 .force_thunk => switch (lane) {
                     .urgent => .urgent_thunk,
@@ -1184,12 +1196,15 @@ fn runTask(f: *WorkerFiber, task: Task) void {
     // a later genuine demander. (`forceValueSpeculative` nests under this for
     // thunk tasks and preserves the already-active journal.)
     const saved_active = f.vm.speculation.active;
+    const saved_urgent = f.vm.speculation.in_urgent_task;
     const journal_start = f.vm.effect_journal.items.len;
     f.vm.speculation.active = true;
+    f.vm.speculation.in_urgent_task = f.is_demand_fanout;
     f.vm.heap.setSpecCtx(true);
     defer {
         f.vm.effect_journal.shrinkRetainingCapacity(journal_start);
         f.vm.speculation.active = saved_active;
+        f.vm.speculation.in_urgent_task = saved_urgent;
         f.vm.heap.setSpecCtx(saved_active);
     }
     switch (task) {
@@ -1312,20 +1327,53 @@ fn runListRangeTask(f: *WorkerFiber, range: scheduler_mod.ForceListRange) void {
     const items = f.vm.heap.getList(range.list_id) catch return;
     const start: usize = range.offset;
     const end = @min(start + @as(usize, range.len), items.len);
-    if (range.coerce) {
-        for (items[start..end]) |item| {
-            if (f.worker.scheduler.backgroundSuppressed() or f.worker.scheduler.noFanout()) break;
-            coerceStep(f, item, 0);
-        }
-        return;
-    }
-    for (items[start..end]) |item| {
-        if (f.worker.scheduler.backgroundSuppressed() or f.worker.scheduler.noFanout()) break;
-        if (item.isThunk()) {
-            _ = vm_force.forceValueSpeculative(&f.vm, item) catch {};
-            f.ctx.clearFailure();
-            f.local_trace.clear();
-        }
+    switch (range.mode) {
+        .coerce => {
+            for (items[start..end]) |item| {
+                if (f.worker.scheduler.backgroundSuppressed() or f.worker.scheduler.noFanout()) break;
+                coerceStep(f, item, 0);
+            }
+        },
+        .attrs_name => {
+            const name_id = f.vm.intern.wellKnown(.name) catch return;
+            for (items[start..end]) |item| {
+                if (f.worker.scheduler.backgroundSuppressed() or f.worker.scheduler.noFanout()) break;
+                var cur = item;
+                if (cur.isThunk()) {
+                    const th = f.vm.heap.getThunkAssumeValid(cur.asObjectId());
+                    const st = th.future.stateField(.acquire);
+                    if (st == .evaluating or st == .errored) continue;
+                    cur = vm_force.forceValueSpeculative(&f.vm, cur) catch {
+                        f.ctx.clearFailure();
+                        f.local_trace.clear();
+                        continue;
+                    };
+                    f.ctx.clearFailure();
+                    f.local_trace.clear();
+                }
+                if (cur.isAttrs()) {
+                    const name_val = (f.vm.heap.getAttrValueOpt(cur.asObjectId(), name_id) catch null) orelse continue;
+                    if (name_val.isThunk()) {
+                        const nth = f.vm.heap.getThunkAssumeValid(name_val.asObjectId());
+                        const nst = nth.future.stateField(.acquire);
+                        if (nst == .evaluating or nst == .errored) continue;
+                        _ = vm_force.forceValueSpeculative(&f.vm, name_val) catch {};
+                        f.ctx.clearFailure();
+                        f.local_trace.clear();
+                    }
+                }
+            }
+        },
+        .shallow => {
+            for (items[start..end]) |item| {
+                if (f.worker.scheduler.backgroundSuppressed() or f.worker.scheduler.noFanout()) break;
+                if (item.isThunk()) {
+                    _ = vm_force.forceValueSpeculative(&f.vm, item) catch {};
+                    f.ctx.clearFailure();
+                    f.local_trace.clear();
+                }
+            }
+        },
     }
 }
 

@@ -507,6 +507,8 @@ pub fn fanOutListShallow(self: *VM, list_id: ObjectId, items: []const Value) voi
     // The cascade is naturally bounded by list sizes and the
     // scheduler's urgent-queue cap.
     if (items.len < fan_out_min_items) return;
+    const demand = self.allowDemandFanout();
+    const wid = self.workerId();
     var offset: u32 = 0;
     while (offset < items.len) {
         const remaining = items.len - offset;
@@ -522,7 +524,25 @@ pub fn fanOutListShallow(self: *VM, list_id: ObjectId, items: []const Value) voi
             offset += this_len;
             continue;
         }
-        if (!self.workers.submitUrgentListRange(list_id, offset, this_len, self.workerId())) break;
+        if (!self.workers.submitUrgentListRange(list_id, offset, this_len, wid, demand)) break;
+        offset += this_len;
+    }
+}
+
+/// Adaptive-batch shallow fan-out for newly constructed work-thunk lists
+/// (`concatMap`, `filter`). Smaller batches on medium lists (2..16 items)
+/// saturate all cores across recursive tree walks without waiting for huge
+/// slices.
+pub fn forceListWorkAccelerate(self: *VM, list_id: ObjectId, items: []const Value) void {
+    if (self.solo or items.len < fan_out_min_items) return;
+    const demand = self.allowDemandFanout();
+    const wid = self.workerId();
+    const batch_cap: usize = @min(@as(usize, fan_out_batch_items), @max(@as(usize, 4), items.len / 32));
+    var offset: u32 = 0;
+    while (offset < items.len) {
+        const remaining = items.len - offset;
+        const this_len: u8 = @intCast(@min(batch_cap, remaining));
+        if (!self.workers.submitUrgentListRange(list_id, offset, this_len, wid, demand)) break;
         offset += this_len;
     }
 }
@@ -534,6 +554,8 @@ pub fn fanOutAttrsShallow(self: *VM, attrs_id: ObjectId, entries: []const Value)
     // module config tree itself) and the cascade is what lets
     // independent contributions parallelise.
     if (entries.len < fan_out_min_items) return;
+    const demand = self.allowDemandFanout();
+    const wid = self.workerId();
     // Attrs are positional heap slices, so the list range task shape also
     // amortizes queue and wake overhead here.
     var offset: u32 = 0;
@@ -549,7 +571,7 @@ pub fn fanOutAttrsShallow(self: *VM, attrs_id: ObjectId, entries: []const Value)
             offset += this_len;
             continue;
         }
-        if (!self.workers.submitUrgentAttrsRange(attrs_id, offset, this_len, self.workerId())) break;
+        if (!self.workers.submitUrgentAttrsRange(attrs_id, offset, this_len, wid, demand)) break;
         offset += this_len;
     }
 }
@@ -608,6 +630,8 @@ inline fn coerceWorthy(self: *VM, value: Value) bool {
 
 pub fn fanOutListCoerce(self: *VM, list_id: ObjectId, items: []const Value) void {
     if (items.len < coerce_min_items) return;
+    const demand = self.allowDemandFanout();
+    const wid = self.workerId();
     const batch_cap: usize = @min(@as(usize, 255), @max(@as(usize, coerce_batch_items), items.len / 512));
     var offset: u32 = 0;
     while (offset < items.len) {
@@ -621,13 +645,15 @@ pub fn fanOutListCoerce(self: *VM, list_id: ObjectId, items: []const Value) void
             offset += this_len;
             continue;
         }
-        if (!self.workers.submitUrgentListCoerce(list_id, offset, this_len, self.workerId())) break;
+        if (!self.workers.submitUrgentListCoerce(list_id, offset, this_len, wid, demand)) break;
         offset += this_len;
     }
 }
 
 pub fn fanOutAttrsCoerce(self: *VM, attrs_id: ObjectId, entries: []const Value) void {
     if (entries.len < coerce_min_items) return;
+    const demand = self.allowDemandFanout();
+    const wid = self.workerId();
     const batch_cap: usize = @min(@as(usize, 255), @max(@as(usize, coerce_batch_items), entries.len / 512));
     var offset: u32 = 0;
     while (offset < entries.len) {
@@ -641,9 +667,58 @@ pub fn fanOutAttrsCoerce(self: *VM, attrs_id: ObjectId, entries: []const Value) 
             offset += this_len;
             continue;
         }
-        if (!self.workers.submitUrgentAttrsCoerce(attrs_id, offset, this_len, self.workerId())) break;
+        if (!self.workers.submitUrgentAttrsCoerce(attrs_id, offset, this_len, wid, demand)) break;
         offset += this_len;
     }
+}
+
+/// True when `listToAttrs` can still do work on `value`: an unresolved item
+/// thunk, a resolved item thunk holding an attrset with an unresolved `.name`,
+/// or a WHNF attrset whose `.name` field is an unresolved thunk.
+inline fn attrsNameWorthy(self: *VM, value: Value, name_id: types.InternId) bool {
+    var cur = value;
+    if (cur.isThunk()) {
+        if (self.incremental != null) return true;
+        const th = self.heap.getThunkAssumeValid(cur.asObjectId());
+        const st = th.future.stateField(.acquire);
+        if (st == .unresolved) return true;
+        if (st != .resolved) return false;
+        cur = th.payload.result;
+        if (cur.isThunk()) return true;
+    }
+    if (!cur.isAttrs()) return false;
+    const name_val = (self.heap.getAttrValueOpt(cur.asObjectId(), name_id) catch null) orelse return false;
+    return fanOutWorthy(self, name_val);
+}
+
+pub fn fanOutListAttrsName(self: *VM, list_id: ObjectId, items: []const Value) void {
+    if (items.len < fan_out_min_items) return;
+    const name_id = self.intern.wellKnown(.name) catch return;
+    const demand = self.allowDemandFanout();
+    const wid = self.workerId();
+    const batch_cap: usize = @min(@as(usize, fan_out_batch_items), @max(@as(usize, 4), items.len / 64));
+    var offset: u32 = 0;
+    while (offset < items.len) {
+        const remaining = items.len - offset;
+        const this_len: u8 = @intCast(@min(batch_cap, remaining));
+        const batch = items[offset..][0..this_len];
+        const live = for (batch) |item| {
+            if (attrsNameWorthy(self, item, name_id)) break true;
+        } else false;
+        if (!live) {
+            offset += this_len;
+            continue;
+        }
+        if (!self.workers.submitUrgentListAttrsName(list_id, offset, this_len, wid, demand)) break;
+        offset += this_len;
+    }
+}
+
+/// Demand-driven fan-out for `builtins.listToAttrs`: forces each list element
+/// and its `.name` attribute in parallel while leaving `.value` strictly lazy.
+pub inline fn forceListAttrsNameAccelerate(self: *VM, list_id: ObjectId, items: []const Value) void {
+    if (self.solo) return;
+    fanOutListAttrsName(self, list_id, items);
 }
 
 /// Deep coercion-shaped fan-out for `builtins.toJSON` and `derivationStrict`:
@@ -1379,15 +1454,6 @@ fn waitForBusyThunk(self: *VM, thunk: *Thunk, thunk_id: types.ObjectId, demand: 
         }
     };
 
-    // Demand priority propagates through chains of speculatively owned thunks.
-    if (self.workers.rescueSpeculationEnabled() and
-        (self.executionContextConst().is_demand or self.speculation.demand_rescue.load(.monotonic) != 0) and
-        !thunk.isDemanded())
-    {
-        thunk.markDemanded();
-        self.workers.promoteFiber(thunk.future.claimerId());
-    }
-
     var spins: u32 = 0;
     while (spins < busy_spin_before_enroll and thunk.isEvaluating()) : (spins += 1)
         std.atomic.spinLoopHint();
@@ -1395,7 +1461,17 @@ fn waitForBusyThunk(self: *VM, thunk: *Thunk, thunk_id: types.ObjectId, demand: 
 
     const park = self.executionContextConst().park orelse
         @panic("forceThunkImpl hit .busy outside a worker fiber");
+    const claimer = thunk.future.claimerId();
     if (!thunk.enrollWaiter(park.waiter)) return;
+
+    // Demand priority propagates only once a demand/urgent/rescued fiber
+    // actually parks on a speculatively owned thunk (skipping brief races
+    // resolved during the spin above). Only mark the thunk demanded when
+    // we are on the real demand path so speculation stays invisible.
+    if (self.workers.rescueSpeculationEnabled() and self.allowDemandFanout()) {
+        if (!self.speculation.active and !thunk.isDemanded()) thunk.markDemanded();
+        self.workers.promoteFiber(claimer);
+    }
 
     var label_buf: [128]u8 = undefined;
     var wait_span = if (self.executionContextConst().is_demand and self.observer.profiling())

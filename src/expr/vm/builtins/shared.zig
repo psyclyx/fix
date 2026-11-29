@@ -216,3 +216,29 @@ pub fn isSpeculatableUserFunc(self: *VM, func: Value) bool {
     if (!func.isNixClosure()) return false;
     return @import("../force_speculate.zig").isSpeculatableClosureChunk(self, func);
 }
+
+/// Minimum bytecode size for a 1-arg callable to be worth wrapping in
+/// per-element thunks and fanning out in demand-guaranteed list builtins
+/// (`concatMap`, `filter`). Filters trivial inline lambdas (`x: [x]`,
+/// `x: x != null`, `x: x.foo`) while admitting recursive/multi-call bodies
+/// (e.g. `lib.collect`) below creation-time speculation's 256B threshold.
+pub const parallel_map_min_code_bytes: usize = 24;
+
+pub fn isParallelizableMapFunc(self: *VM, func: Value) bool {
+    if (func.isNixClosure()) {
+        const c = vm_closures.closureRef(self, func) catch return false;
+        const ch = self.registry.get(c.chunk_id) orelse return false;
+        return ch.arity == 1 and ch.code.len >= parallel_map_min_code_bytes;
+    }
+    if (func.isPartialApp()) {
+        const pa = self.heap.getPartialApp(func.asObjectId()) catch return false;
+        if (!pa.func.isNixClosure()) return false;
+        const c = vm_closures.closureRef(self, pa.func) catch return false;
+        const ch = self.registry.get(c.chunk_id) orelse return false;
+        return pa.args.len + 1 == ch.arity and ch.code.len >= parallel_map_min_code_bytes;
+    }
+    if (func.isBuiltin()) {
+        return @import("../force_speculate.zig").isExpensiveBuiltin(@enumFromInt(func.asBuiltinId()));
+    }
+    return false;
+}

@@ -112,11 +112,14 @@ pub const Runtime = struct {
         offset: u32,
         len: u8,
         worker_id: u8,
+        demand: bool,
     ) bool {
         return self.scheduler.submitUrgent(.{ .force_list_range = .{
             .list_id = list_id,
             .offset = offset,
             .len = len,
+            .mode = .shallow,
+            .demand = demand,
         } }, worker_id);
     }
 
@@ -126,11 +129,13 @@ pub const Runtime = struct {
         offset: u32,
         len: u8,
         worker_id: u8,
+        demand: bool,
     ) bool {
         return self.scheduler.submitUrgent(.{ .force_attrs_range = .{
             .attrs_id = attrs_id,
             .offset = offset,
             .len = len,
+            .demand = demand,
         } }, worker_id);
     }
 
@@ -140,12 +145,31 @@ pub const Runtime = struct {
         offset: u32,
         len: u8,
         worker_id: u8,
+        demand: bool,
     ) bool {
         return self.scheduler.submitUrgent(.{ .force_list_range = .{
             .list_id = list_id,
             .offset = offset,
             .len = len,
-            .coerce = true,
+            .mode = .coerce,
+            .demand = demand,
+        } }, worker_id);
+    }
+
+    pub inline fn submitUrgentListAttrsName(
+        self: Runtime,
+        list_id: types.ObjectId,
+        offset: u32,
+        len: u8,
+        worker_id: u8,
+        demand: bool,
+    ) bool {
+        return self.scheduler.submitUrgent(.{ .force_list_range = .{
+            .list_id = list_id,
+            .offset = offset,
+            .len = len,
+            .mode = .attrs_name,
+            .demand = demand,
         } }, worker_id);
     }
 
@@ -155,12 +179,14 @@ pub const Runtime = struct {
         offset: u32,
         len: u8,
         worker_id: u8,
+        demand: bool,
     ) bool {
         return self.scheduler.submitUrgent(.{ .force_attrs_range = .{
             .attrs_id = attrs_id,
             .offset = offset,
             .len = len,
             .coerce = true,
+            .demand = demand,
         } }, worker_id);
     }
 

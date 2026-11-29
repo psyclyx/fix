@@ -166,22 +166,33 @@ pub const ReadDirPrefetch = struct {
 /// to its submission class (urgent fan-out vs novel-lane vs bulk spec).
 pub const Lane = enum(u8) { urgent, novel, spec };
 
+pub const ForceListMode = enum(u8) {
+    /// Force each thunk item to WHNF.
+    shallow,
+    /// Coercion-shaped recursive walk (`builtins.toJSON`, `derivationStrict`).
+    coerce,
+    /// Force each item to WHNF and, if it is an attrset, force its `name`
+    /// attribute (`builtins.listToAttrs`), leaving `value` lazy.
+    attrs_name,
+};
+
 pub const ForceListRange = struct {
     list_id: types.ObjectId,
     offset: u32,
     len: u8,
-    /// When true, helpers recursively walk forced elements as JSON /
-    /// derivation coercion does (descending into lists and plain attrsets,
-    /// forcing only `outPath` on derivations, stopping at `__toString`).
-    coerce: bool = false,
+    mode: ForceListMode = .shallow,
+    /// True when originated by the demand fiber, a demand urgent task, or a
+    /// demand-rescued helper (propagates demand-safe sub-fan-out to helpers).
+    demand: bool = false,
 };
 
 pub const ForceAttrsRange = struct {
     attrs_id: types.ObjectId,
     offset: u32,
     len: u8,
-    /// Coercion-mode deep walk (see `ForceListRange.coerce`).
+    /// Coercion-mode deep walk (see `ForceListMode.coerce`).
     coerce: bool = false,
+    demand: bool = false,
 };
 
 /// Lock-free Chase-Lev work-stealing deque, specialized to `Task`.

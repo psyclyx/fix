@@ -171,11 +171,13 @@ pub fn makeBytecodeThunkFromCaptures(self: *VM, chunk_id: ChunkId, descriptors: 
     const id = try captureBytecodeThunk(self, chunk_id, descriptors, frame);
     recordBytecodeThunkCreate(self, id, frame, chunk_id);
     if (!self.solo and force_speculate.shouldSpeculateBytecodeSlot(self, slot)) {
-        // Priority inheritance (`FIX_RESCUE`): a rescued fiber is computing a
-        // thunk a demand fiber blocks on — route its sub-work to the URGENT
-        // lane so idle workers help clear the critical subtree instead of it
-        // sitting in the spec backlog behind junk.
-        const ok = if (self.speculation.demand_rescue.load(.monotonic) != 0)
+        // Priority inheritance (`FIX_RESCUE`): a speculative fiber that a
+        // demand fiber actually parked on routes its substantial sub-work to
+        // the URGENT lane so idle workers help clear the critical subtree
+        // instead of queuing behind speculative junk. Helpers already running
+        // demand urgent fan-outs stay out of this path so they don't flood the
+        // urgent queue with speculative creations.
+        const ok = if (self.speculation.demand_rescue.load(.monotonic) != 0 and !self.speculation.in_urgent_task)
             self.workers.submitUrgentThunk(id, self.workerId())
             // Novelty routing (`FIX_SPEC_NOVEL`): the first-ever speculative
             // instance of this chunk goes to the high-priority novel lane.

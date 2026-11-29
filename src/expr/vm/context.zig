@@ -203,6 +203,10 @@ pub const VM = struct {
         /// nested import VMs). Keeps unreferenced speculative prefetches out
         /// of the warm import manifest (`ImportEntry.imported`).
         in_import_prefetch: bool = false,
+        /// True while running a demand-originated urgent-lane helper task
+        /// (propagated to nested import VMs). Lets critical-path derivations
+        /// and fan-outs running on helpers engage Tier-2 wide workers.
+        in_urgent_task: bool = false,
         /// Set during incremental verification of an undemanded node: keeps
         /// effects buffered and `demanded` unset (via `active = true`) while
         /// still allowing suspect verification and nominal in-place updates.
@@ -455,6 +459,16 @@ pub const VM = struct {
     pub inline fn workerId(self: *const VM) u8 {
         _ = self;
         return worker_id_mod.currentId();
+    }
+
+    /// True when this VM is on a demand-critical path (main demand fiber,
+    /// urgent demand fan-out task, or helper rescued by a blocked demand
+    /// fiber) and may fan out demand-guaranteed strict collection builtins
+    /// (`concatMap`, `filter`, `listToAttrs`, `zipAttrsWith`, `catAttrs`).
+    pub inline fn allowDemandFanout(self: *const VM) bool {
+        return !self.speculation.active or
+            self.speculation.in_urgent_task or
+            self.speculation.demand_rescue.load(.monotonic) != 0;
     }
 
     /// Select debugger-owned executable bytecode at a frame boundary. The

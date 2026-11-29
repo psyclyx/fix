@@ -51,7 +51,7 @@ pub fn builtinCatAttrs(self: *VM, name_arg: Value, list_arg: Value) !Value {
     // Demand-only fan-out: module-system `catAttrs "unmatchedDefns"` walks
     // large attrValues lists on the critical path, while speculative helpers
     // stay serial to avoid cascading into undemanded subtrees.
-    if (!self.speculation.active) vm_force.forceListAccelerate(self, list_id, items);
+    if (self.allowDemandFanout()) vm_force.forceListAccelerate(self, list_id, items);
     const maybe_name_id: ?InternId = vm_strings.selectNameId(self, name) catch |err| switch (err) {
         error.MissingAttribute => null,
         else => return err,
@@ -82,7 +82,7 @@ pub fn builtinZipAttrsWith(self: *VM, func_arg: Value, list_arg: Value) !Value {
     const items = try self.heap.getList(list_id);
     const n = items.len;
     if (n == 0) return Value.attrs(try self.heap.addAttrs(&.{}));
-    if (!self.speculation.active) vm_force.forceListAccelerate(self, list_id, items);
+    if (self.allowDemandFanout()) vm_force.forceListAccelerate(self, list_id, items);
 
     // O(N) two-pass counting-sort scatter: keeps one flat `(group, value)`
     // buffer instead of one heap-allocated `ArrayList` per distinct attr name.

@@ -115,7 +115,7 @@ pub fn builtinListToAttrs(self: *VM, arg: Value) !Value {
         }
     }
     if (n == 0) return Value.attrs(try self.heap.addAttrs(&.{}));
-    if (!self.speculation.active) vm_force.forceListAccelerate(self, list_id, items);
+    if (self.allowDemandFanout()) vm_force.forceListAttrsNameAccelerate(self, list_id, items);
 
     const name_id = try self.intern.wellKnown(.name);
     const value_id = try self.intern.wellKnown(.value);
@@ -473,11 +473,34 @@ pub fn builtinFilter(self: *VM, pred_arg: Value, list_arg: Value) !Value {
             prof_census.ctxInc(&prof_math.fusion.cons_filter_items, items.len);
         }
     }
-    vm_force.forceListAccelerate(self, list_id, items);
-
     const pred_scope = vm_force.rootsBegin(self);
     defer vm_force.rootsEnd(self, pred_scope);
     vm_force.rootKeep(self, pred);
+    if (!self.solo and self.incremental == null and n >= 16 and
+        self.allowDemandFanout() and shared.isParallelizableMapFunc(self, pred))
+    {
+        const pred_thunks = try self.allocator.alloc(Value, n);
+        defer self.allocator.free(pred_thunks);
+        const apply_chunk_id = self.registry.well_known.genlist_apply;
+        var i: usize = 0;
+        while (i < n) : (i += 1) {
+            const item = try self.heap.getListItem(list_id, i);
+            const tid = try self.heap.addBytecodeThunk(apply_chunk_id, &.{ pred, item });
+            pred_thunks[i] = Value.thunk(tid);
+        }
+        const thunks_list_id = try self.heap.addList(pred_thunks);
+        vm_force.rootKeep(self, Value.list(thunks_list_id));
+        vm_force.forceListWorkAccelerate(self, thunks_list_id, pred_thunks);
+        i = 0;
+        while (i < n) : (i += 1) {
+            const result = try vm_force.forceValue(self, try self.heap.getListItem(thunks_list_id, i));
+            if (!result.isBool()) return error.TypeError;
+            if (result.asBool()) try out.append(self.allocator, try self.heap.getListItem(list_id, i));
+        }
+        return Value.list(try self.heap.addList(out.items));
+    }
+
+    vm_force.forceListAccelerate(self, list_id, items);
     const hp = try hoistPred(self, pred);
 
     switch (hp) {
@@ -556,8 +579,9 @@ pub fn builtinConcatMap(self: *VM, fn_arg: Value, list_arg: Value) !Value {
 
     const list_id = list.asObjectId();
     const items = try self.heap.getList(list_id);
-    vm_force.forceListAccelerate(self, list_id, items);
-    const mapped_lists = try self.allocator.alloc(Value, items.len);
+    const n = items.len;
+    if (n == 0) return Value.list(try self.heap.addList(&.{}));
+    const mapped_lists = try self.allocator.alloc(Value, n);
     defer self.allocator.free(mapped_lists);
     // GC: mapped_lists holds NEW lists produced by `func` — not reachable
     // through any argument — across later iterations' forces. Root each one.
@@ -565,7 +589,31 @@ pub fn builtinConcatMap(self: *VM, fn_arg: Value, list_arg: Value) !Value {
     const gc_roots = vm_force.rootsBegin(self);
     defer vm_force.rootsEnd(self, gc_roots);
     vm_force.rootKeep(self, func);
-    const n = items.len;
+    if (!self.solo and self.incremental == null and n >= 8 and
+        self.allowDemandFanout() and shared.isParallelizableMapFunc(self, func))
+    {
+        const apply_thunks = try self.allocator.alloc(Value, n);
+        defer self.allocator.free(apply_thunks);
+        const apply_chunk_id = self.registry.well_known.genlist_apply;
+        var i: usize = 0;
+        while (i < n) : (i += 1) {
+            const item = try self.heap.getListItem(list_id, i);
+            const tid = try self.heap.addBytecodeThunk(apply_chunk_id, &.{ func, item });
+            apply_thunks[i] = Value.thunk(tid);
+        }
+        const thunks_list_id = try self.heap.addList(apply_thunks);
+        vm_force.rootKeep(self, Value.list(thunks_list_id));
+        vm_force.forceListWorkAccelerate(self, thunks_list_id, apply_thunks);
+        i = 0;
+        while (i < n) : (i += 1) {
+            const mapped = try vm_force.forceValue(self, try self.heap.getListItem(thunks_list_id, i));
+            if (!mapped.isList()) return error.TypeError;
+            vm_force.rootKeep(self, mapped);
+            mapped_lists[i] = mapped;
+        }
+        return Value.list(try self.heap.addConcatenatedListValues(mapped_lists));
+    }
+    vm_force.forceListAccelerate(self, list_id, items);
     if (func.isNixClosure()) {
         const closure = try vm_closures.closureRef(self, func);
         const ch = self.registry.get(closure.chunk_id) orelse return error.InvalidChunk;

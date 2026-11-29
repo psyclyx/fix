@@ -2588,6 +2588,8 @@ pub const Engine = struct {
             vm.speculation.active = parent.speculation.active;
             vm.speculation.allow_verify = parent.speculation.allow_verify;
             vm.speculation.in_import_prefetch = parent.speculation.in_import_prefetch;
+            vm.speculation.in_urgent_task = parent.speculation.in_urgent_task or
+                parent.speculation.demand_rescue.load(.monotonic) != 0;
         }
         // Depth-transparent import: the fresh nested VM inherits the caller's
         // depth minus 1 (dropping the `import` builtin's own +1), so a
