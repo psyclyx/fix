@@ -232,6 +232,15 @@ pub fn Methods(comptime Explorer: type) type {
                     try appendObjectRef(self, &page, "base", mapped.base);
                     if (mapped.flattened) |flat| try appendObjectRef(self, &page, "flattened", flat) else try page.line("flattened   not materialized", .none);
                 },
+                .mapped_list => |mapped| {
+                    try appendObjectRef(self, &page, "base", mapped.base);
+                    try page.line(try std.fmt.allocPrint(arena, "len         {d}", .{mapped.len}), .none);
+                    if (mapped.flattened) |flat| try appendObjectRef(self, &page, "flattened", flat) else try page.line("flattened   not materialized", .none);
+                },
+                .gen_list => |gen| {
+                    try page.line(try std.fmt.allocPrint(arena, "len         {d}", .{gen.len}), .none);
+                    if (gen.flattened) |flat| try appendObjectRef(self, &page, "flattened", flat) else try page.line("flattened   not materialized", .none);
+                },
                 .closure => |closure| {
                     const prefix = "chunk       ";
                     try page.line(

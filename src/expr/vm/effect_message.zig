@@ -95,11 +95,16 @@ fn writeValue(
 
 fn writeList(self: *VM, writer: *std.Io.Writer, id: ObjectId, seen: *std.AutoHashMapUnmanaged(u64, void)) !void {
     if (!try enter(seen, self.allocator, id, 1)) return writer.writeAll("«repeated»");
-    const items = try self.heap.getList(id);
+    const n = try self.heap.getListLen(id);
     try writer.writeAll("[ ");
-    for (items, 0..) |item, index| {
+    var index: usize = 0;
+    while (index < n) : (index += 1) {
         if (index != 0) try writer.writeByte(' ');
-        try writeValue(self, writer, item, false, seen);
+        if (try self.heap.peekListItem(id, index)) |item| {
+            try writeValue(self, writer, item, false, seen);
+        } else {
+            try writer.writeAll("«thunk»");
+        }
     }
     try writer.writeAll(" ]");
 }

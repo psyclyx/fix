@@ -13,6 +13,7 @@ const heap_mod = @import("runtime").heap;
 const int_mod = @import("runtime").int;
 const source_paths = @import("store").realization.source_path;
 const string_context = @import("string_context.zig");
+const deforestation = @import("deforestation.zig");
 const vm_force = @import("../force.zig");
 const vm_strings = @import("../strings.zig");
 const vm_closures = @import("../closures.zig");
@@ -40,6 +41,9 @@ pub fn builtinConcatStringsSep(self: *VM, sep_arg: Value, list_arg: Value) !Valu
     if (!isPlainString(sep_value) or !list.isList()) return error.TypeError;
 
     const list_id = list.asObjectId();
+    if (self.heap.isVirtualList(list_id)) {
+        if (try deforestation.tryConcatStringsSepStream(self, sep_value, list, try self.heap.getListLen(list_id))) |res| return res;
+    }
     const items = try self.heap.getList(list_id);
     vm_force.forceListAccelerate(self, list_id, items);
     const item_values = try self.allocator.alloc(Value, items.len);
@@ -66,6 +70,18 @@ pub fn builtinConcatStringsSep(self: *VM, sep_arg: Value, list_arg: Value) !Valu
         item_bytes = try std.math.add(usize, item_bytes, text.*.len);
     }
 
+    return finishConcatStringsSep(self, sep_value, sep, item_values, item_texts, item_bytes, has_ctx);
+}
+
+pub fn finishConcatStringsSep(
+    self: *VM,
+    sep_value: Value,
+    sep: []const u8,
+    item_values: []const Value,
+    item_texts: []const []const u8,
+    item_bytes: usize,
+    has_ctx: bool,
+) !Value {
     const separator_bytes: usize = if (item_values.len > 1)
         try std.math.mul(usize, sep.len, item_values.len - 1)
     else

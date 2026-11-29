@@ -156,6 +156,22 @@ pub const BuiltinId = enum(u16) {
     /// passed, so the error surfaces only if `revCount` is used, as in Nix.
     /// Arg: (repository url). See fetch.zig.
     shallow_rev_count = 115,
+    /// Internal fused list-deforestation builtins emitted by
+    /// `expr/compiler/deforestation.zig` and executed by
+    /// `expr/vm/builtins/deforestation.zig`.
+    foldlMap = 116,
+    foldlGenList = 117,
+    foldlFilter = 118,
+    concatStringsSepMap = 119,
+    concatStringsSepGenList = 120,
+    concatStringsSepFilter = 121,
+    listToAttrsMap = 122,
+    listToAttrsGenList = 123,
+    catAttrsMap = 124,
+    filterMap = 125,
+    anyMap = 126,
+    allMap = 127,
+    lengthFilter = 128,
 };
 
 /// Public spelling for an id, or null for an evaluator-internal continuation.
@@ -172,6 +188,19 @@ pub fn publicName(id: BuiltinId) ?[]const u8 {
         .compute_nar_hash,
         .pure_guarded,
         .shallow_rev_count,
+        .foldlMap,
+        .foldlGenList,
+        .foldlFilter,
+        .concatStringsSepMap,
+        .concatStringsSepGenList,
+        .concatStringsSepFilter,
+        .listToAttrsMap,
+        .listToAttrsGenList,
+        .catAttrsMap,
+        .filterMap,
+        .anyMap,
+        .allMap,
+        .lengthFilter,
         => null,
         .foldlStrict => "foldl'",
         .break_ => "break",
@@ -411,6 +440,9 @@ pub fn arity(id: BuiltinId) u8 {
         .mapValue,
         .derivationLazyAttr,
         .compute_nar_hash,
+        .listToAttrsMap,
+        .listToAttrsGenList,
+        .lengthFilter,
         => 2,
         .foldlStrict,
         .substring,
@@ -418,7 +450,18 @@ pub fn arity(id: BuiltinId) u8 {
         .mapAttrValue,
         .zipAttrsValue,
         .resolve_flake_node,
+        .concatStringsSepMap,
+        .concatStringsSepGenList,
+        .concatStringsSepFilter,
+        .catAttrsMap,
+        .filterMap,
+        .anyMap,
+        .allMap,
         => 3,
+        .foldlMap,
+        .foldlGenList,
+        .foldlFilter,
+        => 4,
     };
 }
 

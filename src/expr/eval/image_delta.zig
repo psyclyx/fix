@@ -44,7 +44,7 @@ const inc_rt = runtime.incremental;
 const page_size: usize = std.heap.page_size_min;
 const delta_magic: [4]u8 = "FIXD".*;
 const delta_footer_magic: [4]u8 = "DEND".*;
-const delta_format_version: u32 = 3;
+const delta_format_version: u32 = 4;
 
 /// Compact into a fresh base image if the consolidated delta exceeds 64 MiB.
 const delta_compact_bytes: usize = 64 << 20;
@@ -393,6 +393,8 @@ fn normalizeOneObject(allocator: std.mem.Allocator, heap: *ObjectHeap, inc: *inc
         .attrs => try heap.internalizeAttrPositions(&object.attrs),
         .shaped_attrs => try heap.internalizeShapedAttrPositions(&object.shaped_attrs),
         .mapped_attrs => if (!try heap.internalizeMappedSlots(&object.mapped_attrs)) return false,
+        .mapped_list => if (!try heap.internalizeMappedListSlots(&object.mapped_list)) return false,
+        .gen_list => if (!try heap.internalizeGenListSlots(&object.gen_list)) return false,
         else => {},
     }
     return true;

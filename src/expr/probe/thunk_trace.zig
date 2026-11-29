@@ -279,8 +279,12 @@ fn writeValueInner(
                 try writer.writeAll("[...]");
                 return;
             }
-            const items = heap.getList(value.asObjectId()) catch {
+            const maybe_items = heap.peekFlatList(value.asObjectId()) catch {
                 try writer.writeAll("[list_err]");
+                return;
+            };
+            const items = maybe_items orelse {
+                try writer.writeAll("[virtual]");
                 return;
             };
             try writer.writeByte('[');

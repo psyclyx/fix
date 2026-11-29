@@ -55,7 +55,7 @@ const page_size: usize = std.heap.page_size_min;
 const magic: [4]u8 = "FIXI".*;
 const footer_magic: [4]u8 = "END!".*;
 pub const checksum_seed: u64 = 0x1a6e_c4ec;
-const format_version: u32 = 17;
+const format_version: u32 = 18;
 
 pub const BaseSegLayout = struct {
     present: bool = false,
@@ -773,6 +773,18 @@ fn normalizeForSave(engine: *Engine) !void {
                     if (!try heap.internalizeMappedSlots(&object.mapped_attrs)) {
                         _ = try heap.flattenMappedAttrs(id);
                         _ = try heap.internalizeMappedSlots(&object.mapped_attrs);
+                    }
+                },
+                .mapped_list => {
+                    if (!try heap.internalizeMappedListSlots(&object.mapped_list)) {
+                        _ = try heap.flattenList(id);
+                        _ = try heap.internalizeMappedListSlots(&object.mapped_list);
+                    }
+                },
+                .gen_list => {
+                    if (!try heap.internalizeGenListSlots(&object.gen_list)) {
+                        _ = try heap.flattenList(id);
+                        _ = try heap.internalizeGenListSlots(&object.gen_list);
                     }
                 },
                 else => {},

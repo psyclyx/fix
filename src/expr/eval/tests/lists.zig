@@ -1,6 +1,10 @@
 const std = @import("std");
 const std_testing = std.testing;
-const renderForTest = @import("../test_helpers.zig").renderForTest;
+const test_helpers = @import("../test_helpers.zig");
+const renderForTest = test_helpers.renderForTest;
+const renderStrictForTest = test_helpers.renderStrictForTest;
+const renderPathForTest = test_helpers.renderPathForTest;
+const renderXmlForTest = test_helpers.renderXmlForTest;
 
 test "length head and tail reject non-list arguments" {
     try std_testing.expectError(error.TypeError, renderForTest("builtins.length 1"));
@@ -240,4 +244,212 @@ test "sort fast paths preserve stability, ordering, and error propagation across
         error.NixThrow,
         renderForTest("builtins.sort (a: b: a.k < b.k) [ { k = 1; } { k = builtins.throw \"bad\"; } ]"),
     );
+}
+
+test "shortcut deforestation preserves semantics, laziness, error order, and shadowing" {
+    // Algebraic rewrites: length/map, length/genList, concatLists/map,
+    // map/genList-id, attrNames/mapAttrs, hasAttr/mapAttrs.
+    const alg = try renderStrictForTest(
+        \\let
+        \\  xs = [ 1 2 3 4 ];
+        \\  s = { a = builtins.throw "lazyA"; b = builtins.throw "lazyB"; };
+        \\in {
+        \\  l1 = builtins.length (builtins.map (x: x + 1) (builtins.map (x: x * 2) xs));
+        \\  l2 = builtins.length (builtins.genList (i: i * i) 7);
+        \\  l3 = builtins.length (builtins.filter (x: x > 2) xs);
+        \\  c1 = builtins.concatLists (builtins.map (x: [ x (x * 10) ]) [ 1 2 3 ]);
+        \\  g1 = builtins.map (i: i * 3 + 1) (builtins.genList (i: i) 4);
+        \\  an = builtins.attrNames (builtins.mapAttrs (n: v: v) (builtins.mapAttrs (n: v: v) s));
+        \\  ha1 = builtins.hasAttr "a" (builtins.mapAttrs (n: v: v) s);
+        \\  ha2 = builtins.hasAttr "z" (builtins.mapAttrs (n: v: v) s);
+        \\}
+    );
+    defer std_testing.allocator.free(alg);
+    try std_testing.expectEqualStrings(
+        "{ an = [ \"a\" \"b\" ]; c1 = [ 1 10 2 20 3 30 ]; g1 = [ 1 4 7 10 ]; ha1 = true; ha2 = false; l1 = 4; l2 = 7; l3 = 2; }",
+        alg,
+    );
+
+    // Discarded `f` must STILL report compile-time UndefinedVariable.
+    try std_testing.expectError(
+        error.UndefinedVariable,
+        renderForTest("builtins.length (builtins.map (x: noSuchVar) [ 1 2 ])"),
+    );
+    try std_testing.expectError(
+        error.UndefinedVariable,
+        renderForTest("builtins.attrNames (builtins.mapAttrs (n: v: noSuchVar) { a = 1; })"),
+    );
+
+    // Non-strict `<CODE>` rendering of `map (i: i) (genList (i: i) 3)` must stay lazy.
+    const non_strict_map_gen = try renderForTest("builtins.map (i: i) (builtins.genList (i: i) 3)");
+    defer std_testing.allocator.free(non_strict_map_gen);
+    try std_testing.expectEqualStrings("[ <CODE> <CODE> <CODE> ]", non_strict_map_gen);
+
+    // Fused builtins: foldl' (map/genList/filter + builtins.add + PAP),
+    // concatStringsSep (map/genList/filter), listToAttrs (map/genList),
+    // catAttrs (map), filter/any/all (map).
+    const fused = try renderStrictForTest(
+        \\let
+        \\  addK = k: x: k + x;
+        \\  xs = [ 1 2 3 4 5 ];
+        \\in {
+        \\  fm1 = builtins.foldl' (a: b: a + b) 0 (builtins.map (x: x * 2) xs);
+        \\  fm2 = builtins.foldl' builtins.add 0 (builtins.map (addK 10) xs);
+        \\  fg1 = builtins.foldl' (a: b: a + b) 0 (builtins.genList (i: i + 1) 5);
+        \\  fg2 = builtins.foldl' builtins.add 0 (builtins.map (i: i * i) (builtins.genList (i: i) 5));
+        \\  ff1 = builtins.foldl' (a: b: a + b) 0 (builtins.filter (x: x > 2) xs);
+        \\  sm1 = builtins.concatStringsSep "," (builtins.map builtins.toString xs);
+        \\  sg1 = builtins.concatStringsSep "-" (builtins.genList (i: "n${builtins.toString i}") 3);
+        \\  sg2 = builtins.concatStringsSep ":" (builtins.map (i: "k${builtins.toString i}") (builtins.genList (i: i) 3));
+        \\  sf1 = builtins.concatStringsSep "/" (builtins.filter builtins.isString [ "a" 1 "b" null "c" ]);
+        \\  sf2 = builtins.concatStringsSep "/" (builtins.filter (s: s != "") [ "a" "" "b" ]);
+        \\  la1 = builtins.listToAttrs (builtins.map (x: { name = "k${builtins.toString x}"; value = x * 10; }) [ 1 2 1 ]);
+        \\  la2 = builtins.listToAttrs (builtins.genList (i: { name = "g${builtins.toString i}"; value = i; }) 3);
+        \\  ca1 = builtins.catAttrs "v" (builtins.map (x: if x > 2 then { v = x; } else {}) xs);
+        \\  fl1 = builtins.filter (x: x > 4) (builtins.map (x: x * 2) xs);
+        \\  an1 = builtins.any (x: x == 6) (builtins.map (x: x * 2) xs);
+        \\  an2 = builtins.any (x: x == 7) (builtins.map (x: x * 2) xs);
+        \\  al1 = builtins.all (x: x > 0) (builtins.map (x: x * 2) xs);
+        \\  al2 = builtins.all (x: x < 8) (builtins.map (x: x * 2) xs);
+        \\}
+    );
+    defer std_testing.allocator.free(fused);
+    try std_testing.expectEqualStrings(
+        "{ al1 = true; al2 = false; an1 = true; an2 = false; ca1 = [ 3 4 5 ]; ff1 = 12; fg1 = 15; fg2 = 30; fl1 = [ 6 8 10 ]; fm1 = 30; fm2 = 65; la1 = { k1 = 10; k2 = 20; }; la2 = { g0 = 0; g1 = 1; g2 = 2; }; sf1 = \"a/b/c\"; sf2 = \"a/b\"; sg1 = \"n0-n1-n2\"; sg2 = \"k0:k1:k2\"; sm1 = \"1,2,3,4,5\"; }",
+        fused,
+    );
+
+    // Laziness preservation:
+    // - `foldl'` seed stays lazy on empty list and when op ignores acc
+    // - `foldl'` elem stays lazy when op ignores elem
+    // - `filter`/`any`/`all` with lazy pred never force mapped throws
+    // - `any`/`all` short-circuit before later throwing items
+    // - `foldl'` forces strict acc BEFORE strict elem (error order)
+    const lazy = try renderStrictForTest(
+        \\{
+        \\  seed_empty = (builtins.tryEval (builtins.seq (builtins.foldl' (a: b: a + b) (builtins.throw "seed") (builtins.map (x: x) [])) 1)).success;
+        \\  seed_ignored = builtins.foldl' (_: x: x) (builtins.throw "seed") (builtins.map (x: x + 1) [ 41 ]);
+        \\  elem_ignored = builtins.foldl' (acc: _: acc + 1) 0 (builtins.map (x: builtins.throw "elem") [ 1 2 3 ]);
+        \\  gen_elem_ignored = builtins.foldl' (acc: _: acc + 1) 0 (builtins.genList (i: builtins.throw "elem") 3);
+        \\  filt_lazy = builtins.length (builtins.filter (_: true) (builtins.map (x: builtins.throw "filt") [ 1 2 ]));
+        \\  any_lazy = builtins.any (_: true) (builtins.map (x: builtins.throw "any") [ 1 2 ]);
+        \\  any_short = builtins.any (x: x == 1) (builtins.map (x: if x == 2 then builtins.throw "late" else x) [ 1 2 ]);
+        \\  all_short = builtins.all (x: x == 1) (builtins.map (x: if x == 3 then builtins.throw "late" else x) [ 1 2 3 ]);
+        \\  gen_noncall_zero = builtins.foldl' (a: b: a + b) 99 (builtins.genList 42 0);
+        \\}
+    );
+    defer std_testing.allocator.free(lazy);
+    try std_testing.expectEqualStrings(
+        "{ all_short = false; any_lazy = true; any_short = true; elem_ignored = 3; filt_lazy = 2; gen_elem_ignored = 3; gen_noncall_zero = 99; seed_empty = false; seed_ignored = 42; }",
+        lazy,
+    );
+
+    // `map` checks `isCallable(f)` upfront even on `[]`; `foldl'` / `concatStringsSep` / `listToAttrs` preserve that.
+    try std_testing.expectError(
+        error.NotCallable,
+        renderForTest("builtins.foldl' (a: b: a + b) 0 (builtins.map 42 [])"),
+    );
+    try std_testing.expectError(
+        error.NotCallable,
+        renderForTest("builtins.concatStringsSep 1 (builtins.map 42 [])"),
+    );
+    try std_testing.expectError(
+        error.NotCallable,
+        renderForTest("builtins.listToAttrs (builtins.map 42 [])"),
+    );
+
+    // Lexical shadowing disables deforestation cleanly.
+    const shadowed = try renderStrictForTest(
+        \\let
+        \\  map = f: xs: [ 99 ];
+        \\in builtins.length (map (x: x) [ 1 2 3 ])
+    );
+    defer std_testing.allocator.free(shadowed);
+    try std_testing.expectEqualStrings("1", shadowed);
+
+    // `listToAttrs (map ...)` preserves `.value` source positions for `unsafeGetAttrPos`.
+    const pos = try renderPathForTest(
+        "(builtins.unsafeGetAttrPos \"a\" (builtins.listToAttrs (builtins.map (x: { name = x; value = 1; }) [ \"a\" ]))).file",
+        "/test/deforest.nix",
+    );
+    defer std_testing.allocator.free(pos);
+    try std_testing.expectEqualStrings("\"/test/deforest.nix\"", pos);
+}
+
+test "virtual MappedList and GenList preserve laziness, sharing, recursion, XML/print, and streaming" {
+    // 1. O(1) length and sparse head/elemAt over large virtual GenList/MappedList
+    //    never force untouched throwing elements.
+    const sparse = try renderStrictForTest(
+        \\let
+        \\  g = builtins.genList (i: if i == 5 then 50 else builtins.throw "untouched") 512;
+        \\  m = builtins.map (x: x + 7) g;
+        \\  m2 = builtins.map (x: x * 2) m;
+        \\in {
+        \\  len_g = builtins.length g;
+        \\  len_m = builtins.length m2;
+        \\  e5 = builtins.elemAt m2 5;
+        \\}
+    );
+    defer std_testing.allocator.free(sparse);
+    try std_testing.expectEqualStrings("{ e5 = 114; len_g = 512; len_m = 512; }", sparse);
+
+    // 2. Self-referential `rec` over a large virtual GenList works and blackholes on self-cycle.
+    const rec_ok = try renderStrictForTest(
+        \\let
+        \\  r = rec {
+        \\    xs = builtins.genList (i: if i == 0 then 1 else builtins.elemAt xs (i - 1) + i) 512;
+        \\  };
+        \\in builtins.elemAt r.xs 10
+    );
+    defer std_testing.allocator.free(rec_ok);
+    try std_testing.expectEqualStrings("56", rec_ok);
+
+    try std_testing.expectError(
+        error.RecursiveThunk,
+        renderForTest("let r = rec { xs = builtins.genList (i: builtins.elemAt xs i) 512; }; in builtins.elemAt r.xs 5"),
+    );
+
+    // 3. Multi-stage PureStream chains across let bindings (bypassing Layer A)
+    //    produce exact results and respect non-strict outer stage laziness.
+    const streamed = try renderStrictForTest(
+        \\let
+        \\  seed = 3;
+        \\  g = builtins.genList (i: i * 2 + seed) 40;
+        \\  m1 = builtins.map (x: x + 1) g;
+        \\  m2 = builtins.map (x: x * 3) m1;
+        \\  # Outer stage ignores argument — must NOT evaluate throwing inner genList.
+        \\  lazy_outer = builtins.map (_: 7) (builtins.genList (i: builtins.throw "inner") 40);
+        \\in {
+        \\  sum = builtins.foldl' (a: b: a + b) 0 m2;
+        \\  sum_add = builtins.foldl' builtins.add 0 m2;
+        \\  filt = builtins.length (builtins.filter (x: x > 100) m2);
+        \\  any_hit = builtins.any (x: x == 18) m2;
+        \\  any_miss = builtins.any (x: x == 19) m2;
+        \\  all_ok = builtins.all (x: x > 0) m2;
+        \\  all_no = builtins.all (x: x < 50) m2;
+        \\  lazy_sum = builtins.foldl' (a: b: a + b) 0 lazy_outer;
+        \\}
+    );
+    defer std_testing.allocator.free(streamed);
+    try std_testing.expectEqualStrings(
+        "{ all_no = false; all_ok = true; any_hit = true; any_miss = false; filt = 25; lazy_sum = 280; sum = 5160; sum_add = 5160; }",
+        streamed,
+    );
+
+    // 4. Non-strict `<CODE>` and lazy `--xml` rendering of virtual lists keep
+    //    unprojected elements unevaluated while showing projected elements.
+    const non_strict = try renderForTest(
+        \\let xs = builtins.genList (i: i + 1) 4;
+        \\in builtins.seq (builtins.elemAt xs 1) xs
+    );
+    defer std_testing.allocator.free(non_strict);
+    try std_testing.expectEqualStrings("[ <CODE> 2 <CODE> <CODE> ]", non_strict);
+
+    const xml = try renderXmlForTest(
+        \\let xs = builtins.map (x: x + 10) (builtins.genList (i: i + 1) 4);
+        \\in builtins.seq (builtins.elemAt xs 2) xs
+    );
+    defer std_testing.allocator.free(xml);
+    try std_testing.expect(std.mem.indexOf(u8, xml, "<unevaluated />") != null);
+    try std_testing.expect(std.mem.indexOf(u8, xml, "<int value=\"13\" />") != null);
 }

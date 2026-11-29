@@ -10,6 +10,7 @@ const ObjectId = types.ObjectId;
 const heap_mod = @import("runtime").heap;
 const shared = @import("shared.zig");
 const strings = @import("strings.zig");
+const deforestation = @import("deforestation.zig");
 const vm_force = @import("../force.zig");
 const vm_access = @import("../access.zig");
 const vm_closures = @import("../closures.zig");
@@ -39,6 +40,10 @@ pub fn builtinCatAttrs(self: *VM, name_arg: Value, list_arg: Value) !Value {
     defer values.deinit(self.allocator);
 
     const list_id = list.asObjectId();
+    if (self.heap.isVirtualList(list_id)) {
+        if (try deforestation.tryCatAttrsStream(self, name, list, try self.heap.getListLen(list_id))) |res| return res;
+    }
+
     const items = try self.heap.getList(list_id);
     if (comptime prof.enabled) {
         if (items.len > 0 and items[0].isThunk()) {

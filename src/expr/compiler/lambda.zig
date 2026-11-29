@@ -24,6 +24,7 @@ const control = @import("control.zig");
 const strictness = @import("strictness.zig");
 const demand_prefix = @import("demand_prefix.zig");
 const builtin_strictness = @import("builtin_strictness.zig");
+const deforestation = @import("deforestation.zig");
 const let = @import("let.zig");
 const refs_mod = @import("refs.zig");
 const binding_order = @import("binding_order.zig");
@@ -78,7 +79,7 @@ fn compileTailNodeImpl(self: *Compiler, node: *const Node) anyerror!void {
 /// a plain lazy thunk; the saturated `call_n` path then eagerly forces the
 /// arg positions the callee chunk marks must-force (`strict_params`),
 /// recovering eager-arg behavior with the callee actually known.
-fn compileSpineArg(self: *Compiler, arg: *const Node) !void {
+pub fn compileSpineArg(self: *Compiler, arg: *const Node) !void {
     // `raw_identifier`: a bare local/upvalue argument is already a lazy value in
     // its slot — push it directly (`loc_grab`/`up_grab`) instead of
     // wrapping it in a forwarding thunk that would just return it. Same laziness,
@@ -103,6 +104,9 @@ fn compileApplyWithOp(self: *Compiler, node: *const Node, op: OpCode) !void {
             args[k] = head.data.apply.arg;
             k += 1;
             head = unwrapParens(head.data.apply.func);
+        }
+        if (k >= 1 and head.tag != .apply and !self.registry.preserve_bindings) {
+            if (try deforestation.compileDeforestedCall(self, head, args[0..k], op)) return;
         }
         if (k == 2 and head.tag != .apply and try compileFullyAppliedBuiltin(self, head, args[1], args[0])) return;
         if (k >= 2 and head.tag != .apply) {
@@ -157,7 +161,7 @@ fn compileApplyWithOp(self: *Compiler, node: *const Node, op: OpCode) !void {
 /// inflating the enclosing chunk past `speculation_min_code_bytes` (which
 /// would flip `body_is_substantial` on tiny wrapper chunks and trigger
 /// speculative cascades) or eagerly evaluating arbitrary calls (`apply`).
-fn isCompactEagerArg(source: []const u8, expr_in: *const Node) bool {
+pub fn isCompactEagerArg(source: []const u8, expr_in: *const Node) bool {
     var budget: u8 = 4;
     return isCompactEagerArgBudget(source, expr_in, &budget);
 }
@@ -483,7 +487,7 @@ fn inlineBuiltinHead(self: *Compiler, head_raw: *const Node) !?InlineBuiltin {
 /// operands are evaluated in builtin argument order. Attribute operations are
 /// limited to a compile-time string name, which removes both applications and
 /// the builtins-set lookup without changing name-vs-set error ordering.
-fn compileFullyAppliedBuiltin(self: *Compiler, head: *const Node, first: *const Node, second: *const Node) !bool {
+pub fn compileFullyAppliedBuiltin(self: *Compiler, head: *const Node, first: *const Node, second: *const Node) !bool {
     const builtin = try inlineBuiltinHead(self, head) orelse return false;
     switch (builtin) {
         .sub, .mul, .div, .less_than => {

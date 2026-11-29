@@ -239,6 +239,8 @@ pub fn Methods(comptime Explorer: type) type {
                             "attrs",
                         .merge_attrs => |merge| try std.fmt.allocPrint(arena, "attrs merge · depth {d}", .{merge.depth}),
                         .mapped_attrs => "attrs map (lazy)",
+                        .mapped_list => |mapped| try std.fmt.allocPrint(arena, "list map (lazy · {d})", .{mapped.len}),
+                        .gen_list => |gen| try std.fmt.allocPrint(arena, "genList (lazy · {d})", .{gen.len}),
                         .closure => |closure| try std.fmt.allocPrint(arena, "closure → chunk[0x{x}] · {d} upvalues", .{ closure.chunk, closure.upvalues }),
                         .builtin_closure => |closure| try std.fmt.allocPrint(arena, "builtin closure → {s} · {d} args", .{
                             try locatedValue(

@@ -18,6 +18,7 @@ const derivation_builtins = @import("builtins/derivation.zig");
 const predicates = @import("builtins/predicates.zig");
 const arithmetic = @import("builtins/arithmetic.zig");
 const lists = @import("builtins/lists.zig");
+const deforestation = @import("builtins/deforestation.zig");
 const paths = @import("builtins/paths.zig");
 const io = @import("builtins/io.zig");
 const hash = @import("builtins/hash.zig");
@@ -158,5 +159,19 @@ pub fn applyBuiltin(self: *VM, builtin_id: u16, args: []const Value) !Value {
         .resolve_flake_node => flakes.resolveFlakeNode(self, args[0], args[1], args[2]),
         .compute_nar_hash => fetch.computeNarHash(self, args[0], args[1]),
         .shallow_rev_count => fetch.shallowRevCount(self, args[0]),
+        .foldlMap,
+        .foldlGenList,
+        .foldlFilter,
+        .concatStringsSepMap,
+        .concatStringsSepGenList,
+        .concatStringsSepFilter,
+        .listToAttrsMap,
+        .listToAttrsGenList,
+        .catAttrsMap,
+        .filterMap,
+        .anyMap,
+        .allMap,
+        .lengthFilter,
+        => deforestation.applyDeforested(self, id, args),
     };
 }

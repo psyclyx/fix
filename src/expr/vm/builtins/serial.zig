@@ -415,7 +415,18 @@ fn writeXmlList(
     try writer.writeAll("<list>\n");
     const n = try self.heap.getListLen(id);
     var i: usize = 0;
-    while (i < n) : (i += 1) try writeXmlValue(self, writer, try self.heap.getListItem(id, i), depth + 1, context, mode, drvs_seen);
+    while (i < n) : (i += 1) {
+        if (mode == .lazy) {
+            if (try self.heap.peekListItem(id, i)) |item| {
+                try writeXmlValue(self, writer, item, depth + 1, context, mode, drvs_seen);
+            } else {
+                try writeXmlIndent(writer, depth + 1);
+                try writer.writeAll("<unevaluated />\n");
+            }
+        } else {
+            try writeXmlValue(self, writer, try self.heap.getListItem(id, i), depth + 1, context, mode, drvs_seen);
+        }
+    }
     try writeXmlIndent(writer, depth);
     try writer.writeAll("</list>\n");
 }

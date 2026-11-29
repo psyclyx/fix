@@ -442,7 +442,7 @@ pub fn decodeSimpleStaticSegment(source: []const u8, atom: Node.Atom) ?[]const u
     return text;
 }
 
-fn isNonNegativeIntLiteral(node_raw: *const Node, source: []const u8) bool {
+pub fn isNonNegativeIntLiteral(node_raw: *const Node, source: []const u8) bool {
     const node = ast.unwrapParens(node_raw);
     if (node.tag != .integer) return false;
     const atom = node.data.atom;

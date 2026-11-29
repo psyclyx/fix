@@ -2237,7 +2237,7 @@ pub const Engine = struct {
         return self.heap.materializeAttrs(id);
     }
 
-    pub fn heapListOf(self: *const Engine, id: runtime.types.ObjectId) ![]const Value {
+    pub fn heapListOf(self: *Engine, id: runtime.types.ObjectId) ![]const Value {
         return self.heap.getList(id);
     }
 

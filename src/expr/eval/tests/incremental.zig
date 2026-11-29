@@ -1689,3 +1689,87 @@ test "incremental: topological cell elimination, pattern defaults, mapAttrs, and
     const st = ev.verifyStats();
     try testing.expect(st.recomputed < 40);
 }
+
+test "incremental: lazy MappedList and GenList persist sparse slots across base+delta images" {
+    const a = testing.allocator;
+    var p = try Project.init();
+    defer p.deinit();
+
+    try p.write("top.nix",
+        \\let
+        \\  cfg = import ./cfg.nix;
+        \\  g = builtins.genList (i: builtins.trace "g:${toString i}" (i * 10 + cfg.bias)) 512;
+        \\  m = builtins.map (x: x + 1) g;
+        \\in {
+        \\  len = builtins.length m;
+        \\  e3 = builtins.elemAt m 3;
+        \\  e7 = builtins.elemAt m 7;
+        \\}
+    );
+    try p.write("cfg.nix", "{ bias = 5; }");
+
+    const source = try p.importSource(a, "top.nix");
+    defer a.free(source);
+    const image_path = try std.fs.path.join(a, &.{ p.root, "vlist.img" });
+    defer a.free(image_path);
+
+    const TraceCount = struct {
+        n: usize = 0,
+        fn emit(raw: ?*anyopaque, _: effects_mod.Kind, _: []const u8) void {
+            const self: *@This() = @ptrCast(@alignCast(raw.?));
+            self.n += 1;
+        }
+    };
+
+    // 1. Cold eval + save base image: only indices 3 and 7 fire (2 traces, NOT 48).
+    {
+        var tc: TraceCount = .{};
+        var ev = try Engine.init(a, .{ .worker_count = 4 });
+        defer ev.deinit();
+        ev.setFileIo(std.testing.io);
+        ev.setEffectSink(.{ .context = &tc, .emit_fn = TraceCount.emit });
+        try ev.enableIncremental();
+        const out = try render(&ev, source);
+        defer a.free(out);
+        const want = try renderFresh(source, 0);
+        defer a.free(want);
+        try testing.expectEqualStrings(want, out);
+        try testing.expectEqual(@as(usize, 2), tc.n);
+        try ev.saveImage(image_path, source);
+    }
+
+    // 2. Reload unchanged -> 0 traces, identical result.
+    {
+        var tc: TraceCount = .{};
+        var ev = try Engine.init(a, .{ .worker_count = 4 });
+        defer ev.deinit();
+        ev.setFileIo(std.testing.io);
+        ev.setEffectSink(.{ .context = &tc, .emit_fn = TraceCount.emit });
+        try ev.enableIncremental();
+        try testing.expectEqual(.loaded, try ev.loadImage(image_path, source));
+        const rev = try ev.beginRevision();
+        try testing.expectEqual(@as(usize, 0), rev.changed_inputs);
+        const out = try render(&ev, source);
+        defer a.free(out);
+        const want = try renderFresh(source, 0);
+        defer a.free(want);
+        try testing.expectEqualStrings(want, out);
+        try testing.expectEqual(@as(usize, 0), tc.n);
+    }
+
+    // 3. Edit cfg.nix -> updates cleanly and matches fresh eval.
+    try p.write("cfg.nix", "{ bias = 9; }");
+    {
+        var ev = try Engine.init(a, .{ .worker_count = 4 });
+        defer ev.deinit();
+        ev.setFileIo(std.testing.io);
+        try ev.enableIncremental();
+        try testing.expectEqual(.loaded, try ev.loadImage(image_path, source));
+        _ = try ev.beginRevision();
+        const out = try render(&ev, source);
+        defer a.free(out);
+        const want = try renderFresh(source, 0);
+        defer a.free(want);
+        try testing.expectEqualStrings(want, out);
+    }
+}

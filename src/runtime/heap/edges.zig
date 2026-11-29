@@ -27,6 +27,39 @@ pub fn walkObject(
     const object = heap.objects.get(id);
     switch (object.tag()) {
         .list => try sink.valueRange(heap, object.list.range),
+        .mapped_list => {
+            const ml = &object.mapped_list;
+            try sink.object(heap, ml.base);
+            try sink.value(heap, ml.func);
+            const flattened = ml.loadFlattened(.acquire);
+            if (heap_mod.isPublishedFlat(flattened)) {
+                try sink.object(heap, flattened);
+            } else switch (ml.loadSlotsState(.acquire)) {
+                .empty => {},
+                .persisted => |range| if (range.len > 0) try sink.attrRange(heap, range),
+                .live => |slots| {
+                    if (slots.persisted.len > 0) try sink.attrRange(heap, slots.persisted);
+                    var it = slots.entries.valueIterator();
+                    while (it.next()) |val| try sink.value(heap, val.*);
+                },
+            }
+        },
+        .gen_list => {
+            const gl = &object.gen_list;
+            try sink.value(heap, gl.func);
+            const flattened = gl.loadFlattened(.acquire);
+            if (heap_mod.isPublishedFlat(flattened)) {
+                try sink.object(heap, flattened);
+            } else switch (gl.loadSlotsState(.acquire)) {
+                .empty => {},
+                .persisted => |range| if (range.len > 0) try sink.attrRange(heap, range),
+                .live => |slots| {
+                    if (slots.persisted.len > 0) try sink.attrRange(heap, slots.persisted);
+                    var it = slots.entries.valueIterator();
+                    while (it.next()) |val| try sink.value(heap, val.*);
+                },
+            }
+        },
         .attrs => {
             try sink.attrRange(heap, object.attrs.attrRange());
             try sink.attrPositions(object.attrs.attrPositions());

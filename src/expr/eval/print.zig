@@ -208,12 +208,12 @@ const ValuePrinter = struct {
     }
 
     fn writeList(self: *Self, id: types.ObjectId) !void {
-        const items = try self.host.heap.getList(id);
+        const len = try self.host.heap.getListLen(id);
         // Nix only records NON-empty containers for identity («repeated»)
         // tracking — an empty list/attrs is always rendered in full. Check
         // emptiness before `enter` so a shared empty `[ ]` (e.g. an
         // `inherit`ed leaf) doesn't spuriously print as «repeated».
-        if (items.len == 0) {
+        if (len == 0) {
             try self.writer.writeAll("[ ]");
             return;
         }
@@ -226,9 +226,14 @@ const ValuePrinter = struct {
         defer self.depth -= 1;
 
         try self.writer.writeAll("[ ");
-        for (items, 0..) |item, i| {
+        var i: usize = 0;
+        while (i < len) : (i += 1) {
             if (i > 0) try self.writer.writeByte(' ');
-            try self.write(item);
+            if (try self.host.heap.peekListItem(id, i)) |item| {
+                try self.write(item);
+            } else {
+                try self.writer.writeAll("<CODE>");
+            }
         }
         try self.writer.writeAll(" ]");
     }

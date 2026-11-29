@@ -1572,7 +1572,7 @@ pub const Pass = struct {
         const ta = oa.tag();
         const tb = ob.tag();
         return switch (ta) {
-            .list => if (tb == .list) self.pushSlices(heap.valueSlice(oa.list.range), heap.valueSlice(ob.list.range)) else false,
+            .list, .mapped_list, .gen_list => self.sameLists(a.asObjectId(), b.asObjectId()),
             .attrs, .shaped_attrs, .merge_attrs, .mapped_attrs => self.sameAttrs(a.asObjectId(), b.asObjectId()),
             .closure => tb == .closure and oa.closure.chunk_id == ob.closure.chunk_id and
                 try self.pushSlices(heap.valueSlice(oa.closure.upvalues), heap.valueSlice(ob.closure.upvalues)),
@@ -1650,6 +1650,37 @@ pub const Pass = struct {
         if (ea.with_count != eb.with_count or ea.scope.len != eb.scope.len) return false;
         for (ea.scope, eb.scope) |x, y| if (x.name_id != y.name_id or x.kind != y.kind or x.index != y.index) return false;
         return optEql(ea.source_path, eb.source_path) and optEql(ea.base_path, eb.base_path);
+    }
+
+    fn sameLists(self: *Pass, a: types.ObjectId, b: types.ObjectId) !bool {
+        const heap = &self.engine.heap;
+        const oa = heap.rawObject(a);
+        const ob = heap.rawObject(b);
+        if (oa.tag() == .mapped_list and ob.tag() == .mapped_list) {
+            const ma = &oa.mapped_list;
+            const mb = &ob.mapped_list;
+            if (ma.len == mb.len and
+                ma.loadFlattened(.acquire) == heap_mod.no_flattened_attrs and
+                mb.loadFlattened(.acquire) == heap_mod.no_flattened_attrs)
+            {
+                if (!try self.pushPair(&ma.func, &mb.func)) return false;
+                if (ma.base == mb.base) return true;
+                return self.sameLists(ma.base, mb.base);
+            }
+        }
+        if (oa.tag() == .gen_list and ob.tag() == .gen_list) {
+            const ga = &oa.gen_list;
+            const gb = &ob.gen_list;
+            if (ga.len == gb.len and
+                ga.loadFlattened(.acquire) == heap_mod.no_flattened_attrs and
+                gb.loadFlattened(.acquire) == heap_mod.no_flattened_attrs)
+            {
+                return self.pushPair(&ga.func, &gb.func);
+            }
+        }
+        const sa = heap.getList(a) catch return false;
+        const sb = heap.getList(b) catch return false;
+        return self.pushSlices(sa, sb);
     }
 
     fn sameAttrs(self: *Pass, a: types.ObjectId, b: types.ObjectId) !bool {

@@ -1135,7 +1135,7 @@ fn censusScanTask(f: *WorkerFiber, task: Task, live: *u64, total: *u64, busy: *b
             if (st == .evaluating) busy.* = true;
         },
         .force_list_range => |range| {
-            const items = heap.getList(range.list_id) catch return;
+            const items = (heap.peekFlatList(range.list_id) catch return) orelse return;
             const end = @min(@as(usize, range.offset) + @as(usize, range.len), items.len);
             var i: usize = range.offset;
             while (i < end) : (i += 1) {

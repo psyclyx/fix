@@ -312,6 +312,48 @@ test "concurrency: lazy MappedAttrs preserves call-by-need sharing, composition,
     try testing.expectEqual(@as(usize, 2), par_cap.count.load(.acquire));
 }
 
+test "concurrency: lazy MappedList and GenList preserve call-by-need sharing across sparse access and flattening" {
+    const testing = std.testing;
+    const Capture = struct {
+        count: std.atomic.Value(usize) = .init(0),
+        fn emit(raw: ?*anyopaque, _: effects_mod.Kind, _: []const u8) void {
+            const self: *@This() = @ptrCast(@alignCast(raw.?));
+            _ = self.count.fetchAdd(1, .acq_rel);
+        }
+    };
+
+    const source =
+        \\let
+        \\  g = builtins.genList (i: builtins.trace "g${toString i}" (i * 2 + 1)) 512;
+        \\  m = builtins.map (x: x + 10) g;
+        \\  # Domain-only length must not force any element.
+        \\  len = builtins.length m;
+        \\  # Repeated sparse accesses and tail/flatten sharing on index 5 & 12.
+        \\  a = builtins.elemAt m 5;
+        \\  b = builtins.elemAt m 5;
+        \\  c = builtins.elemAt (builtins.tail m) 4;
+        \\  d = builtins.elemAt m 12 + builtins.elemAt (builtins.tail m) 11;
+        \\in len + a + b + c + d
+    ;
+
+    var serial_cap: Capture = .{};
+    var serial = try Engine.init(testing.allocator, .{ .worker_count = 1 });
+    defer serial.deinit();
+    serial.setEffectSink(.{ .context = &serial_cap, .emit_fn = Capture.emit });
+    const expected = (try serial.evaluate(source)).asInt();
+    // Only indices 5 and 12 are demanded; each trace must fire exactly once
+    // even across `tail` materialization.
+    try testing.expectEqual(@as(usize, 2), serial_cap.count.load(.acquire));
+
+    var par_cap: Capture = .{};
+    var parallel = try Engine.init(testing.allocator, .{ .worker_count = 8 });
+    defer parallel.deinit();
+    parallel.setEffectSink(.{ .context = &par_cap, .emit_fn = Capture.emit });
+    const actual = (try parallel.evaluate(source)).asInt();
+    try testing.expectEqual(expected, actual);
+    try testing.expectEqual(@as(usize, 2), par_cap.count.load(.acquire));
+}
+
 test "concurrency: groupBy and zipAttrsWith counting-sort scatter preserve order across scale" {
     const testing = std.testing;
     const source =

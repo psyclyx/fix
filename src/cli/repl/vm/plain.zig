@@ -340,6 +340,17 @@ pub const Context = struct {
                 try self.writeHeapValueRef("func", mapped.func);
                 if (mapped.flattened) |flat| try self.writeObjectField("flattened", flat);
             },
+            .mapped_list => |mapped| {
+                try self.writeObjectField("base", mapped.base);
+                try self.writer.print("  len: {d}\n", .{mapped.len});
+                try self.writeHeapValueRef("func", mapped.func);
+                if (mapped.flattened) |flat| try self.writeObjectField("flattened", flat);
+            },
+            .gen_list => |gen| {
+                try self.writer.print("  len: {d}\n", .{gen.len});
+                try self.writeHeapValueRef("func", gen.func);
+                if (gen.flattened) |flat| try self.writeObjectField("flattened", flat);
+            },
             .closure => |closure| {
                 try self.writer.writeAll("  chunk: ");
                 try disasm.writeStoreRef(self.writer, "chunk", closure.chunk, .chunk, null, self.color_depth);
@@ -837,6 +848,8 @@ fn objectInfoLabel(info: runtime.heap.ObjectInfo) []const u8 {
         .attrs => "attrs",
         .merge_attrs => "merge_attrs",
         .mapped_attrs => "mapped_attrs",
+        .mapped_list => "mapped_list",
+        .gen_list => "gen_list",
         .closure => "closure",
         .builtin_closure => "builtin_closure",
         .thunk => "thunk",

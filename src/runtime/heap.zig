@@ -566,6 +566,94 @@ pub const MappedAttrsObject = extern struct {
     }
 };
 
+/// A lazy functorial `builtins.map f base` result: preserves `len(base)` in
+/// O(1) without allocating per-element `Apply1` thunks or a flat `ValueRange`
+/// up front. Point projections (`head`, `elemAt`, short-circuiting `any`/`all`)
+/// memoize individual thunks in `slots_raw` (reusing `MappedAttrsSlots` with
+/// `u32` list index keys and `AttrRange` image persistence); pure-stream
+/// consumers evaluate chains directly in registers; general whole-list
+/// consumers flatten once into `flattened_raw`.
+pub const MappedListObject = extern struct {
+    tag: ObjectTag = .mapped_list,
+    _pad: [3]u8 = @splat(0),
+    base: ObjectId,
+    func: Value,
+    slots_raw: usize,
+    flattened_raw: ObjectId,
+    len: u32,
+
+    comptime {
+        std.debug.assert(@sizeOf(MappedListObject) == 32);
+    }
+
+    pub inline fn loadFlattened(self: *const MappedListObject, comptime order: std.builtin.AtomicOrder) ObjectId {
+        return @atomicLoad(ObjectId, &self.flattened_raw, order);
+    }
+
+    pub inline fn storeFlattened(self: *MappedListObject, val: ObjectId, comptime order: std.builtin.AtomicOrder) void {
+        @atomicStore(ObjectId, &self.flattened_raw, val, order);
+    }
+
+    pub inline fn loadSlotsState(self: *const MappedListObject, comptime order: std.builtin.AtomicOrder) MappedAttrsObject.SlotsState {
+        const raw = @atomicLoad(usize, &self.slots_raw, order);
+        if (raw == 0) return .empty;
+        if ((raw & MappedAttrsObject.persisted_slots_tag) != 0) return .{ .persisted = MappedAttrsObject.unpackSlotsRange(raw) };
+        return .{ .live = @ptrFromInt(raw) };
+    }
+};
+
+/// A lazy `builtins.genList f len` result: preserves `len` in O(1) without
+/// allocating `len` per-element `Apply1` thunks up front. Shares the exact
+/// same `slots_raw` / `flattened_raw` sparse-memoization and image-persistence
+/// protocol as `MappedListObject` and `MappedAttrsObject`.
+pub const GenListObject = extern struct {
+    tag: ObjectTag = .gen_list,
+    _pad: [3]u8 = @splat(0),
+    len: u32,
+    func: Value,
+    slots_raw: usize,
+    flattened_raw: ObjectId,
+    _pad2: u32 = 0,
+
+    comptime {
+        std.debug.assert(@sizeOf(GenListObject) == 32);
+    }
+
+    pub inline fn loadFlattened(self: *const GenListObject, comptime order: std.builtin.AtomicOrder) ObjectId {
+        return @atomicLoad(ObjectId, &self.flattened_raw, order);
+    }
+
+    pub inline fn storeFlattened(self: *GenListObject, val: ObjectId, comptime order: std.builtin.AtomicOrder) void {
+        @atomicStore(ObjectId, &self.flattened_raw, val, order);
+    }
+
+    pub inline fn loadSlotsState(self: *const GenListObject, comptime order: std.builtin.AtomicOrder) MappedAttrsObject.SlotsState {
+        const raw = @atomicLoad(usize, &self.slots_raw, order);
+        if (raw == 0) return .empty;
+        if ((raw & MappedAttrsObject.persisted_slots_tag) != 0) return .{ .persisted = MappedAttrsObject.unpackSlotsRange(raw) };
+        return .{ .live = @ptrFromInt(raw) };
+    }
+};
+
+/// Sentinel in `MappedListObject.flattened_raw` / `GenListObject.flattened_raw`
+/// while one worker is constructing the flat backing list. Concurrent flatteners
+/// and sparse-slot writers spin-wait until publication instead of duplicating
+/// `len` element thunks or allocating a `MappedAttrsSlots` table.
+pub const flattening_list: ObjectId = no_flattened_attrs - 1;
+
+pub inline fn isPublishedFlat(flat: ObjectId) bool {
+    return flat < flattening_list;
+}
+
+/// Minimum length to wrap a general (non-pure-stream, non-speculatable)
+/// `map`/`genList` lazily. Small/medium lists (1..511) that get wholly consumed
+/// stay flat (preserving immediate multi-worker parallel fan-out and avoiding
+/// materialize overhead); huge lists (`>= 512`) stay O(1) virtual for sparse
+/// access, and pure-stream scalar callables wrap at `list_pure_lazy_min_size`
+/// so consumers stream them with zero `Apply1` thunks.
+pub const list_lazy_min_size: u32 = 512;
+pub const list_pure_lazy_min_size: u32 = 4;
+
 /// Minimum domain size to wrap `builtins.mapAttrs f base` lazily instead of
 /// eagerly allocating per-entry thunks. Small/medium sets keep eager flat
 /// layout and sibling/speculative fan-out; large sets (where census shows ~99%
@@ -591,6 +679,8 @@ pub const Object = extern union {
         words: [3]u64,
     },
     list: ListSlot,
+    mapped_list: MappedListObject,
+    gen_list: GenListObject,
     attrs: AttrsObject,
     shaped_attrs: ShapedAttrsObject,
     merge_attrs: MergeAttrsObject,
@@ -621,6 +711,29 @@ pub const Object = extern union {
     pub inline fn initList(range: ValueRange) Object {
         var obj = Object.zero();
         obj.list = .{ .range = range };
+        return obj;
+    }
+
+    pub inline fn initMappedList(base: ObjectId, len: u32, func: Value) Object {
+        var obj = Object.zero();
+        obj.mapped_list = .{
+            .base = base,
+            .func = func,
+            .slots_raw = 0,
+            .flattened_raw = no_flattened_attrs,
+            .len = len,
+        };
+        return obj;
+    }
+
+    pub inline fn initGenList(len: u32, func: Value) Object {
+        var obj = Object.zero();
+        obj.gen_list = .{
+            .len = len,
+            .func = func,
+            .slots_raw = 0,
+            .flattened_raw = no_flattened_attrs,
+        };
         return obj;
     }
 
@@ -1323,13 +1436,12 @@ pub const ObjectHeap = struct {
     /// into a process-independent sorted `AttrRange` packed into `slots_raw`
     /// (bit 0 == 1) and free the heap-allocated map. Returns false only if
     /// the reserved `AttrRange` exceeds the 63-bit packed representation.
-    pub fn internalizeMappedSlots(self: *ObjectHeap, mapped: *MappedAttrsObject) !bool {
-        const slots = switch (mapped.loadSlotsState(.monotonic)) {
-            .empty, .persisted => return true,
-            .live => |s| s,
-        };
-        if (mapped.loadFlattened(.monotonic) != no_flattened_attrs) {
-            mapped.slots_raw = 0;
+    fn internalizeSparseSlots(self: *ObjectHeap, flattened_raw: *const ObjectId, slots_raw: *usize) !bool {
+        const raw = @atomicLoad(usize, slots_raw, .monotonic);
+        if (raw == 0 or (raw & MappedAttrsObject.persisted_slots_tag) != 0) return true;
+        const slots: *MappedAttrsSlots = @ptrFromInt(raw);
+        if (@atomicLoad(ObjectId, flattened_raw, .monotonic) != no_flattened_attrs) {
+            slots_raw.* = 0;
             self.freeMappedSlots(slots);
             return true;
         }
@@ -1337,7 +1449,7 @@ pub const ObjectHeap = struct {
         const entries_len: usize = slots.entries.count();
         const total_len = persisted_len + entries_len;
         if (total_len == 0) {
-            mapped.slots_raw = 0;
+            slots_raw.* = 0;
             self.freeMappedSlots(slots);
             return true;
         }
@@ -1358,9 +1470,21 @@ pub const ObjectHeap = struct {
             out_i += 1;
         }
         self.sortAttrs(range);
-        mapped.slots_raw = packed_raw;
+        slots_raw.* = packed_raw;
         self.freeMappedSlots(slots);
         return true;
+    }
+
+    pub fn internalizeMappedSlots(self: *ObjectHeap, mapped: *MappedAttrsObject) !bool {
+        return self.internalizeSparseSlots(&mapped.flattened_raw, &mapped.slots_raw);
+    }
+
+    pub fn internalizeMappedListSlots(self: *ObjectHeap, mapped: *MappedListObject) !bool {
+        return self.internalizeSparseSlots(&mapped.flattened_raw, &mapped.slots_raw);
+    }
+
+    pub fn internalizeGenListSlots(self: *ObjectHeap, gen: *GenListObject) !bool {
+        return self.internalizeSparseSlots(&gen.flattened_raw, &gen.slots_raw);
     }
 
     /// Image save (world stopped): hand every reserved-but-unfilled object
@@ -1868,6 +1992,8 @@ pub const ObjectHeap = struct {
     const concat_list_code_tag: u64 = 14 << 40;
     const context_string_code_tag: u64 = 15 << 40;
     const mapped_attrs_code_tag: u64 = 16 << 40;
+    const mapped_list_code_tag: u64 = 19 << 40;
+    const gen_list_code_tag: u64 = 20 << 40;
 
     fn positionsDigest(entries: []const AttrPosEntry) u64 {
         return std.hash.Wyhash.hash(entries.len, std.mem.sliceAsBytes(entries));
@@ -2762,6 +2888,20 @@ pub const ObjectHeap = struct {
             const obj = self.objects.get(id);
             const referred = switch (obj.tag()) {
                 .list => rangeHasId(self.values.slice(obj.list.range), dead),
+                .mapped_list => blk: {
+                    const ml = &obj.mapped_list;
+                    if (ml.base == dead or (gcHeapId(ml.func) orelse std.math.maxInt(ObjectId)) == dead) break :blk true;
+                    const flat = ml.loadFlattened(.monotonic);
+                    if (isPublishedFlat(flat) and flat == dead) break :blk true;
+                    break :blk false;
+                },
+                .gen_list => blk: {
+                    const gl = &obj.gen_list;
+                    if ((gcHeapId(gl.func) orelse std.math.maxInt(ObjectId)) == dead) break :blk true;
+                    const flat = gl.loadFlattened(.monotonic);
+                    if (isPublishedFlat(flat) and flat == dead) break :blk true;
+                    break :blk false;
+                },
                 .closure => rangeHasId(self.values.slice(obj.closure.upvalues), dead),
                 .builtin_closure => rangeHasId(self.values.slice(obj.builtin_closure.args), dead),
                 .partial_app => (gcHeapId(obj.partial_app.func) orelse std.math.maxInt(ObjectId)) == dead or
@@ -3084,22 +3224,433 @@ pub const ObjectHeap = struct {
         return self.objects.get(id);
     }
 
-    pub fn getList(self: *const ObjectHeap, id: ObjectId) ![]const Value {
+    pub inline fn isVirtualList(self: *const ObjectHeap, id: ObjectId) bool {
+        const t = self.get(id).tag();
+        return t == .mapped_list or t == .gen_list;
+    }
+
+    /// Return a read-only flat slice if `id` is already `.list` or a flattened
+    /// virtual list, or `null` if `id` is an unflattened virtual list.
+    pub fn peekFlatList(self: *const ObjectHeap, id: ObjectId) !?[]const Value {
         const obj = self.get(id);
         return switch (obj.tag()) {
             .list => self.values.slice(obj.list.range),
+            .mapped_list => blk: {
+                const flat = obj.mapped_list.loadFlattened(.acquire);
+                if (!isPublishedFlat(flat)) break :blk null;
+                break :blk self.values.slice(self.get(flat).list.range);
+            },
+            .gen_list => blk: {
+                const flat = obj.gen_list.loadFlattened(.acquire);
+                if (!isPublishedFlat(flat)) break :blk null;
+                break :blk self.values.slice(self.get(flat).list.range);
+            },
+            else => error.InvalidObjectType,
+        };
+    }
+
+    /// Read-only element lookup for non-strict renderers (`print`, lazy XML,
+    /// `effect_message`): returns `null` when an index in a virtual list has
+    /// never been projected (so the caller renders `<CODE>` / `<unevaluated />`
+    /// without allocating a thunk).
+    pub fn peekListItem(self: *const ObjectHeap, id: ObjectId, index: usize) !?Value {
+        const obj = self.get(id);
+        return switch (obj.tag()) {
+            .list => blk: {
+                const items = self.values.slice(obj.list.range);
+                if (index >= items.len) return error.IndexOutOfBounds;
+                break :blk items[index];
+            },
+            .mapped_list => blk: {
+                const ml = &obj.mapped_list;
+                if (index >= ml.len) return error.IndexOutOfBounds;
+                const flat = ml.loadFlattened(.acquire);
+                if (isPublishedFlat(flat)) {
+                    break :blk self.values.slice(self.get(flat).list.range)[index];
+                }
+                break :blk self.peekSparseSlot(ml.loadSlotsState(.acquire), @intCast(index));
+            },
+            .gen_list => blk: {
+                const gl = &obj.gen_list;
+                if (index >= gl.len) return error.IndexOutOfBounds;
+                const flat = gl.loadFlattened(.acquire);
+                if (isPublishedFlat(flat)) {
+                    break :blk self.values.slice(self.get(flat).list.range)[index];
+                }
+                break :blk self.peekSparseSlot(gl.loadSlotsState(.acquire), @intCast(index));
+            },
+            else => error.InvalidObjectType,
+        };
+    }
+
+    fn peekSparseSlot(self: *const ObjectHeap, state: MappedAttrsObject.SlotsState, key: u32) ?Value {
+        return switch (state) {
+            .empty => null,
+            .persisted => |r| if (r.len != 0) binarySearchAttr(self.attrsViewOf(r), key) else null,
+            .live => |slots| blk: {
+                if (slots.persisted.len != 0) {
+                    if (binarySearchAttr(self.attrsViewOf(slots.persisted), key)) |v| break :blk v;
+                }
+                slots.mu.lock();
+                defer slots.mu.unlock();
+                break :blk slots.entries.get(key);
+            },
+        };
+    }
+
+    pub fn getList(self: *ObjectHeap, id: ObjectId) ![]const Value {
+        const obj = self.get(id);
+        if (obj.tag() == .list) return self.values.slice(obj.list.range);
+        return self.getListSlow(id);
+    }
+
+    noinline fn getListSlow(self: *ObjectHeap, id: ObjectId) ![]const Value {
+        const obj = self.get(id);
+        return switch (obj.tag()) {
+            .mapped_list, .gen_list => self.values.slice(self.get(try self.flattenList(id)).list.range),
             else => error.InvalidObjectType,
         };
     }
 
     pub fn getListLen(self: *const ObjectHeap, id: ObjectId) !usize {
-        return (try self.getList(id)).len;
+        const obj = self.get(id);
+        return switch (obj.tag()) {
+            .list => obj.list.range.len,
+            .mapped_list => obj.mapped_list.len,
+            .gen_list => obj.gen_list.len,
+            else => error.InvalidObjectType,
+        };
     }
 
-    pub fn getListItem(self: *const ObjectHeap, id: ObjectId, index: usize) !Value {
-        const items = try self.getList(id);
-        if (index >= items.len) return error.IndexOutOfBounds;
-        return items[index];
+    pub fn getListItem(self: *ObjectHeap, id: ObjectId, index: usize) anyerror!Value {
+        const obj = self.get(id);
+        if (obj.tag() == .list) {
+            const items = self.values.slice(obj.list.range);
+            if (index >= items.len) return error.IndexOutOfBounds;
+            return items[index];
+        }
+        return self.getListItemSlow(id, index);
+    }
+
+    noinline fn getListItemSlow(self: *ObjectHeap, id: ObjectId, index: usize) anyerror!Value {
+        const obj = self.get(id);
+        switch (obj.tag()) {
+            .mapped_list => {
+                const ml = &obj.mapped_list;
+                if (index >= ml.len) return error.IndexOutOfBounds;
+                const flat = ml.loadFlattened(.acquire);
+                if (isPublishedFlat(flat)) {
+                    return self.values.slice(self.get(flat).list.range)[index];
+                }
+                if (flat == flattening_list) {
+                    const done = try self.flattenList(id);
+                    return self.values.slice(self.get(done).list.range)[index];
+                }
+                return self.getOrCreateMappedListSlot(id, @intCast(index));
+            },
+            .gen_list => {
+                const gl = &obj.gen_list;
+                if (index >= gl.len) return error.IndexOutOfBounds;
+                const flat = gl.loadFlattened(.acquire);
+                if (isPublishedFlat(flat)) {
+                    return self.values.slice(self.get(flat).list.range)[index];
+                }
+                if (flat == flattening_list) {
+                    const done = try self.flattenList(id);
+                    return self.values.slice(self.get(done).list.range)[index];
+                }
+                return self.getOrCreateGenListSlot(id, @intCast(index));
+            },
+            else => return error.InvalidObjectType,
+        }
+    }
+
+    pub fn addMappedList(self: *ObjectHeap, base: ObjectId, len: u32, func: Value) !ObjectId {
+        var name: u64 = 0;
+        var sig: u64 = 0;
+        if (self.incremental != null) {
+            const extra = (@as(u64, base) << 32) | len;
+            if (self.reuseNamed(mapped_list_code_tag, &.{func}, extra, .mapped_list, &name, &sig)) |old| return old;
+        }
+        const id = try self.add(Object.initMappedList(base, len, func));
+        return self.noteNamed(id, name, sig);
+    }
+
+    pub fn addGenList(self: *ObjectHeap, len: u32, func: Value) !ObjectId {
+        var name: u64 = 0;
+        var sig: u64 = 0;
+        if (self.incremental != null) {
+            if (self.reuseNamed(gen_list_code_tag, &.{func}, len, .gen_list, &name, &sig)) |old| return old;
+        }
+        const id = try self.add(Object.initGenList(len, func));
+        return self.noteNamed(id, name, sig);
+    }
+
+    fn addVirtualListElementThunk(self: *ObjectHeap, list_id: ObjectId, func: Value, arg: Value, index: u32) !ObjectId {
+        if (self.incremental) |inc| {
+            const local = self.currentLocal();
+            const saved_naming = local.inc_naming;
+            const cur_update = (saved_naming orelse &local.inc_naming_default).update;
+            var scoped = incremental.Naming.scoped(inc.names[list_id], cur_update);
+            local.inc_naming = &scoped;
+            defer local.inc_naming = saved_naming;
+            return self.addApply1ThunkKeyed(func, arg, @as(u64, index) + 1);
+        }
+        return self.addApply1Thunk(func, arg);
+    }
+
+    fn getOrCreateMappedListSlot(self: *ObjectHeap, id: ObjectId, index: u32) anyerror!Value {
+        const slots = try self.ensureSparseSlots(&self.getMut(id).mapped_list.slots_raw);
+        if (slots.persisted.len != 0) {
+            if (binarySearchAttr(self.attrsViewOf(slots.persisted), index)) |v| return v;
+        }
+        {
+            slots.mu.lock();
+            const flat = self.get(id).mapped_list.loadFlattened(.seq_cst);
+            if (isPublishedFlat(flat)) {
+                slots.mu.unlock();
+                return self.values.slice(self.get(flat).list.range)[index];
+            }
+            if (flat == flattening_list) {
+                slots.mu.unlock();
+                const done = try self.flattenList(id);
+                return self.values.slice(self.get(done).list.range)[index];
+            }
+            if (slots.entries.get(index)) |cached| {
+                slots.mu.unlock();
+                return cached;
+            }
+            slots.mu.unlock();
+        }
+        const ml = self.get(id).mapped_list;
+        const base_item = try self.getListItem(ml.base, index);
+        const tid = try self.addVirtualListElementThunk(id, ml.func, base_item, index);
+        const val = Value.thunk(tid);
+        slots.mu.lock();
+        const flat = self.get(id).mapped_list.loadFlattened(.seq_cst);
+        if (isPublishedFlat(flat)) {
+            slots.mu.unlock();
+            return self.values.slice(self.get(flat).list.range)[index];
+        }
+        if (flat == flattening_list) {
+            slots.mu.unlock();
+            const done = try self.flattenList(id);
+            return self.values.slice(self.get(done).list.range)[index];
+        }
+        const gop = slots.entries.getOrPut(self.allocator, index) catch |err| {
+            slots.mu.unlock();
+            return err;
+        };
+        if (gop.found_existing) {
+            const existing = gop.value_ptr.*;
+            slots.mu.unlock();
+            return existing;
+        }
+        gop.value_ptr.* = val;
+        slots.mu.unlock();
+        self.gcRecordEdge(id, val);
+        return val;
+    }
+
+    fn getOrCreateGenListSlot(self: *ObjectHeap, id: ObjectId, index: u32) anyerror!Value {
+        const slots = try self.ensureSparseSlots(&self.getMut(id).gen_list.slots_raw);
+        if (slots.persisted.len != 0) {
+            if (binarySearchAttr(self.attrsViewOf(slots.persisted), index)) |v| return v;
+        }
+        {
+            slots.mu.lock();
+            const flat = self.get(id).gen_list.loadFlattened(.seq_cst);
+            if (isPublishedFlat(flat)) {
+                slots.mu.unlock();
+                return self.values.slice(self.get(flat).list.range)[index];
+            }
+            if (flat == flattening_list) {
+                slots.mu.unlock();
+                const done = try self.flattenList(id);
+                return self.values.slice(self.get(done).list.range)[index];
+            }
+            if (slots.entries.get(index)) |cached| {
+                slots.mu.unlock();
+                return cached;
+            }
+            slots.mu.unlock();
+        }
+        const gl = self.get(id).gen_list;
+        const tid = try self.addVirtualListElementThunk(id, gl.func, Value.int(@intCast(index)), index);
+        const val = Value.thunk(tid);
+        slots.mu.lock();
+        const flat = self.get(id).gen_list.loadFlattened(.seq_cst);
+        if (isPublishedFlat(flat)) {
+            slots.mu.unlock();
+            return self.values.slice(self.get(flat).list.range)[index];
+        }
+        if (flat == flattening_list) {
+            slots.mu.unlock();
+            const done = try self.flattenList(id);
+            return self.values.slice(self.get(done).list.range)[index];
+        }
+        const gop = slots.entries.getOrPut(self.allocator, index) catch |err| {
+            slots.mu.unlock();
+            return err;
+        };
+        if (gop.found_existing) {
+            const existing = gop.value_ptr.*;
+            slots.mu.unlock();
+            return existing;
+        }
+        gop.value_ptr.* = val;
+        slots.mu.unlock();
+        self.gcRecordEdge(id, val);
+        return val;
+    }
+
+    pub fn flattenList(self: *ObjectHeap, id: ObjectId) anyerror!ObjectId {
+        const obj = self.get(id);
+        switch (obj.tag()) {
+            .list => return id,
+            .mapped_list => {
+                while (true) {
+                    const cached = self.get(id).mapped_list.loadFlattened(.acquire);
+                    if (isPublishedFlat(cached)) return cached;
+                    if (cached == flattening_list) {
+                        std.atomic.spinLoopHint();
+                        continue;
+                    }
+                    if (@cmpxchgWeak(
+                        ObjectId,
+                        &self.getMut(id).mapped_list.flattened_raw,
+                        no_flattened_attrs,
+                        flattening_list,
+                        .seq_cst,
+                        .acquire,
+                    ) != null) continue;
+                    break;
+                }
+                errdefer self.getMut(id).mapped_list.storeFlattened(no_flattened_attrs, .release);
+
+                const ml = self.get(id).mapped_list;
+                const base_items = try self.getList(ml.base);
+                const out = try self.allocator.alloc(Value, base_items.len);
+                defer self.allocator.free(out);
+                for (base_items, out, 0..) |base_item, *dst, idx| {
+                    const tid = try self.addVirtualListElementThunk(id, ml.func, base_item, @intCast(idx));
+                    dst.* = Value.thunk(tid);
+                }
+                switch (self.get(id).mapped_list.loadSlotsState(.seq_cst)) {
+                    .empty => {
+                        const flat = try self.addList(out);
+                        self.getMut(id).mapped_list.storeFlattened(flat, .release);
+                        self.gcRecordEdge(id, Value.list(flat));
+                        return flat;
+                    },
+                    .persisted => |pr| {
+                        if (pr.len != 0) {
+                            const pv = self.attrsViewOf(pr);
+                            for (pv.names, pv.values) |idx, prev_val| {
+                                if (idx < out.len) out[idx] = prev_val;
+                            }
+                        }
+                        const flat = try self.addList(out);
+                        self.getMut(id).mapped_list.storeFlattened(flat, .release);
+                        self.gcRecordEdge(id, Value.list(flat));
+                        return flat;
+                    },
+                    .live => |slots| {
+                        slots.mu.lock();
+                        defer slots.mu.unlock();
+                        if (slots.persisted.len != 0) {
+                            const pv = self.attrsViewOf(slots.persisted);
+                            for (pv.names, pv.values) |idx, prev_val| {
+                                if (idx < out.len) out[idx] = prev_val;
+                            }
+                        }
+                        if (slots.entries.count() != 0) {
+                            var it = slots.entries.iterator();
+                            while (it.next()) |kv| {
+                                const idx = kv.key_ptr.*;
+                                if (idx < out.len) out[idx] = kv.value_ptr.*;
+                            }
+                        }
+                        const flat = try self.addList(out);
+                        self.getMut(id).mapped_list.storeFlattened(flat, .release);
+                        self.gcRecordEdge(id, Value.list(flat));
+                        slots.entries.clearAndFree(self.allocator);
+                        return flat;
+                    },
+                }
+            },
+            .gen_list => {
+                while (true) {
+                    const cached = self.get(id).gen_list.loadFlattened(.acquire);
+                    if (isPublishedFlat(cached)) return cached;
+                    if (cached == flattening_list) {
+                        std.atomic.spinLoopHint();
+                        continue;
+                    }
+                    if (@cmpxchgWeak(
+                        ObjectId,
+                        &self.getMut(id).gen_list.flattened_raw,
+                        no_flattened_attrs,
+                        flattening_list,
+                        .seq_cst,
+                        .acquire,
+                    ) != null) continue;
+                    break;
+                }
+                errdefer self.getMut(id).gen_list.storeFlattened(no_flattened_attrs, .release);
+
+                const gl = self.get(id).gen_list;
+                const out = try self.allocator.alloc(Value, gl.len);
+                defer self.allocator.free(out);
+                for (out, 0..) |*dst, idx| {
+                    const tid = try self.addVirtualListElementThunk(id, gl.func, Value.int(@intCast(idx)), @intCast(idx));
+                    dst.* = Value.thunk(tid);
+                }
+                switch (self.get(id).gen_list.loadSlotsState(.seq_cst)) {
+                    .empty => {
+                        const flat = try self.addList(out);
+                        self.getMut(id).gen_list.storeFlattened(flat, .release);
+                        self.gcRecordEdge(id, Value.list(flat));
+                        return flat;
+                    },
+                    .persisted => |pr| {
+                        if (pr.len != 0) {
+                            const pv = self.attrsViewOf(pr);
+                            for (pv.names, pv.values) |idx, prev_val| {
+                                if (idx < out.len) out[idx] = prev_val;
+                            }
+                        }
+                        const flat = try self.addList(out);
+                        self.getMut(id).gen_list.storeFlattened(flat, .release);
+                        self.gcRecordEdge(id, Value.list(flat));
+                        return flat;
+                    },
+                    .live => |slots| {
+                        slots.mu.lock();
+                        defer slots.mu.unlock();
+                        if (slots.persisted.len != 0) {
+                            const pv = self.attrsViewOf(slots.persisted);
+                            for (pv.names, pv.values) |idx, prev_val| {
+                                if (idx < out.len) out[idx] = prev_val;
+                            }
+                        }
+                        if (slots.entries.count() != 0) {
+                            var it = slots.entries.iterator();
+                            while (it.next()) |kv| {
+                                const idx = kv.key_ptr.*;
+                                if (idx < out.len) out[idx] = kv.value_ptr.*;
+                            }
+                        }
+                        const flat = try self.addList(out);
+                        self.getMut(id).gen_list.storeFlattened(flat, .release);
+                        self.gcRecordEdge(id, Value.list(flat));
+                        slots.entries.clearAndFree(self.allocator);
+                        return flat;
+                    },
+                }
+            },
+            else => return error.InvalidObjectType,
+        }
     }
 
     pub inline fn isFlatAttrs(obj: *const Object) bool {
@@ -3356,10 +3907,9 @@ pub const ObjectHeap = struct {
         return self.noteNamed(id, name, sig);
     }
 
-    fn ensureMappedSlots(self: *ObjectHeap, id: ObjectId) !*MappedAttrsSlots {
-        const m = &self.getMut(id).mapped_attrs;
+    fn ensureSparseSlots(self: *ObjectHeap, slots_raw: *usize) !*MappedAttrsSlots {
         while (true) {
-            const raw = @atomicLoad(usize, &m.slots_raw, .acquire);
+            const raw = @atomicLoad(usize, slots_raw, .acquire);
             if (raw != 0 and (raw & MappedAttrsObject.persisted_slots_tag) == 0) {
                 return @ptrFromInt(raw);
             }
@@ -3367,7 +3917,7 @@ pub const ObjectHeap = struct {
             fresh.* = .{
                 .persisted = if (raw != 0) MappedAttrsObject.unpackSlotsRange(raw) else .{ .segment = 0, .offset = 0, .len = 0 },
             };
-            if (m.cmpxchgSlotsRaw(raw, fresh)) |winner| {
+            if (@cmpxchgStrong(usize, slots_raw, raw, @intFromPtr(fresh), .acq_rel, .acquire)) |winner| {
                 self.allocator.destroy(fresh);
                 if (winner != 0 and (winner & MappedAttrsObject.persisted_slots_tag) == 0) {
                     return @ptrFromInt(winner);
@@ -3381,6 +3931,10 @@ pub const ObjectHeap = struct {
             self.mapped_slots_head = fresh;
             return fresh;
         }
+    }
+
+    fn ensureMappedSlots(self: *ObjectHeap, id: ObjectId) !*MappedAttrsSlots {
+        return self.ensureSparseSlots(&self.getMut(id).mapped_attrs.slots_raw);
     }
 
     pub fn freeMappedSlots(self: *ObjectHeap, slots: *MappedAttrsSlots) void {
@@ -4477,6 +5031,11 @@ pub const ObjectHeap = struct {
 
     pub inline fn addApply1Thunk(self: *ObjectHeap, func: Value, arg: Value) !ObjectId {
         return self.addNamedThunk(Thunk.initApply1(func, arg), apply1_code_tag, &.{ func, arg }, 0);
+    }
+
+    pub inline fn addApply1ThunkKeyed(self: *ObjectHeap, func: Value, arg: Value, name_key: u64) !ObjectId {
+        const code: u64 = if (name_key == 0) apply1_code_tag else incremental.mix(apply1_code_tag, name_key);
+        return self.addNamedThunk(Thunk.initApply1(func, arg), code, &.{ func, arg }, 0);
     }
 
     pub inline fn addApply2ThunkKeyed(self: *ObjectHeap, func: Value, arg1: Value, arg2: Value, name_key: u64) !ObjectId {

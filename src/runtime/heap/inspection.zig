@@ -188,6 +188,17 @@ pub const ObjectInfo = union(enum) {
         func: ValueRef,
         flattened: ?ObjectId,
     },
+    mapped_list: struct {
+        base: ObjectId,
+        len: u32,
+        func: ValueRef,
+        flattened: ?ObjectId,
+    },
+    gen_list: struct {
+        len: u32,
+        func: ValueRef,
+        flattened: ?ObjectId,
+    },
     closure: struct { chunk: ChunkId, upvalues: u32 },
     builtin_closure: struct { builtin: u16, args: u32 },
     thunk: ThunkInfo,
@@ -249,6 +260,23 @@ pub fn objectInfo(heap: anytype, snapshot: *const ObjectSnapshot, id: ObjectId) 
     const obj = heap.objects.get(id);
     return switch (obj.tag()) {
         .list => .{ .list = .{ .len = obj.list.range.len } },
+        .mapped_list => .{ .mapped_list = .{
+            .base = obj.mapped_list.base,
+            .len = obj.mapped_list.len,
+            .func = valueRef(obj.mapped_list.func),
+            .flattened = blk: {
+                const flattened = obj.mapped_list.loadFlattened(.acquire);
+                break :blk if (@import("../heap.zig").isPublishedFlat(flattened)) flattened else null;
+            },
+        } },
+        .gen_list => .{ .gen_list = .{
+            .len = obj.gen_list.len,
+            .func = valueRef(obj.gen_list.func),
+            .flattened = blk: {
+                const flattened = obj.gen_list.loadFlattened(.acquire);
+                break :blk if (@import("../heap.zig").isPublishedFlat(flattened)) flattened else null;
+            },
+        } },
         .attrs => .{ .attrs = .{
             .len = obj.attrs.range_len,
             .positions = obj.attrs.pos_len,
@@ -316,7 +344,7 @@ pub fn stats(heap: anytype) Stats {
         }
         const obj = heap.objects.get(id);
         const variant: usize = switch (obj.tag()) {
-            .list => 0,
+            .list, .mapped_list, .gen_list => 0,
             .attrs, .shaped_attrs => 1,
             .closure => 2,
             .builtin_closure => 3,

@@ -15,7 +15,9 @@ const numeric = @import("runtime").numeric;
 const shared = @import("shared.zig");
 const strings = @import("strings.zig");
 const attrsets = @import("attrsets.zig");
+const deforestation = @import("deforestation.zig");
 const vm_force = @import("../force.zig");
+const vm_force_speculate = @import("../force_speculate.zig");
 const vm_access = @import("../access.zig");
 const vm_equality = @import("../equality.zig");
 const vm_closures = @import("../closures.zig");
@@ -44,10 +46,11 @@ pub fn builtinLength(self: *VM, arg: Value) !Value {
     const value = try vm_force.forceValue(self, arg);
     if (!value.isList()) return error.TypeError;
     if (comptime prof.enabled) {
-        const items = try self.heap.getList(value.asObjectId());
-        if (listIsMappedOrGen(self, items)) {
-            prof_census.ctxInc(&prof_math.fusion.cons_length_calls, 1);
-            prof_census.ctxInc(&prof_math.fusion.cons_length_items, items.len);
+        if (try self.heap.peekFlatList(value.asObjectId())) |items| {
+            if (listIsMappedOrGen(self, items)) {
+                prof_census.ctxInc(&prof_math.fusion.cons_length_calls, 1);
+                prof_census.ctxInc(&prof_math.fusion.cons_length_items, items.len);
+            }
         }
     }
     return Value.int(@intCast(try self.heap.getListLen(value.asObjectId())));
@@ -56,9 +59,9 @@ pub fn builtinLength(self: *VM, arg: Value) !Value {
 pub fn builtinHead(self: *VM, arg: Value) !Value {
     const value = try vm_force.forceValue(self, arg);
     if (!value.isList()) return error.TypeError;
-    const items = try self.heap.getList(value.asObjectId());
-    if (items.len == 0) return error.IndexOutOfBounds;
-    return vm_force.forceValue(self, items[0]);
+    const list_id = value.asObjectId();
+    if (try self.heap.getListLen(list_id) == 0) return error.IndexOutOfBounds;
+    return vm_force.forceValue(self, try self.heap.getListItem(list_id, 0));
 }
 
 pub fn builtinTail(self: *VM, arg: Value) !Value {
@@ -107,15 +110,19 @@ pub fn builtinListToAttrs(self: *VM, arg: Value) !Value {
     if (!value.isList()) return error.TypeError;
 
     const list_id = value.asObjectId();
+    const n = try self.heap.getListLen(list_id);
+    if (n == 0) return Value.attrs(try self.heap.addAttrs(&.{}));
+    if (self.heap.isVirtualList(list_id)) {
+        if (try deforestation.tryListToAttrsStream(self, value, n)) |res| return res;
+    }
+
     const items = try self.heap.getList(list_id);
-    const n = items.len;
     if (comptime prof.enabled) {
         if (listIsMappedOrGen(self, items)) {
             prof_census.ctxInc(&prof_math.fusion.cons_listtoattrs_calls, 1);
             prof_census.ctxInc(&prof_math.fusion.cons_listtoattrs_items, items.len);
         }
     }
-    if (n == 0) return Value.attrs(try self.heap.addAttrs(&.{}));
     if (self.allowDemandFanout()) vm_force.forceListAttrsNameAccelerate(self, list_id, items);
 
     const name_id = try self.intern.wellKnown(.name);
@@ -128,7 +135,6 @@ pub fn builtinListToAttrs(self: *VM, arg: Value) !Value {
     var positions: std.ArrayListUnmanaged(heap_mod.AttrPosEntry) = .empty;
     defer positions.deinit(self.allocator);
     var entry_idx: shared.NameIndex = .{};
-    defer entry_idx.deinit(self.allocator);
 
     var i: usize = 0;
     while (i < n) : (i += 1) {
@@ -309,11 +315,12 @@ pub fn builtinElemAt(self: *VM, list_arg: Value, index_arg: Value) !Value {
     const idx = int_mod.get(index, self.heap);
     if (idx < 0) return error.IndexOutOfBounds;
 
-    const items = try self.heap.getList(list.asObjectId());
+    const list_id = list.asObjectId();
+    const n = try self.heap.getListLen(list_id);
     if (idx > std.math.maxInt(usize)) return error.IndexOutOfBounds;
     const i: usize = @intCast(idx);
-    if (i >= items.len) return error.IndexOutOfBounds;
-    return vm_force.forceValue(self, items[i]);
+    if (i >= n) return error.IndexOutOfBounds;
+    return vm_force.forceValue(self, try self.heap.getListItem(list_id, i));
 }
 
 pub fn builtinElem(self: *VM, needle: Value, list_arg: Value) !Value {
@@ -335,10 +342,96 @@ pub fn builtinDeepSeq(self: *VM, first: Value, second: Value) !Value {
     return vm_force.forceValue(self, second);
 }
 
+/// True iff a 1-arg Nix closure unconditionally forces its parameter
+/// (directly via `strict_param` or one-level forwarding `strictViaUpvalue`).
+/// Note: `Chunk.strict_params` is always 0 for `arity == 1`; arity-1 strictness
+/// lives on `ChunkSlot.strict_param`.
+pub fn closure1ForcesArg(self: *VM, closure: vm_closures.ClosureRef) bool {
+    const slot = self.registry.slot(closure.chunk_id) orelse return false;
+    if (slot.strict_param) return true;
+    if (slot.strictViaUpvalue()) |idx| {
+        if (idx < closure.upvalues.len) {
+            const f = closure.upvalues[idx];
+            if (f.isNixClosure()) {
+                const fcl = vm_closures.closureRef(self, f) catch return false;
+                const fslot = self.registry.slot(fcl.chunk_id) orelse return false;
+                return fslot.strict_param;
+            }
+        }
+    }
+    return false;
+}
+
+/// Hoisted 1-arg callable for fused list/string loops: resolves 1-arg Nix
+/// closures and saturated multi-arg partial applications once outside the loop.
+pub const HoistedFunc1 = union(enum) {
+    closure1: struct {
+        closure: vm_closures.ClosureRef,
+        chunk: *const Chunk,
+        strict_arg: bool,
+    },
+    pap_sat: struct {
+        closure: vm_closures.ClosureRef,
+        chunk: *const Chunk,
+        pa_args: []const Value,
+    },
+    generic: Value,
+};
+
+pub fn hoistFunc1(self: *VM, func: Value) !HoistedFunc1 {
+    if (func.isNixClosure()) {
+        const closure = try vm_closures.closureRef(self, func);
+        const ch = self.registry.get(closure.chunk_id) orelse return error.InvalidChunk;
+        if (ch.arity == 1) {
+            return .{ .closure1 = .{
+                .closure = closure,
+                .chunk = ch,
+                .strict_arg = closure1ForcesArg(self, closure),
+            } };
+        }
+    } else if (func.isPartialApp()) {
+        const pa = try self.heap.getPartialApp(func.asObjectId());
+        if (pa.func.isNixClosure()) {
+            const closure = try vm_closures.closureRef(self, pa.func);
+            const ch = self.registry.get(closure.chunk_id) orelse return error.InvalidChunk;
+            if (pa.args.len + 1 == ch.arity) {
+                return .{ .pap_sat = .{
+                    .closure = closure,
+                    .chunk = ch,
+                    .pa_args = pa.args,
+                } };
+            }
+        }
+    }
+    return .{ .generic = func };
+}
+
+pub fn evalHoistedFunc1(self: *VM, hf: HoistedFunc1, item: Value) !Value {
+    switch (hf) {
+        .closure1 => |cl| {
+            const arg = if (cl.strict_arg) try vm_force.forceValue(self, item) else item;
+            try vm_stack.push(self, arg);
+            return vm_closures.runIsolatedFrame(self, cl.chunk, cl.closure.chunk_id, 1, cl.closure.upvalues, cl.closure.owner, true);
+        },
+        .pap_sat => |ps| {
+            const args_base = self.sp;
+            for (ps.pa_args) |a| try vm_stack.push(self, a);
+            try vm_stack.push(self, item);
+            vm_closures.forceStrictArgs(self, ps.chunk, args_base, ps.chunk.arity) catch |err| {
+                self.sp = args_base;
+                return err;
+            };
+            return vm_closures.runIsolatedFrame(self, ps.chunk, ps.closure.chunk_id, ps.chunk.arity, ps.closure.upvalues, ps.closure.owner, true);
+        },
+        .generic => |func| return vm_closures.callValue(self, func, item),
+    }
+}
+
 /// Hoisted predicate classification for `filter`/`all`/`any`/`partition`:
-/// resolves builtin type predicates and 1-arg Nix closures once outside the
-/// loop instead of paying `callValue` + root-scope + registry lookup per item.
-const HoistedPred = union(enum) {
+/// resolves builtin type predicates, 1-arg Nix closures, and saturated PAPs
+/// once outside the loop instead of paying `callValue` + root-scope + registry
+/// lookup per item.
+pub const HoistedPred = union(enum) {
     is_attrs,
     is_list,
     is_string,
@@ -350,11 +443,25 @@ const HoistedPred = union(enum) {
     closure1: struct {
         closure: vm_closures.ClosureRef,
         chunk: *const Chunk,
+        strict_arg: bool,
+    },
+    pap_sat: struct {
+        closure: vm_closures.ClosureRef,
+        chunk: *const Chunk,
+        pa_args: []const Value,
     },
     generic: Value,
 };
 
-fn hoistPred(self: *VM, pred: Value) !HoistedPred {
+pub fn predForcesArg(hp: HoistedPred) bool {
+    return switch (hp) {
+        .is_attrs, .is_list, .is_string, .is_int, .is_bool, .is_null, .is_float, .is_path => true,
+        .closure1 => |cl| cl.strict_arg,
+        .pap_sat, .generic => false,
+    };
+}
+
+pub fn hoistPred(self: *VM, pred: Value) !HoistedPred {
     if (pred.isBuiltin()) {
         return switch (@as(rt_builtins.BuiltinId, @enumFromInt(pred.asBuiltinId()))) {
             .isAttrs => .is_attrs,
@@ -371,12 +478,31 @@ fn hoistPred(self: *VM, pred: Value) !HoistedPred {
     if (pred.isNixClosure()) {
         const closure = try vm_closures.closureRef(self, pred);
         const ch = self.registry.get(closure.chunk_id) orelse return error.InvalidChunk;
-        if (ch.arity == 1) return .{ .closure1 = .{ .closure = closure, .chunk = ch } };
+        if (ch.arity == 1) {
+            return .{ .closure1 = .{
+                .closure = closure,
+                .chunk = ch,
+                .strict_arg = closure1ForcesArg(self, closure),
+            } };
+        }
+    } else if (pred.isPartialApp()) {
+        const pa = try self.heap.getPartialApp(pred.asObjectId());
+        if (pa.func.isNixClosure()) {
+            const closure = try vm_closures.closureRef(self, pa.func);
+            const ch = self.registry.get(closure.chunk_id) orelse return error.InvalidChunk;
+            if (pa.args.len + 1 == ch.arity) {
+                return .{ .pap_sat = .{
+                    .closure = closure,
+                    .chunk = ch,
+                    .pa_args = pa.args,
+                } };
+            }
+        }
     }
     return .{ .generic = pred };
 }
 
-inline fn evalHoistedPred(self: *VM, hp: HoistedPred, item: Value) !bool {
+pub fn evalHoistedPred(self: *VM, hp: HoistedPred, item: Value) !bool {
     switch (hp) {
         .is_attrs => return (try vm_force.forceValue(self, item)).isAttrs(),
         .is_list => return (try vm_force.forceValue(self, item)).isList(),
@@ -387,9 +513,22 @@ inline fn evalHoistedPred(self: *VM, hp: HoistedPred, item: Value) !bool {
         .is_float => return (try vm_force.forceValue(self, item)).isFloat(),
         .is_path => return (try vm_force.forceValue(self, item)).isPath(),
         .closure1 => |cl| {
-            const arg = if ((cl.chunk.strict_params & 1) != 0) try vm_force.forceValue(self, item) else item;
+            const arg = if (cl.strict_arg) try vm_force.forceValue(self, item) else item;
             try vm_stack.push(self, arg);
             const raw = try vm_closures.runIsolatedFrame(self, cl.chunk, cl.closure.chunk_id, 1, cl.closure.upvalues, cl.closure.owner, true);
+            const result = try vm_force.forceValue(self, raw);
+            if (!result.isBool()) return error.TypeError;
+            return result.asBool();
+        },
+        .pap_sat => |ps| {
+            const args_base = self.sp;
+            for (ps.pa_args) |a| try vm_stack.push(self, a);
+            try vm_stack.push(self, item);
+            vm_closures.forceStrictArgs(self, ps.chunk, args_base, ps.chunk.arity) catch |err| {
+                self.sp = args_base;
+                return err;
+            };
+            const raw = try vm_closures.runIsolatedFrame(self, ps.chunk, ps.closure.chunk_id, ps.chunk.arity, ps.closure.upvalues, ps.closure.owner, true);
             const result = try vm_force.forceValue(self, raw);
             if (!result.isBool()) return error.TypeError;
             return result.asBool();
@@ -410,21 +549,42 @@ pub fn builtinAll(self: *VM, pred_arg: Value, list_arg: Value) !Value {
     const list_id = list.asObjectId();
     const n = try self.heap.getListLen(list_id);
     if (comptime prof.enabled) {
-        const items = try self.heap.getList(list_id);
-        if (listIsMappedOrGen(self, items)) {
-            prof_census.ctxInc(&prof_math.fusion.cons_any_all_calls, 1);
-            prof_census.ctxInc(&prof_math.fusion.cons_any_all_items, items.len);
+        if (try self.heap.peekFlatList(list_id)) |items| {
+            if (listIsMappedOrGen(self, items)) {
+                prof_census.ctxInc(&prof_math.fusion.cons_any_all_calls, 1);
+                prof_census.ctxInc(&prof_math.fusion.cons_any_all_items, items.len);
+            }
         }
     }
     const pred_scope = vm_force.rootsBegin(self);
     defer vm_force.rootsEnd(self, pred_scope);
     vm_force.rootKeep(self, pred);
+    if (self.heap.isVirtualList(list_id)) {
+        if (try deforestation.tryAllOrAnyStream(self, pred, list, n, false)) |res| return res;
+    }
     const hp = try hoistPred(self, pred);
 
-    var i: usize = 0;
-    while (i < n) : (i += 1) {
-        const item = try self.heap.getListItem(list_id, i);
-        if (!try evalHoistedPred(self, hp, item)) return Value.boolVal(false);
+    switch (hp) {
+        .closure1 => |cl| {
+            const strict_arg = cl.strict_arg;
+            var i: usize = 0;
+            while (i < n) : (i += 1) {
+                const item = try self.heap.getListItem(list_id, i);
+                const arg = if (strict_arg) try vm_force.forceValue(self, item) else item;
+                try vm_stack.push(self, arg);
+                const raw = try vm_closures.runIsolatedFrame(self, cl.chunk, cl.closure.chunk_id, 1, cl.closure.upvalues, cl.closure.owner, true);
+                const result = try vm_force.forceValue(self, raw);
+                if (!result.isBool()) return error.TypeError;
+                if (!result.asBool()) return Value.boolVal(false);
+            }
+        },
+        else => {
+            var i: usize = 0;
+            while (i < n) : (i += 1) {
+                const item = try self.heap.getListItem(list_id, i);
+                if (!try evalHoistedPred(self, hp, item)) return Value.boolVal(false);
+            }
+        },
     }
     return Value.boolVal(true);
 }
@@ -437,21 +597,42 @@ pub fn builtinAny(self: *VM, pred_arg: Value, list_arg: Value) !Value {
     const list_id = list.asObjectId();
     const n = try self.heap.getListLen(list_id);
     if (comptime prof.enabled) {
-        const items = try self.heap.getList(list_id);
-        if (listIsMappedOrGen(self, items)) {
-            prof_census.ctxInc(&prof_math.fusion.cons_any_all_calls, 1);
-            prof_census.ctxInc(&prof_math.fusion.cons_any_all_items, items.len);
+        if (try self.heap.peekFlatList(list_id)) |items| {
+            if (listIsMappedOrGen(self, items)) {
+                prof_census.ctxInc(&prof_math.fusion.cons_any_all_calls, 1);
+                prof_census.ctxInc(&prof_math.fusion.cons_any_all_items, items.len);
+            }
         }
     }
     const pred_scope = vm_force.rootsBegin(self);
     defer vm_force.rootsEnd(self, pred_scope);
     vm_force.rootKeep(self, pred);
+    if (self.heap.isVirtualList(list_id)) {
+        if (try deforestation.tryAllOrAnyStream(self, pred, list, n, true)) |res| return res;
+    }
     const hp = try hoistPred(self, pred);
 
-    var i: usize = 0;
-    while (i < n) : (i += 1) {
-        const item = try self.heap.getListItem(list_id, i);
-        if (try evalHoistedPred(self, hp, item)) return Value.boolVal(true);
+    switch (hp) {
+        .closure1 => |cl| {
+            const strict_arg = cl.strict_arg;
+            var i: usize = 0;
+            while (i < n) : (i += 1) {
+                const item = try self.heap.getListItem(list_id, i);
+                const arg = if (strict_arg) try vm_force.forceValue(self, item) else item;
+                try vm_stack.push(self, arg);
+                const raw = try vm_closures.runIsolatedFrame(self, cl.chunk, cl.closure.chunk_id, 1, cl.closure.upvalues, cl.closure.owner, true);
+                const result = try vm_force.forceValue(self, raw);
+                if (!result.isBool()) return error.TypeError;
+                if (result.asBool()) return Value.boolVal(true);
+            }
+        },
+        else => {
+            var i: usize = 0;
+            while (i < n) : (i += 1) {
+                const item = try self.heap.getListItem(list_id, i);
+                if (try evalHoistedPred(self, hp, item)) return Value.boolVal(true);
+            }
+        },
     }
     return Value.boolVal(false);
 }
@@ -462,22 +643,26 @@ pub fn builtinFilter(self: *VM, pred_arg: Value, list_arg: Value) !Value {
     if (!list.isList()) return error.TypeError;
 
     const list_id = list.asObjectId();
-    const items = try self.heap.getList(list_id);
-    const n = items.len;
+    const n = try self.heap.getListLen(list_id);
     if (n == 0) return list;
+    if (self.heap.isVirtualList(list_id)) {
+        if (try deforestation.tryFilterStream(self, pred, list, n)) |res| return res;
+    }
 
     var out: std.ArrayListUnmanaged(Value) = .empty;
     defer out.deinit(self.allocator);
 
+    const pred_scope = vm_force.rootsBegin(self);
+    defer vm_force.rootsEnd(self, pred_scope);
+    vm_force.rootKeep(self, pred);
+
+    const items = try self.heap.getList(list_id);
     if (comptime prof.enabled) {
         if (listIsMappedOrGen(self, items)) {
             prof_census.ctxInc(&prof_math.fusion.cons_filter_calls, 1);
             prof_census.ctxInc(&prof_math.fusion.cons_filter_items, items.len);
         }
     }
-    const pred_scope = vm_force.rootsBegin(self);
-    defer vm_force.rootsEnd(self, pred_scope);
-    vm_force.rootKeep(self, pred);
     if (!self.solo and self.incremental == null and n >= 16 and
         self.allowDemandFanout() and shared.isParallelizableMapFunc(self, pred))
     {
@@ -514,7 +699,7 @@ pub fn builtinFilter(self: *VM, pred_arg: Value, list_arg: Value) !Value {
             }
         },
         .closure1 => |cl| {
-            const strict_arg = (cl.chunk.strict_params & 1) != 0;
+            const strict_arg = cl.strict_arg;
             var i: usize = 0;
             while (i < n) : (i += 1) {
                 const item = try self.heap.getListItem(list_id, i);
@@ -544,7 +729,21 @@ pub fn builtinMap(self: *VM, fn_arg: Value, list_arg: Value) !Value {
     const list = try vm_force.forceValue(self, list_arg);
     if (!list.isList()) return error.TypeError;
 
-    const items = try self.heap.getList(list.asObjectId());
+    const list_id = list.asObjectId();
+    const len = try self.heap.getListLen(list_id);
+    if (len == 0) return Value.list(try self.heap.addList(&.{}));
+
+    const speculatable = vm_force_speculate.isSpeculatableMapFunc(self, func);
+    const submit_spec = !self.solo and self.incremental == null and speculatable;
+    if (!submit_spec and len <= std.math.maxInt(u32) and
+        (self.heap.isVirtualList(list_id) or
+            len >= heap_mod.list_lazy_min_size or
+            (len >= heap_mod.list_pure_lazy_min_size and deforestation.isPureStreamFunc(self, func))))
+    {
+        return Value.list(try self.heap.addMappedList(list_id, @intCast(len), func));
+    }
+
+    const items = try self.heap.getList(list_id);
     if (comptime prof.enabled) {
         prof_census.ctxInc(&prof_math.fusion.map_calls, 1);
         prof_census.ctxInc(&prof_math.fusion.map_items, items.len);
@@ -556,7 +755,6 @@ pub fn builtinMap(self: *VM, fn_arg: Value, list_arg: Value) !Value {
     const out = try self.allocator.alloc(Value, items.len);
     defer self.allocator.free(out);
 
-    const speculatable = shared.isSpeculatableUserFunc(self, func);
     for (items, out) |item, *mapped| {
         const tid = try self.heap.addApply1Thunk(func, item);
         if (speculatable) _ = self.workers.submitSpeculativeThunk(tid, self.workerId());
@@ -611,32 +809,32 @@ pub fn builtinConcatMap(self: *VM, fn_arg: Value, list_arg: Value) !Value {
         return Value.list(try self.heap.addConcatenatedListValues(mapped_lists));
     }
     vm_force.forceListAccelerate(self, list_id, items);
-    if (func.isNixClosure()) {
-        const closure = try vm_closures.closureRef(self, func);
-        const ch = self.registry.get(closure.chunk_id) orelse return error.InvalidChunk;
-        if (ch.arity == 1) {
-            const strict_arg = (ch.strict_params & 1) != 0;
+    const hf = try hoistFunc1(self, func);
+    switch (hf) {
+        .closure1 => |cl| {
+            const strict_arg = cl.strict_arg;
             var i: usize = 0;
             while (i < n) : (i += 1) {
                 const item = try self.heap.getListItem(list_id, i);
                 const arg = if (strict_arg) try vm_force.forceValue(self, item) else item;
                 try vm_stack.push(self, arg);
-                const raw = try vm_closures.runIsolatedFrame(self, ch, closure.chunk_id, 1, closure.upvalues, closure.owner, true);
+                const raw = try vm_closures.runIsolatedFrame(self, cl.chunk, cl.closure.chunk_id, 1, cl.closure.upvalues, cl.closure.owner, true);
                 const mapped = try vm_force.forceValue(self, raw);
                 if (!mapped.isList()) return error.TypeError;
                 vm_force.rootKeep(self, mapped);
                 mapped_lists[i] = mapped;
             }
-            return Value.list(try self.heap.addConcatenatedListValues(mapped_lists));
-        }
-    }
-    var i: usize = 0;
-    while (i < n) : (i += 1) {
-        const item = try self.heap.getListItem(list_id, i);
-        const mapped = try vm_force.forceValue(self, try vm_closures.callValue(self, func, item));
-        if (!mapped.isList()) return error.TypeError;
-        vm_force.rootKeep(self, mapped);
-        mapped_lists[i] = mapped;
+        },
+        else => {
+            var i: usize = 0;
+            while (i < n) : (i += 1) {
+                const item = try self.heap.getListItem(list_id, i);
+                const mapped = try vm_force.forceValue(self, try evalHoistedFunc1(self, hf, item));
+                if (!mapped.isList()) return error.TypeError;
+                vm_force.rootKeep(self, mapped);
+                mapped_lists[i] = mapped;
+            }
+        },
     }
     return Value.list(try self.heap.addConcatenatedListValues(mapped_lists));
 }
@@ -649,12 +847,11 @@ pub fn builtinGenList(self: *VM, fn_arg: Value, count_arg: Value) !Value {
     if (count_i < 0 or count_i > std.math.maxInt(usize)) return error.TypeError;
 
     const len: usize = @intCast(count_i);
+    if (len == 0) return Value.list(try self.heap.addList(&.{}));
     if (comptime prof.enabled) {
         prof_census.ctxInc(&prof_math.fusion.genlist_calls, 1);
         prof_census.ctxInc(&prof_math.fusion.genlist_items, len);
     }
-    const out = try self.allocator.alloc(Value, len);
-    defer self.allocator.free(out);
 
     // Direct fast paths for zero-capture trivial 1-arg lambdas:
     // - identity `i: i` (`loc_get_ret #0; halt`) -> `[0, 1, ..., len-1]` directly
@@ -669,6 +866,8 @@ pub fn builtinGenList(self: *VM, fn_arg: Value, count_arg: Value) !Value {
                 if (op0 == .loc_get_ret and ch.code.len == 3 and ch.code[1] == 0 and
                     @as(opcode_mod.OpCode, @enumFromInt(ch.code[2])) == .halt)
                 {
+                    const out = try self.allocator.alloc(Value, len);
+                    defer self.allocator.free(out);
                     for (out, 0..) |*value, i| value.* = Value.int(@intCast(i));
                     return Value.list(try self.heap.addList(out));
                 }
@@ -677,6 +876,8 @@ pub fn builtinGenList(self: *VM, fn_arg: Value, count_arg: Value) !Value {
                 {
                     const idx = std.mem.readInt(u16, ch.code[1..3], .little);
                     if (idx < ch.constants.len) {
+                        const out = try self.allocator.alloc(Value, len);
+                        defer self.allocator.free(out);
                         @memset(out, ch.constants[idx]);
                         return Value.list(try self.heap.addList(out));
                     }
@@ -691,6 +892,8 @@ pub fn builtinGenList(self: *VM, fn_arg: Value, count_arg: Value) !Value {
                         .push_false => Value.boolVal(false),
                         else => unreachable,
                     };
+                    const out = try self.allocator.alloc(Value, len);
+                    defer self.allocator.free(out);
                     @memset(out, lit);
                     return Value.list(try self.heap.addList(out));
                 }
@@ -698,9 +901,20 @@ pub fn builtinGenList(self: *VM, fn_arg: Value, count_arg: Value) !Value {
         }
     }
 
+    const speculatable = vm_force_speculate.isSpeculatableMapFunc(self, func);
+    const submit_spec = !self.solo and self.incremental == null and speculatable;
+    if (!submit_spec and len <= std.math.maxInt(u32) and
+        (len >= heap_mod.list_lazy_min_size or
+            (len >= heap_mod.list_pure_lazy_min_size and deforestation.isPureStreamFunc(self, func))))
+    {
+        return Value.list(try self.heap.addGenList(@intCast(len), func));
+    }
+
+    const out = try self.allocator.alloc(Value, len);
+    defer self.allocator.free(out);
+
     // Each element is an inline `.apply1` thunk `(func, index)`. Submit heavy
     // user functions for speculative forcing.
-    const speculatable = shared.isSpeculatableUserFunc(self, func);
     for (out, 0..) |*value, i| {
         // Abandon a speculative genList of a never-demanded result rather
         // than allocate the whole list (see force.specBailRequested).
@@ -881,6 +1095,12 @@ pub fn builtinFoldlStrict(self: *VM, op_arg: Value, nul_arg: Value, list_arg: Va
     if (!list.isList()) return error.TypeError;
 
     const list_id = list.asObjectId();
+    const n = try self.heap.getListLen(list_id);
+    if (n == 0) return acc;
+    if (self.heap.isVirtualList(list_id)) {
+        if (try deforestation.tryFoldlStream(self, op, acc, list, n)) |res| return res;
+    }
+
     const items = try self.heap.getList(list_id);
     if (comptime prof.enabled) {
         if (listIsMappedOrGen(self, items)) {
@@ -889,18 +1109,11 @@ pub fn builtinFoldlStrict(self: *VM, op_arg: Value, nul_arg: Value, list_arg: Va
         }
     }
     vm_force.forceListAccelerate(self, list_id, items);
-    // GC: `acc` becomes a NEW value produced by `op` (not reachable through any
-    // argument) and is held across the next iteration's call/force. Keep `acc`
-    // in a SINGLE overwritten root slot (`acc_scope`) rather than appending
-    // once per iteration — otherwise a long strict fold (e.g. string-churn)
-    // retains every dead intermediate accumulator in `gc_roots.temporary`.
     const op_scope = vm_force.rootsBegin(self);
     defer vm_force.rootsEnd(self, op_scope);
     vm_force.rootKeep(self, op);
     const acc_scope = vm_force.rootsBegin(self);
     defer vm_force.rootsEnd(self, acc_scope);
-    const n = items.len;
-    if (n == 0) return acc;
 
     // Fast path: hoist Nix closure + chunk lookup outside the loop to skip
     // per-iteration PartialApp allocation, closureRef, and registry lookup.

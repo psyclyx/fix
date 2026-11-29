@@ -668,24 +668,26 @@ fn freeObjectRanges(heap: *ObjectHeap, ranges: *RangeBatch, id: ObjectId) void {
             const r = obj.heap_string.bytes;
             if (r.len > 0) ranges.add(si_bytes, .{ .segment = r.segment, .offset = r.offset, .len = r.len });
         },
-        .mapped_attrs => {
-            const mut_obj = heap.objects.getMut(id);
-            switch (mut_obj.mapped_attrs.loadSlotsState(.monotonic)) {
-                .empty => {},
-                .persisted => |r| {
-                    mut_obj.mapped_attrs.slots_raw = 0;
-                    if (r.len > 0) ranges.add(si_attrs, .{ .segment = r.segment, .offset = r.offset, .len = r.len });
-                },
-                .live => |slots| {
-                    mut_obj.mapped_attrs.slots_raw = 0;
-                    if (slots.persisted.len > 0) {
-                        const r = slots.persisted;
-                        ranges.add(si_attrs, .{ .segment = r.segment, .offset = r.offset, .len = r.len });
-                    }
-                    heap.freeMappedSlots(slots);
-                },
-            }
-        },
+        .mapped_attrs => freeSparseSlotRanges(heap, ranges, &heap.objects.getMut(id).mapped_attrs.slots_raw),
+        .mapped_list => freeSparseSlotRanges(heap, ranges, &heap.objects.getMut(id).mapped_list.slots_raw),
+        .gen_list => freeSparseSlotRanges(heap, ranges, &heap.objects.getMut(id).gen_list.slots_raw),
         .merge_attrs, .boxed_int, .heap_string_inline => {},
     }
+}
+
+fn freeSparseSlotRanges(heap: *ObjectHeap, ranges: *RangeBatch, slots_raw: *usize) void {
+    const raw = @atomicLoad(usize, slots_raw, .monotonic);
+    if (raw == 0) return;
+    slots_raw.* = 0;
+    if ((raw & heap_mod.MappedAttrsObject.persisted_slots_tag) != 0) {
+        const r = heap_mod.MappedAttrsObject.unpackSlotsRange(raw);
+        if (r.len > 0) ranges.add(si_attrs, .{ .segment = r.segment, .offset = r.offset, .len = r.len });
+        return;
+    }
+    const slots: *heap_mod.MappedAttrsSlots = @ptrFromInt(raw);
+    if (slots.persisted.len > 0) {
+        const r = slots.persisted;
+        ranges.add(si_attrs, .{ .segment = r.segment, .offset = r.offset, .len = r.len });
+    }
+    heap.freeMappedSlots(slots);
 }
