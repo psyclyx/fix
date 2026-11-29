@@ -66,19 +66,14 @@ pub fn stageCaptureDescriptors(self: *VM, descriptors: []const u8, frame: *const
     const stack_cap: u32 = @intCast(types.vm_stack_capacity);
     if (upvalue_count > @as(usize, stack_cap - self.sp)) return error.StackOverflow;
 
-    var current_upvalues: ?[]const Value = null;
+    const current_upvalues = frame.upvalues;
     var out_index = self.sp;
     var i: usize = 0;
     while (i < descriptors.len) : (i += 3) {
         const capture_index = readU16(descriptors, i + 1);
         const captured = switch (descriptors[i]) {
             0 => self.stack[frame.frame_base + capture_index],
-            1 => value: {
-                if (current_upvalues == null) {
-                    current_upvalues = frame.upvalues orelse return error.MissingClosure;
-                }
-                break :value current_upvalues.?[capture_index];
-            },
+            1 => (current_upvalues orelse return error.MissingClosure)[capture_index],
             else => return error.InvalidBytecode,
         };
         self.stack[out_index] = captured;
@@ -92,19 +87,14 @@ pub fn stageCaptureDescriptors(self: *VM, descriptors: []const u8, frame: *const
 pub fn fillCaptureValues(self: *VM, descriptors: []const u8, frame: *const Frame, out: []Value) !void {
     std.debug.assert(out.len == descriptors.len / 3);
 
-    var current_upvalues: ?[]const Value = null;
+    const current_upvalues = frame.upvalues;
     var out_index: usize = 0;
     var i: usize = 0;
     while (i < descriptors.len) : (i += 3) {
         const capture_index = readU16(descriptors, i + 1);
         out[out_index] = switch (descriptors[i]) {
             0 => self.stack[frame.frame_base + capture_index],
-            1 => value: {
-                if (current_upvalues == null) {
-                    current_upvalues = frame.upvalues orelse return error.MissingClosure;
-                }
-                break :value current_upvalues.?[capture_index];
-            },
+            1 => (current_upvalues orelse return error.MissingClosure)[capture_index],
             else => return error.InvalidBytecode,
         };
         out_index += 1;
@@ -112,6 +102,13 @@ pub fn fillCaptureValues(self: *VM, descriptors: []const u8, frame: *const Frame
 }
 
 pub fn makeClosureFromCaptures(self: *VM, chunk_id: ChunkId, descriptors: []const u8, frame: *const Frame) !void {
+    if (descriptors.len == 0) return stack.push(self, Value.function(chunk_id));
+    if (self.incremental == null) {
+        const pending = try self.heap.beginClosure(chunk_id, descriptors.len / 3);
+        errdefer self.heap.rollbackClosure(pending);
+        try fillCaptureValues(self, descriptors, frame, self.heap.pendingClosureUpvalues(pending));
+        return stack.push(self, Value.closure(self.heap.commitClosure(pending)));
+    }
     const upvalue_count = try stageCaptureDescriptors(self, descriptors, frame);
     try makeClosure(self, chunk_id, upvalue_count);
 }
@@ -138,34 +135,22 @@ pub fn makeBytecodeThunkFromCaptures(self: *VM, chunk_id: ChunkId, descriptors: 
     // the one arm that needs its code (`closure_cap`).
     const slot = self.registry.slot(chunk_id) orelse return error.InvalidChunk;
 
-    // Trivial-body short-circuit: if the chunk's whole body is
-    // `up_get_ret upvalue[N]; halt` or `push_const_ret #idx; halt`,
-    // we already know what forcing the thunk will produce — the
-    // captured value, or the constant. Push it directly instead of
-    // allocating a thunk, populating its upvalues, and (later)
-    // running a tiny chunk through the dispatcher. This saves a heap
-    // allocation, demand mark, frame push/pop, and several dispatches.
-    switch (slot.trivial) {
-        .identity_upvalue => |idx| {
-            return shortCircuitIdentityUpvalue(self, descriptors, frame, idx);
-        },
-        .closure_zero => |cl_id| {
-            return makeClosure(self, cl_id, 0);
-        },
-        .closure_captures => |info| {
-            const inner = slot.ptr.code[info.inner_descriptors_offset..][0..info.inner_descriptors_len];
-            return shortCircuitClosureCaptures(self, info.closure_chunk_id, inner, descriptors, frame);
-        },
-        .builtins => {
-            return stack.push(self, self.builtins);
-        },
-        .literal => |val| {
-            return stack.push(self, val);
-        },
-        .attr_access => |aa| {
-            return shortCircuitAttrAccess(self, descriptors, frame, aa, chunk_id);
-        },
-        .none => {},
+    // Trivial-body short-circuit: fast single-byte tag check skips the payload
+    // load and 7-way jump table on the common `.none` path.
+    if (slot.trivial_tag != .none) {
+        return switch (slot.trivial_tag) {
+            .identity_upvalue => shortCircuitIdentityUpvalue(self, descriptors, frame, slot.trivial_payload.identity_upvalue),
+            .closure_zero => makeClosure(self, slot.trivial_payload.closure_zero, 0),
+            .closure_captures => blk: {
+                const info = slot.trivial_payload.closure_captures;
+                const inner = slot.ptr.code[info.inner_descriptors_offset..][0..info.inner_descriptors_len];
+                break :blk shortCircuitClosureCaptures(self, info.closure_chunk_id, inner, descriptors, frame);
+            },
+            .builtins => stack.push(self, self.builtins),
+            .literal => stack.push(self, slot.trivial_payload.literal),
+            .attr_access => shortCircuitAttrAccess(self, descriptors, frame, slot.trivial_payload.attr_access, chunk_id),
+            .none => unreachable,
+        };
     }
 
     const id = try captureBytecodeThunk(self, chunk_id, descriptors, frame);
@@ -207,7 +192,7 @@ pub fn calleeForcesArg(self: *VM, callee: Value) bool {
     // Forwarding `x: f x`: forces x iff the captured `f` (an upvalue we
     // hold here) forces its own argument. One level — enough to catch
     // wrappers around directly-strict functions.
-    if (slot.strict_via_upvalue) |idx| {
+    if (slot.strictViaUpvalue()) |idx| {
         if (idx < cl.upvalues.len) {
             const f = cl.upvalues[idx];
             if (f.isNixClosure()) {
@@ -320,10 +305,32 @@ inline fn shortCircuitClosureCaptures(
     frame: *const Frame,
 ) !void {
     const k = inner_descriptors.len / 3;
+    if (k == 0) return stack.push(self, Value.function(cl_chunk_id));
+    const current_upvalues = frame.upvalues;
+    if (self.incremental == null) {
+        const pending = try self.heap.beginClosure(cl_chunk_id, k);
+        errdefer self.heap.rollbackClosure(pending);
+        const out = self.heap.pendingClosureUpvalues(pending);
+        var out_idx: usize = 0;
+        var i: usize = 0;
+        while (i < inner_descriptors.len) : (i += 3) {
+            const inner_idx = readU16(inner_descriptors, i + 1);
+            const outer_off: usize = @as(usize, inner_idx) * 3;
+            if (outer_off + 3 > outer_descriptors.len) return error.InvalidBytecode;
+            const outer_kind = outer_descriptors[outer_off];
+            const outer_idx = readU16(outer_descriptors, outer_off + 1);
+            out[out_idx] = switch (outer_kind) {
+                0 => self.stack[frame.frame_base + outer_idx],
+                1 => (current_upvalues orelse return error.MissingClosure)[outer_idx],
+                else => return error.InvalidBytecode,
+            };
+            out_idx += 1;
+        }
+        return stack.push(self, Value.closure(self.heap.commitClosure(pending)));
+    }
     const stack_cap: u32 = @intCast(types.vm_stack_capacity);
     if (k > @as(usize, stack_cap - self.sp)) return error.StackOverflow;
 
-    var current_upvalues: ?[]const Value = null;
     var out_index = self.sp;
     var i: usize = 0;
     while (i < inner_descriptors.len) : (i += 3) {
@@ -337,12 +344,7 @@ inline fn shortCircuitClosureCaptures(
         const outer_idx = readU16(outer_descriptors, outer_off + 1);
         const value: Value = switch (outer_kind) {
             0 => self.stack[frame.frame_base + outer_idx],
-            1 => blk: {
-                if (current_upvalues == null) {
-                    current_upvalues = frame.upvalues orelse return error.MissingClosure;
-                }
-                break :blk current_upvalues.?[outer_idx];
-            },
+            1 => (current_upvalues orelse return error.MissingClosure)[outer_idx],
             else => return error.InvalidBytecode,
         };
         self.stack[out_index] = value;

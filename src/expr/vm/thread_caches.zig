@@ -9,8 +9,8 @@ const std = @import("std");
 const types = @import("runtime").types;
 const Value = @import("runtime").value.Value;
 
-pub const memo_size: usize = 1 << 13; // 8192 × 32B = 256 KiB
-pub const attr_cache_size: usize = 8192; // 8192 × 16B = 128 KiB
+pub const memo_size: usize = 1 << 11; // 2048 × 32B = 64 KiB
+pub const attr_cache_size: usize = 4096; // 4096 × 16B = 64 KiB
 
 /// 32-byte thunk-memo slot (2 per 64-byte cache line, zero splits).
 /// `count_plus1 == 0` is the empty sentinel (1..3 = 0..2 upvalues).

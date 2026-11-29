@@ -83,13 +83,36 @@ pub const ChunkRegistry = struct {
 
     /// Dense per-chunk slot: the Chunk pointer plus scheduling metadata used
     /// without dereferencing the chunk. Code and constant consumers use `ptr`.
+    pub const TrivialTag = std.meta.Tag(TrivialBody);
+
+    pub const TrivialPayload = extern union {
+        none: u64,
+        identity_upvalue: u16,
+        closure_zero: ChunkId,
+        closure_captures: model.ClosureCaptures,
+        literal: Value,
+        attr_access: model.AttrAccessShape,
+
+        comptime {
+            std.debug.assert(@sizeOf(TrivialPayload) == 8);
+        }
+    };
+
+    pub const no_strict_via_upvalue: u16 = std.math.maxInt(u16);
+
+    /// Packed 32-byte metadata slot (exact half cache line, zero splits).
     pub const ChunkSlot = struct {
         ptr: *Chunk,
+        trivial_payload: TrivialPayload = .{ .none = 0 },
         /// Qualified-name node in `name_tree` (0 = anonymous). Always populated
         /// (not gated), cheap, thread-safe — this is what traces/errors/disasm
         /// read for a chunk's `pkgs.hello`-style name.
         name: name_tree_mod.NameId = name_tree_mod.root_name_id,
-        trivial: TrivialBody,
+        /// `no_strict_via_upvalue` when absent; otherwise the forwarding upvalue index.
+        strict_via_upvalue_raw: u16 = no_strict_via_upvalue,
+        /// Runtime-only adaptive demand feedback state (`FIX_ADAPTIVE_SPEC`).
+        spec_adaptive: std.atomic.Value(u16) = .init(0),
+        trivial_tag: TrivialTag = .none,
         body_is_substantial: bool,
         /// Untrusted-band bit (see `SchedulingHints.spec_band_small`):
         /// speculative tasks rooted at this chunk run under the hard
@@ -100,21 +123,41 @@ pub const ChunkRegistry = struct {
         /// owned by `ChunkRegistry.owned_arenas` (batch-loaded cached units),
         /// so teardown skips per-chunk frees and frees the unit arena wholesale.
         arena_owned: bool = false,
-        strict_via_upvalue: ?u16,
         /// Novelty gate (`FIX_SPEC_NOVEL`): set by the FIRST creation-time
         /// speculative submission of any thunk of this chunk (see
-        /// `markSpecSubmitted`). A never-before-submitted chunk is a new
-        /// code region — a potential subsystem/chain root worth running
-        /// ahead of the repeat-instance churn; later instances of the same
-        /// chunk are the bulk speculation stream.
+        /// `markSpecSubmitted`).
         spec_submitted: std.atomic.Value(u8) = .init(0),
-        /// Runtime-only adaptive demand feedback state (`FIX_ADAPTIVE_SPEC`).
-        /// Packed `AdaptiveSpecState` in existing trailing padding so
-        /// `ChunkSlot` remains 40 bytes.
-        spec_adaptive: std.atomic.Value(u16) = .init(0),
 
         comptime {
-            std.debug.assert(@sizeOf(ChunkSlot) == 40);
+            std.debug.assert(@sizeOf(ChunkSlot) == 32);
+        }
+
+        pub inline fn fromChunk(ptr: *Chunk, name: name_tree_mod.NameId, arena_owned: bool) ChunkSlot {
+            const sched = ptr.scheduling;
+            var payload: TrivialPayload = .{ .none = 0 };
+            switch (sched.trivial) {
+                .none, .builtins => {},
+                .identity_upvalue => |idx| payload = .{ .identity_upvalue = idx },
+                .closure_zero => |cid| payload = .{ .closure_zero = cid },
+                .closure_captures => |cc| payload = .{ .closure_captures = cc },
+                .literal => |v| payload = .{ .literal = v },
+                .attr_access => |aa| payload = .{ .attr_access = aa },
+            }
+            return .{
+                .ptr = ptr,
+                .trivial_payload = payload,
+                .name = name,
+                .strict_via_upvalue_raw = sched.strict_via_upvalue orelse no_strict_via_upvalue,
+                .trivial_tag = std.meta.activeTag(sched.trivial),
+                .body_is_substantial = sched.body_is_substantial,
+                .spec_band_small = sched.spec_band_small,
+                .strict_param = sched.strict_param,
+                .arena_owned = arena_owned,
+            };
+        }
+
+        pub inline fn strictViaUpvalue(self: *const ChunkSlot) ?u16 {
+            return if (self.strict_via_upvalue_raw == no_strict_via_upvalue) null else self.strict_via_upvalue_raw;
         }
     };
 
@@ -1111,15 +1154,7 @@ pub const ChunkRegistry = struct {
         const pair = mutable.allocator.create(ImageChunkPair) catch @panic("image chunk materialize OOM");
         const rec = &self.image_records[id];
         pair.chunk = decodeRecord(rec, self.image_blob) catch @panic("corrupt image chunk record");
-        pair.slot = .{
-            .ptr = &pair.chunk,
-            .name = rec.name,
-            .trivial = pair.chunk.scheduling.trivial,
-            .body_is_substantial = pair.chunk.scheduling.body_is_substantial,
-            .spec_band_small = pair.chunk.scheduling.spec_band_small,
-            .strict_param = pair.chunk.scheduling.strict_param,
-            .strict_via_upvalue = pair.chunk.scheduling.strict_via_upvalue,
-        };
+        pair.slot = ChunkSlot.fromChunk(&pair.chunk, rec.name, false);
         if (mutable.image_slots[id].cmpxchgStrong(null, &pair.slot, .acq_rel, .acquire)) |existing| {
             mutable.allocator.destroy(pair);
             return existing.?;
@@ -1194,15 +1229,7 @@ pub const ChunkRegistry = struct {
         // Initialize the complete slot before the registry count exposes it.
         // `chunks.append` and `chunks.appendDenseInitialized` serialize on the
         // store's own writer mutex; in solo mode the append omits the lock.
-        const new_slot: ChunkSlot = .{
-            .ptr = stored,
-            .name = name,
-            .trivial = stored.scheduling.trivial,
-            .body_is_substantial = stored.scheduling.body_is_substantial,
-            .spec_band_small = stored.scheduling.spec_band_small,
-            .strict_param = stored.scheduling.strict_param,
-            .strict_via_upvalue = stored.scheduling.strict_via_upvalue,
-        };
+        const new_slot = ChunkSlot.fromChunk(stored, name, false);
         const local_id = if (self.solo)
             try self.chunks.appendSerial(self.allocator, new_slot)
         else
@@ -1230,15 +1257,7 @@ pub const ChunkRegistry = struct {
             try self.prepare(self.prepare_context, self.ids);
             for (self.chunks, self.names, self.stored, 0..) |chunk, name, ptr, i| {
                 ptr.* = chunk;
-                self.store.getMut(first_id + @as(u32, @intCast(i))).* = .{
-                    .ptr = ptr,
-                    .name = name,
-                    .trivial = chunk.scheduling.trivial,
-                    .body_is_substantial = chunk.scheduling.body_is_substantial,
-                    .spec_band_small = chunk.scheduling.spec_band_small,
-                    .strict_param = chunk.scheduling.strict_param,
-                    .strict_via_upvalue = chunk.scheduling.strict_via_upvalue,
-                };
+                self.store.getMut(first_id + @as(u32, @intCast(i))).* = ChunkSlot.fromChunk(ptr, name, false);
             }
         }
     };
@@ -1316,16 +1335,7 @@ pub const ChunkRegistry = struct {
                 const take = @min(len - done, seg_cap - loc.offset);
                 const dst = self.registry.chunks.sliceMut(.{ .segment = loc.segment, .offset = loc.offset, .len = take });
                 for (dst, self.chunks[done .. done + take], self.names[done .. done + take]) |*slot_out, *chunk, name| {
-                    slot_out.* = .{
-                        .ptr = chunk,
-                        .name = name,
-                        .trivial = chunk.scheduling.trivial,
-                        .body_is_substantial = chunk.scheduling.body_is_substantial,
-                        .spec_band_small = chunk.scheduling.spec_band_small,
-                        .strict_param = chunk.scheduling.strict_param,
-                        .arena_owned = true,
-                        .strict_via_upvalue = chunk.scheduling.strict_via_upvalue,
-                    };
+                    slot_out.* = ChunkSlot.fromChunk(chunk, name, true);
                 }
                 done += take;
             }
@@ -1393,16 +1403,7 @@ pub const ChunkRegistry = struct {
                 const take = @min(len - done, seg_cap - loc.offset);
                 const dst = self.registry.chunks.sliceMut(.{ .segment = loc.segment, .offset = loc.offset, .len = take });
                 for (dst, self.chunks[done .. done + take], self.names[done .. done + take]) |*slot_out, *chunk, name| {
-                    slot_out.* = .{
-                        .ptr = chunk,
-                        .name = name,
-                        .trivial = chunk.scheduling.trivial,
-                        .body_is_substantial = chunk.scheduling.body_is_substantial,
-                        .spec_band_small = chunk.scheduling.spec_band_small,
-                        .strict_param = chunk.scheduling.strict_param,
-                        .arena_owned = true,
-                        .strict_via_upvalue = chunk.scheduling.strict_via_upvalue,
-                    };
+                    slot_out.* = ChunkSlot.fromChunk(chunk, name, true);
                 }
                 done += take;
             }

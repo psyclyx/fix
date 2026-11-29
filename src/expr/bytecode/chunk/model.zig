@@ -203,12 +203,17 @@ pub const TrivialBody = union(enum) {
     attr_access: AttrAccessShape,
 };
 
-pub const AttrAccessShape = struct {
-    upvalue_index: u16,
+pub const AttrAccessShape = extern struct {
     name: types.InternId,
+    upvalue_index: u16,
+    _pad: u16 = 0,
+
+    comptime {
+        std.debug.assert(@sizeOf(AttrAccessShape) == 8);
+    }
 };
 
-pub const ClosureCaptures = struct {
+pub const ClosureCaptures = extern struct {
     closure_chunk_id: ChunkId,
     /// Slice into the *enclosing* chunk's `code` buffer where the
     /// inner descriptors live. Stored as (offset, len) since the
@@ -217,6 +222,10 @@ pub const ClosureCaptures = struct {
     /// `ch.code[offset..offset+len]`.
     inner_descriptors_offset: u16,
     inner_descriptors_len: u16,
+
+    comptime {
+        std.debug.assert(@sizeOf(ClosureCaptures) == 8);
+    }
 };
 
 /// All compile-time hints the scheduler uses when deciding whether to

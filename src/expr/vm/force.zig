@@ -55,7 +55,7 @@ pub const thunkLabel = force_label.thunkLabel;
 /// Bounded spin a demanded fiber does on a `.busy` (helper-owned) thunk
 /// before enrolling as a waiter and suspending. Short waits avoid a context
 /// switch; longer waits yield the worker. See the `.busy` arm.
-const busy_spin_before_enroll: u32 = 128;
+const busy_spin_before_enroll: u32 = 24;
 
 /// Map a thunk body to a `prof_path` key: the body's `ChunkId` (≈ a Nix
 /// source location) for bytecode/closure thunks, a per-builtin key for

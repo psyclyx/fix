@@ -441,11 +441,9 @@ const testing = std.testing;
 fn makeTestSlot(substantial: bool, band_small: bool) ChunkSlot {
     return .{
         .ptr = undefined,
-        .trivial = .none,
         .body_is_substantial = substantial,
         .spec_band_small = band_small,
         .strict_param = false,
-        .strict_via_upvalue = null,
     };
 }
 

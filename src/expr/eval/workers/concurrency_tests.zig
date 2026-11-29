@@ -351,11 +351,9 @@ test "concurrency: adaptive ChunkSlot transitions and spec_probes are race-free 
         const substantial = (i & 1) == 0;
         slot.* = .{
             .ptr = undefined,
-            .trivial = .none,
             .body_is_substantial = substantial,
             .spec_band_small = !substantial,
             .strict_param = false,
-            .strict_via_upvalue = null,
         };
     }
 

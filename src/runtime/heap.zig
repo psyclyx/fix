@@ -284,6 +284,12 @@ pub const PendingBytecodeThunk = struct {
     range: ValueRange,
 };
 
+pub const PendingClosure = struct {
+    chunk_id: ChunkId,
+    object: PendingObjectSlot,
+    range: ValueRange,
+};
+
 /// An object id reserved but not yet published. Construction APIs keep this
 /// token across their fallible side-store work, then either commit a fully
 /// initialized object or abort the reservation. The source bit lets abort
@@ -3966,6 +3972,26 @@ pub const ObjectHeap = struct {
         errdefer self.abortObjectSlot(pending);
         const range = try self.appendValues(upvalues);
         return self.noteNamed(self.commitObjectSlot(pending, Object.initClosure(chunk_id, range)), name, sig);
+    }
+
+    pub fn beginClosure(self: *ObjectHeap, chunk_id: ChunkId, upvalue_count: usize) !PendingClosure {
+        const object = try self.beginObjectSlot();
+        errdefer self.abortObjectSlot(object);
+        const range = try self.reserveValuesLocal(@intCast(upvalue_count));
+        return .{ .chunk_id = chunk_id, .object = object, .range = range };
+    }
+
+    pub inline fn pendingClosureUpvalues(self: *ObjectHeap, pending: PendingClosure) []Value {
+        return self.values.sliceMut(pending.range);
+    }
+
+    pub inline fn commitClosure(self: *ObjectHeap, pending: PendingClosure) ObjectId {
+        return self.commitObjectSlot(pending.object, Object.initClosure(pending.chunk_id, pending.range));
+    }
+
+    pub fn rollbackClosure(self: *ObjectHeap, pending: PendingClosure) void {
+        self.releaseValues(pending.range);
+        self.abortObjectSlot(pending.object);
     }
 
     pub inline fn addBuiltinClosure(self: *ObjectHeap, builtin_id: u16, args: []const Value) !ObjectId {
