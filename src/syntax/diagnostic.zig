@@ -42,32 +42,57 @@ pub const LineIndex = struct {
     pub const empty: LineIndex = .{};
 
     pub fn init(allocator: std.mem.Allocator, source: []const u8) !LineIndex {
+        // Estimate ~24 bytes/line up front to avoid a separate counting pass
+        // over multi-megabyte sources; SIMD scan handles LF-only files in one
+        // pass and falls back cleanly only if a `\r` is encountered.
         var line_starts = try std.ArrayListUnmanaged(u32).initCapacity(
             allocator,
-            std.mem.count(u8, source, "\n") + 1,
+            @max(@as(usize, 16), source.len / 24 + 2),
         );
         errdefer line_starts.deinit(allocator);
 
         line_starts.appendAssumeCapacity(0);
-        if (std.mem.indexOfScalar(u8, source, '\r') == null) {
-            // Fast path (the common case): LF-only. indexOfScalarPos is
-            // SIMD-accelerated; a byte-at-a-time loop over every imported file's
-            // source was a measurable compile-time cost.
-            var pos: usize = 0;
-            while (std.mem.indexOfScalarPos(u8, source, pos, '\n')) |i| {
-                line_starts.appendAssumeCapacity(@intCast(i + 1));
-                pos = i + 1;
+        const Vec = @Vector(32, u8);
+        const lf_vec: Vec = @splat('\n');
+        const cr_vec: Vec = @splat('\r');
+        var pos: usize = 0;
+        var found_cr = false;
+        while (pos + 32 <= source.len) : (pos += 32) {
+            const chunk: Vec = source[pos..][0..32].*;
+            const cr_bits: u32 = @bitCast(chunk == cr_vec);
+            if (cr_bits != 0) {
+                found_cr = true;
+                break;
             }
-        } else {
-            // CR-aware slow path: a lone `\r` (Mac) and `\r\n` both terminate a
-            // line, so positions in CR/CRLF files match Nix. Capacity above only
-            // counted `\n`, so append (may grow) instead of assuming capacity.
-            var i: usize = 0;
-            while (i < source.len) : (i += 1) {
-                switch (source[i]) {
-                    '\n' => try line_starts.append(allocator, @intCast(i + 1)),
-                    '\r' => if (i + 1 >= source.len or source[i + 1] != '\n') {
-                        try line_starts.append(allocator, @intCast(i + 1));
+            var lf_bits: u32 = @bitCast(chunk == lf_vec);
+            if (lf_bits != 0) {
+                if (line_starts.capacity - line_starts.items.len < @popCount(lf_bits)) {
+                    try line_starts.ensureUnusedCapacity(allocator, @max(@as(usize, 64), line_starts.items.len));
+                }
+                while (lf_bits != 0) {
+                    const bit = @ctz(lf_bits);
+                    line_starts.appendAssumeCapacity(@intCast(pos + bit + 1));
+                    lf_bits &= lf_bits - 1;
+                }
+            }
+        }
+        if (!found_cr) {
+            while (pos < source.len) : (pos += 1) {
+                const c = source[pos];
+                if (c == '\r') {
+                    found_cr = true;
+                    break;
+                }
+                if (c == '\n') try line_starts.append(allocator, @intCast(pos + 1));
+            }
+        }
+        if (found_cr) {
+            // CR-aware tail from `pos`: lone `\r` and `\r\n` both end a line.
+            while (pos < source.len) : (pos += 1) {
+                switch (source[pos]) {
+                    '\n' => try line_starts.append(allocator, @intCast(pos + 1)),
+                    '\r' => if (pos + 1 >= source.len or source[pos + 1] != '\n') {
+                        try line_starts.append(allocator, @intCast(pos + 1));
                     },
                     else => {},
                 }

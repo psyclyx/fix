@@ -236,13 +236,30 @@ pub const Table = struct {
     /// all force-time compiles of bodies from the same file.
     pub fn lineIndexFor(self: *Table, source: []const u8) !*diagnostic.LineIndex {
         const key = @intFromPtr(source.ptr);
-        self.line_index_mu.lock();
-        defer self.line_index_mu.unlock();
-        if (self.line_indexes.get(key)) |idx| return idx;
+        {
+            self.line_index_mu.lock();
+            defer self.line_index_mu.unlock();
+            if (self.line_indexes.get(key)) |idx| return idx;
+        }
+        // Build outside the spinlock so multi-megabyte source files (e.g.
+        // hackage-packages.nix) never stall peer workers compiling other files.
         const idx = try self.allocator.create(diagnostic.LineIndex);
         errdefer self.allocator.destroy(idx);
         idx.* = try diagnostic.LineIndex.init(self.allocator, source);
-        try self.line_indexes.put(self.allocator, key, idx);
+        errdefer idx.deinit(self.allocator);
+
+        self.line_index_mu.lock();
+        if (self.line_indexes.get(key)) |existing| {
+            self.line_index_mu.unlock();
+            idx.deinit(self.allocator);
+            self.allocator.destroy(idx);
+            return existing;
+        }
+        self.line_indexes.put(self.allocator, key, idx) catch |err| {
+            self.line_index_mu.unlock();
+            return err;
+        };
+        self.line_index_mu.unlock();
         return idx;
     }
 

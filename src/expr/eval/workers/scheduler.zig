@@ -315,6 +315,16 @@ pub const Scheduler = struct {
     /// the slice allocation — a trailing `_pad` alone left the array
     /// 8-aligned, so slot boundaries could straddle line pairs and
     /// adjacent workers still shared a line.
+    /// Pull-based source of cached-run import manifest paths. Tier-1 helpers
+    /// drain this after urgent demand queues and before speculative thunks,
+    /// avoiding the fragile spec-ring drip that dropped tokens under urgent
+    /// fan-out backpressure (`pending_tasks >= cap`).
+    pub const ManifestSource = struct {
+        context: *anyopaque,
+        next: *const fn (context: *anyopaque) ?types.InternId,
+        remaining: *const std.atomic.Value(u32),
+    };
+
     pub const Counters = struct {
         spec_ok: u64 align(std.atomic.cache_line) = 0,
         spec_rej: u64 = 0,
@@ -567,6 +577,8 @@ pub const Scheduler = struct {
     /// Policy resolved once before workers start. Runtime queue and barrier
     /// state remains in dedicated fields below.
     config: Config = .{},
+    /// Installed before `start()`; immutable while helpers run.
+    manifest_source: ?ManifestSource = null,
     /// Lazily allocated `[spec_probe_count]std.atomic.Value(u64)` table mapping
     /// probation-resolved `thunk_id -> chunk_id` when `config.spec_adaptive` is
     /// enabled. Null (zero memory) when disabled.
@@ -1309,6 +1321,41 @@ pub const Scheduler = struct {
         self.maybeSpawnHelpers(self.worker_count, want, true);
     }
 
+    inline fn manifestRemaining(self: *const Scheduler, comptime order: std.builtin.AtomicOrder) u32 {
+        if (self.config.disable_speculation or self.controls.debug_serial.load(.acquire) or self.controls.no_fanout.load(.acquire))
+            return 0;
+        const src = self.manifest_source orelse return 0;
+        return src.remaining.load(order);
+    }
+
+    inline fn manifestTakable(self: *const Scheduler, worker_id: u8, comptime order: std.builtin.AtomicOrder) bool {
+        if (worker_id == 0 or worker_id > self.config.spec_helper_cap) return false;
+        return self.manifestRemaining(order) != 0;
+    }
+
+    pub fn setManifestSource(self: *Scheduler, source: ManifestSource) void {
+        std.debug.assert(!self.isStarted());
+        self.manifest_source = source;
+    }
+
+    /// Wake or ramp Tier-1 helpers after the chunk-cache import manifest is
+    /// populated. Caller must have published `manifest_source.remaining` with
+    /// `.seq_cst` beforehand so parked helpers cannot miss the notification.
+    pub fn notifyManifestAvailable(self: *Scheduler, count: u32) void {
+        if (count == 0 or self.worker_count <= 1) return;
+        if (self.config.disable_speculation or self.controls.debug_serial.load(.acquire) or self.controls.no_fanout.load(.acquire)) return;
+        if (!self.ensureStartedForSubmit()) return;
+        const tier1 = self.tier1Cap();
+        if (tier1 <= 1) return;
+        const wake_n = @min(count, @as(u32, tier1 - 1));
+        _ = self.nudgeParkedHelpers(tier1, wake_n);
+        const active = self.controls.active_workers.load(.monotonic);
+        if (active < tier1) {
+            const want: u8 = @intCast(@min(@as(u32, tier1 - active), @min(count, @as(u32, 2))));
+            self.maybeSpawnHelpers(tier1, want, false);
+        }
+    }
+
     /// Tier-1 helper-cascade ramp: while `active < tier1Cap`, a helper that
     /// just stole a task checks whether unclaimed backlog still remains with
     /// zero idle eligible helpers and binary-doubles up to `tier1Cap` off
@@ -1322,7 +1369,7 @@ pub const Scheduler = struct {
         const remaining: u32 = if (allow_wide)
             self.urgent_pending.v.load(.monotonic)
         else
-            self.pending_tasks.v.load(.monotonic);
+            self.pending_tasks.v.load(.monotonic) +| self.manifestRemaining(.monotonic);
         const threshold: u32 = if (allow_wide) 1 else @as(u32, active) * 2;
         if (remaining < threshold) return;
         const eligible = eligibleHelperMask(tier1);
@@ -1506,6 +1553,12 @@ pub const Scheduler = struct {
                 if (lane) |l| l.* = .urgent;
                 break :blk t;
             }
+            // Prefer peer urgent work and known-demanded manifest imports
+            // before popping own speculative thunks.
+            if (self.manifestTakable(worker_id, .monotonic)) {
+                scanEnd("pop_own", t0, false);
+                return null;
+            }
             // Lane masks also spare the OWN-pop mutex locks: the novel
             // ring is empty for almost the entire eval (and permanently at
             // w>16, where the lane is gated off), and stealers hammering
@@ -1578,6 +1631,19 @@ pub const Scheduler = struct {
             }
             scanEnd("urgent_steal", t0, false);
         }
+        // Known-demanded import manifest entries from the chunk cache run
+        // right after urgent fan-out and ahead of speculative thunks, so
+        // warm-cache decodes never starve behind speculative bursts.
+        if (self.manifestTakable(worker_id, .monotonic)) {
+            if (self.manifest_source) |src| {
+                if (src.next(src.context)) |path_id| {
+                    if (lane) |l| l.* = .spec;
+                    self.clearWideSaturation();
+                    self.maybeCascadeAfterSteal(worker_id, false);
+                    return .{ .import_prefetch = path_id };
+                }
+            }
+        }
         // Novel lane before the bulk backlog; always newest-first. Restricted
         // to the speculative crew (`worker_id <= spec_helper_cap`) so wide
         // Tier-2 demand workers stay strictly out of speculative work.
@@ -1616,13 +1682,13 @@ pub const Scheduler = struct {
     /// demand-originated urgent work.
     pub inline fn takableWork(self: *const Scheduler, worker_id: u8) bool {
         if (worker_id <= self.config.spec_helper_cap)
-            return self.pending_tasks.v.load(.monotonic) > 0;
+            return self.pending_tasks.v.load(.monotonic) > 0 or self.manifestTakable(worker_id, .monotonic);
         return taskQueueHasItems(&self.resources.urgent_queues[0]);
     }
 
     inline fn takableWorkSeqCst(self: *const Scheduler, worker_id: u8) bool {
         if (worker_id <= self.config.spec_helper_cap)
-            return self.pending_tasks.v.load(.seq_cst) > 0;
+            return self.pending_tasks.v.load(.seq_cst) > 0 or self.manifestTakable(worker_id, .seq_cst);
         const q = &self.resources.urgent_queues[0];
         const t = q.top.v.load(.seq_cst);
         const b = q.bottom.v.load(.seq_cst);

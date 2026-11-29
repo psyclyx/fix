@@ -218,33 +218,16 @@ fn appendWithSnapshot(self: *Compiler, out: *std.ArrayListUnmanaged(Capture)) !b
     return true;
 }
 
-/// A value body is deferrable iff it is NOT an immediate/trivial shape —
-/// i.e. iff it would otherwise go through the ordinary thunk compiler. Deferring
-/// exactly replaces that thunk, so output stays byte-identical. (The
-/// immediate set mirrors `access.compileImmediateContainerValue`.)
-///
-/// `.elided` bodies (never parsed) intentionally land in the `else => true`
-/// branch: the parser's elision shape gate (`scanElidableBody`) already
-/// excluded every immediate shape at token level, so an elided body is
-/// deferral-shaped by construction.
-fn isDeferrableBody(node: *const Node) bool {
-    return switch (ast.unwrapParens(node).tag) {
-        .integer, .float_val, .string, .path, .search_path, .identifier, .list, .attr_set, .lambda, .lambda_attrs => false,
-        else => true,
-    };
-}
-
-/// Source-span size of a body, the compile-cost proxy for the gate.
-fn bodySpanBytes(node: *const Node) usize {
-    return if (node.span) |s| s.len else 0;
-}
-
-/// A single clean leaf qualifies for deferral if its body is a
-/// substantial, expensive-to-compile shape.
+/// A single clean leaf qualifies for deferral if the parser elided its body.
+/// Clauses before the parser's elision gate (`0..min_entries-1`) were already
+/// parsed into AST nodes and compile eagerly so every deferred entry carries a
+/// parser-verified `.elided` span (required for compile-cache serialization
+/// and incremental heap image persistence). The parser's elision shape gate
+/// (`scanElidableBody`) already excluded immediate shapes and short bodies.
 fn leafDeferrable(leaf: AttrEntryView) bool {
     if (leaf.path.len != 1 or leaf.inherit_outer) return false;
-    if (!isDeferrableBody(leaf.expr)) return false;
-    return bodySpanBytes(leaf.expr) >= deferred_table.min_body_bytes;
+    if (leaf.expr.tag != .elided) return false;
+    return leaf.expr.data.atom.len >= deferred_table.min_body_bytes;
 }
 
 /// Does this set contain at least one deferrable leaf? Used to avoid

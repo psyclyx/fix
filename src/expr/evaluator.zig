@@ -498,11 +498,13 @@ const PrefetchState = struct {
     seen: std.AutoHashMapUnmanaged(types.InternId, void) = .empty,
     mu: SpinMutex = .{},
     budget: u32 = 0,
-    /// Interned paths from the chunk-cache import manifest, drained one per
-    /// completed import-prefetch task (`manifestNext`); `manifest_cursor`
-    /// marks the next entry to hand out.
+    /// Interned paths from the chunk-cache import manifest, drained by Tier-1
+    /// helpers via `Scheduler.ManifestSource` (`manifestNext`); `manifest_cursor`
+    /// marks the next entry to hand out and `manifest_remaining` mirrors the
+    /// remaining budget-bounded count for lock-free scheduler checks.
     manifest: std.ArrayListUnmanaged(types.InternId) = .empty,
     manifest_cursor: usize = 0,
+    manifest_remaining: std.atomic.Value(u32) = .init(0),
     /// True once `maybePreloadImportManifest` populated `manifest` from disk.
     /// Warm runs already have the previous run's import list and skip
     /// speculative `.path` constant spraying on lazily compiled chunks.
@@ -1630,6 +1632,7 @@ pub const Engine = struct {
             const path_id = self.intern.intern(line) catch return;
             pending.append(self.allocator, path_id) catch return;
         }
+        var rem: u32 = 0;
         {
             const prefetch = &self.sources.prefetch;
             prefetch.mu.lock();
@@ -1637,36 +1640,30 @@ pub const Engine = struct {
             prefetch.manifest.appendSlice(self.allocator, pending.items) catch {};
             if (prefetch.manifest.items.len != 0)
                 prefetch.manifest_loaded.store(true, .release);
+            rem = @intCast(@min(prefetch.manifest.items.len - prefetch.manifest_cursor, prefetch.budget));
+            prefetch.manifest_remaining.store(rem, .seq_cst);
         }
-        // `manifestNextId` already applied the dedup + budget gate; submit
-        // directly (prefetchPathConst would re-check `seen` and drop these).
-        // Bound initial manifest seeds by the speculative helper crew so wide
-        // machines do not front-load 32+ speculative import tasks before demand.
-        var seeds: usize = @min(
-            @as(usize, self.execution.worker_count),
-            @as(usize, self.execution.scheduler.config.spec_helper_cap) +| 1,
-        );
-        while (seeds > 0) : (seeds -= 1) {
-            const path_id = self.manifestNextId() orelse break;
-            _ = self.execution.scheduler.submit(.{ .import_prefetch = path_id }, worker_id_mod.currentId());
-        }
+        self.execution.scheduler.notifyManifestAvailable(rem);
     }
 
-    /// Pop the next manifest path for the prefetch drip; consults the
-    /// dedup/budget gate so a demanded-in-the-meantime import isn't replayed.
+    /// Pop the next manifest path for Tier-1 helpers; consults the dedup +
+    /// budget gate so a demanded-in-the-meantime import isn't replayed.
     fn manifestNextId(self: *Engine) ?types.InternId {
         const prefetch = &self.sources.prefetch;
         prefetch.mu.lock();
         defer prefetch.mu.unlock();
         while (prefetch.manifest_cursor < prefetch.manifest.items.len) {
+            if (prefetch.budget == 0) break;
             const path_id = prefetch.manifest.items[prefetch.manifest_cursor];
             prefetch.manifest_cursor += 1;
-            if (prefetch.budget == 0) break;
             const gop = prefetch.seen.getOrPut(self.allocator, path_id) catch break;
             if (gop.found_existing) continue;
             prefetch.budget -= 1;
+            const rem: u32 = @intCast(@min(prefetch.manifest.items.len - prefetch.manifest_cursor, prefetch.budget));
+            prefetch.manifest_remaining.store(rem, .seq_cst);
             return path_id;
         }
+        prefetch.manifest_remaining.store(0, .seq_cst);
         return null;
     }
 
@@ -2374,6 +2371,11 @@ pub const Engine = struct {
         const eval_tuning = self.ensureTuningPolicy();
         if (!self.execution.scheduler.isStarted()) {
             self.execution.scheduler.configure(eval_tuning.scheduler);
+            self.execution.scheduler.setManifestSource(.{
+                .context = self,
+                .next = manifestNext,
+                .remaining = &self.sources.prefetch.manifest_remaining,
+            });
         }
         // Prefetch work is deduplicated by the import and file registries, and
         // bounded so speculative tasks cannot grow without limit.
@@ -2645,7 +2647,7 @@ pub const Engine = struct {
             // helper's resolves, not just main's. The trace handles
             // its own locking.
             .thunk_trace = self.thunk_trace,
-            .import_host = .{ .context = self, .import_value = importValue, .scoped_import = scopedImportValue, .find_file = findFile, .get_env = getEnv, .manifest_next = manifestNext },
+            .import_host = .{ .context = self, .import_value = importValue, .scoped_import = scopedImportValue, .find_file = findFile, .get_env = getEnv },
             .builtins_value = try self.ensureBuiltins(),
             .deferred_table = &self.compilation.deferred_table,
             .registration_sink = chunkRegistrationSink(self),
