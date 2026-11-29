@@ -1218,6 +1218,19 @@ fn runTask(f: *WorkerFiber, task: Task) void {
 }
 
 fn runForceThunkTask(f: *WorkerFiber, thunk_id: types.ObjectId) void {
+    // A background `force_thunk` task discards its result; if another fiber is
+    // already evaluating it, or it already finished (non-incremental), bail
+    // before suspending this fiber on a peer-owned claim and spawning overflow
+    // fiber stacks.
+    {
+        const th = f.vm.heap.getThunkAssumeValid(thunk_id);
+        const st = th.future.stateField(.acquire);
+        if (st == .evaluating or st == .errored or st == .blackhole or
+            (st == .resolved and f.vm.incremental == null))
+        {
+            return;
+        }
+    }
     // This scope is the thunk's only root once `slotEntry` clears
     // `current_task`: the task already left the marked scheduler queue at
     // pickTask, so without it a fiber parked on a busy claim (or any GC
@@ -1368,6 +1381,10 @@ fn runListRangeTask(f: *WorkerFiber, range: scheduler_mod.ForceListRange) void {
             for (items[start..end]) |item| {
                 if (f.worker.scheduler.backgroundSuppressed() or f.worker.scheduler.noFanout()) break;
                 if (item.isThunk()) {
+                    const th = f.vm.heap.getThunkAssumeValid(item.asObjectId());
+                    const st = th.future.stateField(.acquire);
+                    if (st == .evaluating or st == .errored or st == .blackhole or
+                        (st == .resolved and f.vm.incremental == null)) continue;
                     _ = vm_force.forceValueSpeculative(&f.vm, item) catch {};
                     f.ctx.clearFailure();
                     f.local_trace.clear();
@@ -1394,6 +1411,10 @@ fn runAttrsRangeTask(f: *WorkerFiber, range: scheduler_mod.ForceAttrsRange) void
     for (entries.values[start..end]) |entry_value| {
         if (f.worker.scheduler.backgroundSuppressed() or f.worker.scheduler.noFanout()) break;
         if (entry_value.isThunk()) {
+            const th = f.vm.heap.getThunkAssumeValid(entry_value.asObjectId());
+            const st = th.future.stateField(.acquire);
+            if (st == .evaluating or st == .errored or st == .blackhole or
+                (st == .resolved and f.vm.incremental == null)) continue;
             _ = vm_force.forceValueSpeculative(&f.vm, entry_value) catch {};
             f.ctx.clearFailure();
             f.local_trace.clear();

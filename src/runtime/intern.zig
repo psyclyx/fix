@@ -58,6 +58,13 @@ pub const ByteStore = segments.StableSegments(u8, .{ .first_segment_size = 4096,
 const shard_count: u32 = 64;
 const shard_mask: u64 = shard_count - 1;
 
+/// Select the shard from bits 32..37 of `h`, disjoint from both the low
+/// bucket-index bits (`h & mask`) and top 7 fingerprint bits (`h >> 57`) used
+/// by `std.HashMapUnmanaged` — avoiding 64x bucket clustering inside each shard.
+inline fn shardIndex(h: u64) usize {
+    return @intCast((h >> 32) & shard_mask);
+}
+
 const cache_size: usize = 512;
 const cache_max_len: usize = 19;
 
@@ -155,9 +162,12 @@ const StringAdapter = struct {
 };
 
 const Shard = struct {
-    lookup: Lookup = .empty,
+    lookup: Lookup align(std.atomic.cache_line) = .empty,
     mu: sync.SpinMutex = .{},
 };
+comptime {
+    std.debug.assert(@sizeOf(Shard) == std.atomic.cache_line);
+}
 
 /// Per-OS-thread byte-store TLAB, keyed by table token (a recreated table
 /// at the same address must not inherit a stale chunk). Switching between
@@ -329,8 +339,9 @@ pub const InternTable = struct {
                 @memcpy(self.data.sliceMut(data_range), text);
                 self.entries.getMut(id).* = .{ .segment = data_range.segment, .offset = data_range.offset, .len = data_range.len };
             }
-            const shard = &self.shards[hashString(text) & shard_mask];
-            const adapter = StringAdapter{ .table = self, .precomputed_hash = hashString(text) };
+            const h = hashString(text);
+            const shard = &self.shards[shardIndex(h)];
+            const adapter = StringAdapter{ .table = self, .precomputed_hash = h };
             const gop = try shard.lookup.getOrPutContextAdapted(allocator, text, adapter, ctx);
             if (gop.found_existing) return error.InvalidInternImage;
             gop.key_ptr.* = id;
@@ -463,7 +474,7 @@ pub const InternTable = struct {
                 self.entries.getMut(id).* = .{ .segment = 0, .offset = 0, .len = 0 };
             }
             const h = hashString(text);
-            const shard = &self.shards[h & shard_mask];
+            const shard = &self.shards[shardIndex(h)];
             const adapter = StringAdapter{ .table = self, .precomputed_hash = h };
             const gop = try shard.lookup.getOrPutContextAdapted(self.allocator, text, adapter, ctx);
             if (!gop.found_existing) gop.key_ptr.* = id;
@@ -521,7 +532,7 @@ pub const InternTable = struct {
             return id;
         }
 
-        const shard = &self.shards[h & shard_mask];
+        const shard = &self.shards[shardIndex(h)];
 
         if (!self.solo) shard.mu.lock();
         defer if (!self.solo) shard.mu.unlock();
@@ -579,7 +590,7 @@ pub const InternTable = struct {
             threadCacheStore(self.token, h, s, id);
             return id;
         }
-        const shard = &self.shards[h & shard_mask];
+        const shard = &self.shards[shardIndex(h)];
         if (!self.solo) shard.mu.lock();
         defer if (!self.solo) shard.mu.unlock();
         if (shard.lookup.count() == 0) return null;
