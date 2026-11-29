@@ -2460,7 +2460,7 @@ pub const Engine = struct {
                 const fiber: *worker_mod.WorkerFiber = @fieldParentPtr("inner", inner);
                 fiber.ctx.error_trace = ctx.trace;
                 defer fiber.ctx.error_trace = null;
-                var scratch = @import("base").arena.ArenaAllocator.init(ctx.ev.allocator);
+                var scratch = @import("base").scratch_alloc.ScratchAllocator.init(ctx.ev.allocator);
                 defer scratch.deinit();
                 var vm = ctx.ev.initVm(0, scratch.allocator()) catch |err| {
                     ctx.sink.complete(ctx.index, null, .{ .err = err, .trace = ctx.trace });
@@ -2575,10 +2575,10 @@ pub const Engine = struct {
             observation.finish(.{});
             return value;
         }
-        // Per-import scratch arena: the nested VM's run-path allocations
-        // (drv hashing, builtin temp buffers) are freed wholesale when the
-        // import returns instead of accreting for the evaluator's lifetime.
-        var scratch = @import("base").arena.ArenaAllocator.init(self.allocator);
+        // Per-import scratch allocator: freed temporaries (drv hashing, builtin
+        // buffers) recycle immediately and any abandoned allocations are freed
+        // wholesale when the import returns.
+        var scratch = @import("base").scratch_alloc.ScratchAllocator.init(self.allocator);
         defer scratch.deinit();
         var vm = try self.initVm(0, scratch.allocator());
         defer vm.deinit();
@@ -3077,7 +3077,7 @@ pub const Engine = struct {
     fn runWithVm(self: *Engine, comptime body: anytype, args: anytype) !ReturnPayload(@TypeOf(body)) {
         try self.requireActiveEvaluation();
         if (fiber_mod.currentFiber() != null) {
-            var scratch = @import("base").arena.ArenaAllocator.init(self.allocator);
+            var scratch = @import("base").scratch_alloc.ScratchAllocator.init(self.allocator);
             defer scratch.deinit();
             var vm = try self.initVm(0, scratch.allocator());
             defer vm.deinit();
@@ -3100,7 +3100,7 @@ pub const Engine = struct {
 
             fn entry(arg: *anyopaque) void {
                 const ctx: *@This() = @ptrCast(@alignCast(arg));
-                var scratch = @import("base").arena.ArenaAllocator.init(ctx.ev.allocator);
+                var scratch = @import("base").scratch_alloc.ScratchAllocator.init(ctx.ev.allocator);
                 defer scratch.deinit();
                 var vm = ctx.ev.initVm(0, scratch.allocator()) catch |e| {
                     ctx.err = e;

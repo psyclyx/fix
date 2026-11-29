@@ -38,7 +38,7 @@ const thunk_mod = @import("runtime").thunk;
 const future_mod = @import("runtime").future;
 const sync = @import("base").sync;
 const observ = @import("base").observ;
-const arena_mod = @import("base").arena;
+const scratch_alloc_mod = @import("base").scratch_alloc;
 const clock = @import("base").clock;
 const scheduler_mod = @import("scheduler.zig");
 const Scheduler = scheduler_mod.Scheduler;
@@ -144,10 +144,10 @@ pub const WorkerFiber = struct {
     /// this fiber shares the pointer — identity is structural, never
     /// re-dressed per VM.
     ctx: ExecutionContext,
-    /// Per-fiber scratch arena for VM temporaries. Run paths free best-effort,
-    /// while error and suspend paths may abandon allocations. Bounded capacity
-    /// is retained when the fiber returns to the free list.
-    scratch: arena_mod.ArenaAllocator,
+    /// Per-fiber reclaiming scratch allocator for VM temporaries. Freed
+    /// temporaries recycle immediately in O(1); abandoned allocations on error
+    /// or suspend paths are reclaimed when the fiber returns to the free list.
+    scratch: scratch_alloc_mod.ScratchAllocator,
     /// Owner-visible lifecycle. Fibers may run and finish on a stealing
     /// worker while their allocator worker is polling for quiescence, so this
     /// publication must be atomic; queue wakeups are only advisory and are
@@ -977,7 +977,7 @@ pub const Worker = struct {
             // Claim identity is baked once, for the fiber's life; the
             // demand-role fields start (and recycle back to) cleared.
             .ctx = .{ .claimer_id = future_mod.makeClaimer(fiber_id) },
-            .scratch = arena_mod.ArenaAllocator.init(self.allocator),
+            .scratch = scratch_alloc_mod.ScratchAllocator.init(self.allocator),
             .state = .init(@intFromEnum(FiberState.free)),
             .in_runfiber = .init(0),
             .run_mu = .{},

@@ -20,6 +20,7 @@ pub const vma = @import("vma.zig");
 pub const large_alloc = @import("large_alloc.zig");
 pub const hugetlb = @import("hugetlb.zig");
 pub const arena = @import("arena.zig");
+pub const scratch_alloc = @import("scratch_alloc.zig");
 pub const worker_id = @import("worker_id.zig");
 pub const blocking_pool = @import("blocking_pool.zig");
 pub const terminal_text = @import("terminal_text.zig");
@@ -52,6 +53,7 @@ test {
     _ = large_alloc;
     _ = hugetlb;
     _ = arena;
+    _ = scratch_alloc;
     _ = worker_id;
     _ = blocking_pool;
     _ = terminal_text;
