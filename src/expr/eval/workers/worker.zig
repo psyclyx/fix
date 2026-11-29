@@ -96,6 +96,13 @@ pub const InitVmFn = *const fn (ctx: *anyopaque, worker_id: u8, fiber_id: u32, s
 /// of suspended work.
 pub const prewarm_fiber_count: u8 = 1;
 
+/// Maximum per-worker fibers allocated for speculative (`.spec`/`.novel`/manifest)
+/// tasks. Once a worker has this many fibers allocated and none on its free list
+/// (i.e. all are suspended waiting on shared busy thunks), it stops spawning
+/// additional speculative stacks and instead drains ready fibers or `.urgent`
+/// demand tasks — keeping demand parallelism completely uncapped.
+const max_spec_fibers_per_worker: usize = 6;
+
 /// Pre-park spin duration in `parkAndAccount`. Warm spinners absorb rapid
 /// microsecond inter-task gaps without futex wait/wake churn; excess helpers
 /// past `maxSpinners` bypass spinning and park cleanly in `parked_mask`.
@@ -287,11 +294,9 @@ pub const Worker = struct {
     /// finishes routes its completion back to the owning worker's free
     /// list). Consumer: this worker only.
     free_head: ?*WorkerFiber,
-    /// Depth of the `free_head` list. Drives the stack-release policy:
-    /// fibers parked deeper than the prewarm count are spike overflow
-    /// (a burst of blocking work grew the pool) and give their stack
-    /// pages back to the OS. The prewarmed fibers keep their stacks.
-    free_count: u32,
+    /// Depth of the `free_head` list. Mutated under `free_mu`, readable
+    /// lock-free to gate speculative fiber growth without locking.
+    free_count: std.atomic.Value(u32),
     free_mu: sync.SpinMutex,
 
     shutdown_requested: std.atomic.Value(u8),
@@ -333,7 +338,7 @@ pub const Worker = struct {
             .init_vm_fn = init_vm_fn,
             .fibers = .empty,
             .free_head = null,
-            .free_count = 0,
+            .free_count = .init(0),
             .free_mu = .{},
             .shutdown_requested = .init(0),
             .idle_ns = 0,
@@ -557,6 +562,10 @@ pub const Worker = struct {
         self.urgent_busy_ns = 0;
     }
 
+    inline fn allowSpecTasks(self: *const Worker) bool {
+        return self.fibers.items.len < max_spec_fibers_per_worker or self.free_count.load(.acquire) != 0;
+    }
+
     /// One iteration of the drain loop shared by `run` and
     /// `runTopLevel`. Returns true if it did anything; false if there's
     /// no work and the caller should park.
@@ -568,7 +577,7 @@ pub const Worker = struct {
         var victim: ?u8 = null;
         var push_ts: u64 = 0;
         var lane: scheduler_mod.Lane = .spec;
-        if (self.pickTask(&victim, &push_ts, &lane)) |task| {
+        if (self.pickTask(self.allowSpecTasks(), &victim, &push_ts, &lane)) |task| {
             const tc: u64 = if (comptime census_on) fiber_mod.censusNow() else 0;
             const f = try self.acquireFreeFiber();
             f.current_task = task;
@@ -863,7 +872,7 @@ pub const Worker = struct {
                 // tail), the queued backlog won't be pulled — don't treat it as
                 // available work and busy-spin on it.
                 if (!self.scheduler.backgroundSuppressed() and !self.scheduler.noFanout() and
-                    self.scheduler.takableWork(self.worker_id)) return;
+                    self.scheduler.takableWorkWithSpec(self.worker_id, self.allowSpecTasks())) return;
                 if (self.shouldStop()) return;
                 if (self.scheduler.gcStopRequested()) return; // park in GC barrier via run loop
                 std.atomic.spinLoopHint();
@@ -879,7 +888,7 @@ pub const Worker = struct {
         const pt = prof.start(.park_main_worker);
         var park_span = self.fibers.items[0].vm.observer.begin(&park_observation, .{});
         defer park_span.cancel();
-        self.scheduler.parkWorker(self.worker_id);
+        self.scheduler.parkWorkerWithSpec(self.worker_id, self.allowSpecTasks());
         park_span.finish(.{});
         prof.end(.park_main_worker, pt);
         const t1 = nanoMonotonic();
@@ -918,14 +927,14 @@ pub const Worker = struct {
 
     /// Pick a task from own queues (not stolen → `victim` stays null) or steal
     /// one (→ `victim.*` = the victim worker id, for the timeline flow arrow).
-    fn pickTask(self: *Worker, victim: *?u8, push_ts: *u64, lane: *scheduler_mod.Lane) ?Task {
+    fn pickTask(self: *Worker, allow_spec: bool, victim: *?u8, push_ts: *u64, lane: *scheduler_mod.Lane) ?Task {
         // Once a top-level result is ready (or while an incremental revision is
         // propagating on the demand fiber), don't start new background work.
         if (self.scheduler.backgroundSuppressed() or self.scheduler.noFanout()) return null;
-        if (self.scheduler.popLane(self.worker_id, lane)) |t| return t;
+        if (self.scheduler.popLaneWithSpec(self.worker_id, allow_spec, lane)) |t| return t;
         var v: u8 = 0;
         var pts: u64 = 0;
-        if (self.scheduler.stealAnyVictimLane(self.worker_id, &v, &pts, lane)) |t| {
+        if (self.scheduler.stealAnyVictimLaneWithSpec(self.worker_id, allow_spec, &v, &pts, lane)) |t| {
             victim.* = v;
             push_ts.* = pts;
             return t;
@@ -940,7 +949,7 @@ pub const Worker = struct {
         self.free_mu.lock();
         if (self.free_head) |head| {
             self.free_head = head.next_free;
-            self.free_count -= 1;
+            self.free_count.store(self.free_count.load(.monotonic) - 1, .release);
             head.next_free = null;
             // Reused: its stack will re-dirty; a later idle sweep may
             // release it again.
@@ -1029,7 +1038,7 @@ pub const Worker = struct {
         defer self.free_mu.unlock();
         f.next_free = self.free_head;
         self.free_head = f;
-        self.free_count += 1;
+        self.free_count.store(self.free_count.load(.monotonic) + 1, .release);
     }
 
     /// Pop a fiber from this worker's ready queue, or steal one from

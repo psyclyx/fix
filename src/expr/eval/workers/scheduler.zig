@@ -1562,6 +1562,12 @@ pub const Scheduler = struct {
     /// `pop`, additionally reporting which lane the task came from (for
     /// the `-Dprof-main` task census). `lane` may be null.
     pub fn popLane(self: *Scheduler, worker_id: u8, lane: ?*Lane) ?Task {
+        return self.popLaneWithSpec(worker_id, true, lane);
+    }
+
+    /// `popLane`, gating speculative lanes (`.novel`/`.spec`) on `allow_spec`
+    /// while leaving `.urgent` demand work always poppable.
+    pub fn popLaneWithSpec(self: *Scheduler, worker_id: u8, allow_spec: bool, lane: ?*Lane) ?Task {
         if (worker_id >= self.worker_count) return null;
         const t0 = rdtscScan();
         const traced: TracedTask = blk: {
@@ -1569,6 +1575,10 @@ pub const Scheduler = struct {
                 _ = self.urgent_pending.v.fetchSub(1, .monotonic);
                 if (lane) |l| l.* = .urgent;
                 break :blk t;
+            }
+            if (!allow_spec) {
+                scanEnd("pop_own", t0, false);
+                return null;
             }
             // Prefer peer urgent work and known-demanded manifest imports
             // before popping own speculative thunks.
@@ -1611,7 +1621,7 @@ pub const Scheduler = struct {
     /// Try to steal one task from any worker's queues, urgent first
     /// then speculative, excluding the caller's own (`worker_id`).
     pub fn stealForWorker(self: *Scheduler, worker_id: u8) ?Task {
-        return self.stealAnyVictimOpt(worker_id, null, null, null);
+        return self.stealAnyVictimOpt(worker_id, true, null, null, null);
     }
 
     /// Alias for `stealForWorker` — workers use this from their drain
@@ -1626,15 +1636,21 @@ pub const Scheduler = struct {
     /// stealing flow arrow anchored to the producing quantum. The scheduler
     /// stays free of the probe layer (it returns data, not events).
     pub fn stealAnyVictim(self: *Scheduler, worker_id: u8, victim: *u8, push_ts: *u64) ?Task {
-        return self.stealAnyVictimOpt(worker_id, victim, push_ts, null);
+        return self.stealAnyVictimOpt(worker_id, true, victim, push_ts, null);
     }
 
     /// `stealAnyVictim`, additionally reporting the lane (task census).
     pub fn stealAnyVictimLane(self: *Scheduler, worker_id: u8, victim: *u8, push_ts: *u64, lane: ?*Lane) ?Task {
-        return self.stealAnyVictimOpt(worker_id, victim, push_ts, lane);
+        return self.stealAnyVictimOpt(worker_id, true, victim, push_ts, lane);
     }
 
-    fn stealAnyVictimOpt(self: *Scheduler, worker_id: u8, victim: ?*u8, push_ts: ?*u64, lane: ?*Lane) ?Task {
+    /// `stealAnyVictimLane`, gating speculative/manifest steals on `allow_spec`
+    /// while leaving `.urgent` demand steals always eligible.
+    pub fn stealAnyVictimLaneWithSpec(self: *Scheduler, worker_id: u8, allow_spec: bool, victim: *u8, push_ts: *u64, lane: ?*Lane) ?Task {
+        return self.stealAnyVictimOpt(worker_id, allow_spec, victim, push_ts, lane);
+    }
+
+    fn stealAnyVictimOpt(self: *Scheduler, worker_id: u8, allow_spec: bool, victim: ?*u8, push_ts: ?*u64, lane: ?*Lane) ?Task {
         if (self.worker_count < 2) return null;
         // Skip the peer walk for empty lanes.
         if (self.urgent_pending.v.load(.monotonic) != 0) {
@@ -1648,6 +1664,7 @@ pub const Scheduler = struct {
             }
             scanEnd("urgent_steal", t0, false);
         }
+        if (!allow_spec) return null;
         // Known-demanded import manifest entries from the chunk cache run
         // right after urgent fan-out and ahead of speculative thunks, so
         // warm-cache decodes never starve behind speculative bursts.
@@ -1698,14 +1715,24 @@ pub const Scheduler = struct {
     /// lanes (bulk, novel, and helper cascades) and only take worker 0's
     /// demand-originated urgent work.
     pub inline fn takableWork(self: *const Scheduler, worker_id: u8) bool {
-        if (worker_id <= self.config.spec_helper_cap)
-            return self.pending_tasks.v.load(.monotonic) > 0 or self.manifestTakable(worker_id, .monotonic);
+        return self.takableWorkWithSpec(worker_id, true);
+    }
+
+    pub inline fn takableWorkWithSpec(self: *const Scheduler, worker_id: u8, allow_spec: bool) bool {
+        if (worker_id <= self.config.spec_helper_cap) {
+            if (allow_spec)
+                return self.pending_tasks.v.load(.monotonic) > 0 or self.manifestTakable(worker_id, .monotonic);
+            return self.urgent_pending.v.load(.monotonic) > 0;
+        }
         return taskQueueHasItems(&self.resources.urgent_queues[0]);
     }
 
-    inline fn takableWorkSeqCst(self: *const Scheduler, worker_id: u8) bool {
-        if (worker_id <= self.config.spec_helper_cap)
-            return self.pending_tasks.v.load(.seq_cst) > 0 or self.manifestTakable(worker_id, .seq_cst);
+    inline fn takableWorkSeqCst(self: *const Scheduler, worker_id: u8, allow_spec: bool) bool {
+        if (worker_id <= self.config.spec_helper_cap) {
+            if (allow_spec)
+                return self.pending_tasks.v.load(.seq_cst) > 0 or self.manifestTakable(worker_id, .seq_cst);
+            return self.urgent_pending.v.load(.seq_cst) > 0;
+        }
         const q = &self.resources.urgent_queues[0];
         const t = q.top.v.load(.seq_cst);
         const b = q.bottom.v.load(.seq_cst);
@@ -1810,6 +1837,10 @@ pub const Scheduler = struct {
     /// Park `worker_id`'s thread on its wake word until awoken or
     /// shutdown. Works for any worker, including worker 0.
     pub fn parkWorker(self: *Scheduler, worker_id: u8) void {
+        self.parkWorkerWithSpec(worker_id, true);
+    }
+
+    pub fn parkWorkerWithSpec(self: *Scheduler, worker_id: u8, allow_spec: bool) void {
         if (comptime scan_census_on) scanFlush();
         self.bump(worker_id, "parks");
         const word = &self.resources.wake_words[worker_id].word;
@@ -1834,7 +1865,7 @@ pub const Scheduler = struct {
                 self.controls.shutdown_flag.load(.acquire) or
                 self.gc_barrier.requested() or
                 self.ready_pending.v.load(.seq_cst) != 0 or
-                (!self.backgroundSuppressed() and !self.noFanout() and self.takableWorkSeqCst(worker_id)))
+                (!self.backgroundSuppressed() and !self.noFanout() and self.takableWorkSeqCst(worker_id, allow_spec)))
             {
                 _ = self.parked_mask.v.fetchAnd(~bit, .acq_rel);
                 if (word.load(.acquire) != 0) word.store(0, .release);

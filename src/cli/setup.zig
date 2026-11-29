@@ -23,16 +23,65 @@ pub fn stateDir(init: std.process.Init) []const u8 {
 }
 
 /// Resolve the maximum worker-thread count: an explicit `--workers`, else
-/// `min(64, cpu_count)` (1 when single-threaded).
-/// Helpers spawn elastically on demand and park at zero cost when idle, so the
-/// default exposes all host cores (up to the 64-bit mask width) without paying
-/// idle-thread or speculative-oversubscription overhead on narrow evaluations.
-/// `--workers` remains available for explicit tuning.
+/// physical host cores capped at 64 (1 when single-threaded).
+///
+/// Cache-bound graph reduction regresses under SMT hyperthread oversubscription
+/// (shared L1/L2 caches and per-thread allocator arenas), so when Linux sysfs
+/// reports active SMT we divide logical CPUs by the hardware thread-sibling
+/// width. `--workers` remains available for explicit override.
 pub fn workerCount(options: *const args.Options) !u8 {
     return options.workers orelse if (builtin.single_threaded)
         1
     else
-        @intCast(@min(@as(u32, 64), @as(u32, @intCast(try std.Thread.getCpuCount()))));
+        defaultWorkerCount(try std.Thread.getCpuCount());
+}
+
+fn defaultWorkerCount(logical_cpus: usize) u8 {
+    const smt_width = detectSmtWidth();
+    const physical = @max(@as(usize, 1), logical_cpus / smt_width);
+    return @intCast(@min(@as(usize, 64), physical));
+}
+
+fn detectSmtWidth() usize {
+    if (comptime builtin.os.tag != .linux) return 1;
+    var active_buf: [8]u8 = undefined;
+    const active = readSysfsSmall("/sys/devices/system/cpu/smt/active", &active_buf) orelse return 1;
+    if (!std.mem.eql(u8, std.mem.trim(u8, active, " \t\r\n"), "1")) return 1;
+    var sib_buf: [128]u8 = undefined;
+    const sibs = readSysfsSmall("/sys/devices/system/cpu/cpu0/topology/thread_siblings_list", &sib_buf) orelse return 1;
+    return @max(@as(usize, 1), countCpuList(sibs));
+}
+
+fn readSysfsSmall(path: [:0]const u8, buf: []u8) ?[]const u8 {
+    const linux = std.os.linux;
+    const fd_rc = linux.open(path.ptr, .{ .ACCMODE = .RDONLY, .CLOEXEC = true }, 0);
+    if (@as(isize, @bitCast(fd_rc)) < 0) return null;
+    const fd: i32 = @intCast(fd_rc);
+    defer _ = linux.close(fd);
+    const n_rc = linux.read(fd, buf.ptr, buf.len);
+    const n: isize = @bitCast(n_rc);
+    if (n <= 0) return null;
+    return buf[0..@intCast(n)];
+}
+
+fn countCpuList(text: []const u8) usize {
+    const trimmed = std.mem.trim(u8, text, " \t\r\n");
+    if (trimmed.len == 0) return 0;
+    var total: usize = 0;
+    var it = std.mem.splitScalar(u8, trimmed, ',');
+    while (it.next()) |part| {
+        if (part.len == 0) continue;
+        if (std.mem.indexOfScalar(u8, part, '-')) |dash| {
+            const lo = std.fmt.parseInt(usize, part[0..dash], 10) catch return 1;
+            const hi = std.fmt.parseInt(usize, part[dash + 1 ..], 10) catch return 1;
+            if (hi < lo) return 1;
+            total += hi - lo + 1;
+        } else {
+            _ = std.fmt.parseInt(usize, part, 10) catch return 1;
+            total += 1;
+        }
+    }
+    return total;
 }
 
 /// Resolve the process capabilities that must be present when the engine's
@@ -420,4 +469,11 @@ test "Session fast exit retains output borrowed by the live Engine" {
 
     // Tests cannot exit the process, so finish the retained ownership normally.
     session.deinit(.full);
+}
+
+test "countCpuList parses single, comma, and range thread_siblings_list forms" {
+    try std.testing.expectEqual(@as(usize, 1), countCpuList("0\n"));
+    try std.testing.expectEqual(@as(usize, 2), countCpuList("0,16\n"));
+    try std.testing.expectEqual(@as(usize, 2), countCpuList("0-1\n"));
+    try std.testing.expectEqual(@as(usize, 4), countCpuList("0-1,16-17\n"));
 }

@@ -4,6 +4,7 @@
 
 const std = @import("std");
 const BlockingPool = @import("base").BlockingPool;
+const file_io = @import("base").file_io;
 const SpinMutex = @import("base").sync.SpinMutex;
 const codec = @import("../cache.zig");
 
@@ -124,7 +125,7 @@ pub const Store = struct {
         const hex = std.fmt.bytesToHex(key_value, .lower);
         @memcpy(name_buf[0..64], &hex);
         @memcpy(name_buf[64..69], ".unit");
-        return self.dir_handle.readFileAlloc(self.io, &name_buf, allocator, limit);
+        return file_io.readFileAllocFast(self.dir_handle, self.io, &name_buf, allocator, limit);
     }
 
     /// An import manifest: the absolute source paths one entry expression's
@@ -141,7 +142,7 @@ pub const Store = struct {
     }
 
     pub fn readManifestAlloc(self: *const Store, allocator: std.mem.Allocator, name: []const u8, limit: std.Io.Limit) ![]u8 {
-        return self.dir_handle.readFileAlloc(self.io, name, allocator, limit);
+        return file_io.readFileAllocFast(self.dir_handle, self.io, name, allocator, limit);
     }
 
     /// Best-effort atomic replace (staging + rename), so concurrent

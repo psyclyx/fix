@@ -328,18 +328,27 @@ pub const FileCache = struct {
         entry.mu.lock();
         defer entry.mu.unlock();
         if (entry.contents) |contents| return contents.bytes();
+        if (entry.is_dir_following) |is_dir| if (is_dir) return error.IsDir;
 
         const io = self.io orelse return error.FileIoUnavailable;
         // RSS attribution: cached source texts live for the evaluator's
         // lifetime — big ones (≥64 KB) get their own bucket.
         const prev_tag = vma.setAllocTag(.file_cache);
         defer _ = vma.setAllocTag(prev_tag);
-        const contents = try std.Io.Dir.cwd().readFileAlloc(
+        const contents = @import("base").file_io.readFileAllocFast(
+            std.Io.Dir.cwd(),
             io,
             entry.path,
             self.allocator,
             .limited(max_read_bytes),
-        );
+        ) catch |err| {
+            if (err == error.IsDir) {
+                entry.exists_known = true;
+                entry.exists = true;
+                entry.is_dir_following = true;
+            }
+            return err;
+        };
         const handle = try ImmutableBytes.fromOwned(self.allocator, contents);
 
         entry.exists_known = true;
@@ -394,16 +403,25 @@ pub const FileCache = struct {
         entry.mu.lock();
         defer entry.mu.unlock();
         if (entry.contents) |contents| return contents.retain();
+        if (entry.is_dir_following) |is_dir| if (is_dir) return error.IsDir;
 
         const io = self.io orelse return error.FileIoUnavailable;
         const prev_tag = vma.setAllocTag(.file_cache);
         defer _ = vma.setAllocTag(prev_tag);
-        const owned = try std.Io.Dir.cwd().readFileAlloc(
+        const owned = @import("base").file_io.readFileAllocFast(
+            std.Io.Dir.cwd(),
             io,
             entry.path,
             self.allocator,
             .limited(max_read_bytes),
-        );
+        ) catch |err| {
+            if (err == error.IsDir) {
+                entry.exists_known = true;
+                entry.exists = true;
+                entry.is_dir_following = true;
+            }
+            return err;
+        };
         const handle = try ImmutableBytes.fromOwned(self.allocator, owned);
 
         entry.exists_known = true;

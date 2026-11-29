@@ -29,6 +29,7 @@ pub const observ = @import("observ.zig");
 pub const sha256 = @import("sha256.zig");
 pub const timebase = @import("timebase.zig");
 pub const pagemap = @import("pagemap.zig");
+pub const file_io = @import("file_io.zig");
 
 // Common flat re-exports for the most-used types.
 pub const Deque = deque.Deque;
@@ -60,4 +61,5 @@ test {
     _ = sha256;
     _ = timebase;
     _ = pagemap;
+    _ = file_io;
 }
