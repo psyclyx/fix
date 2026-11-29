@@ -1,7 +1,7 @@
 # Benchmark provenance
 
-- date: 2026-11-29T00:21:06Z
-- fix commit: cd993d77
+- date: 2026-11-29T00:53:57Z
+- fix commit: 9cbb9a47
 - cpu: AMD Ryzen 9 5950X 16-Core Processor (32 cores)
 - memory: 126 GiB
 - kernel: Linux 7.0.14-zen1 x86_64

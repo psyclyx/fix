@@ -297,15 +297,15 @@ tool versions, pins, and measured commit — reproduce and compare against your
 own hardware rather than trusting these numbers.
 
 <picture>
-  <source media="(prefers-color-scheme: dark)" srcset="bench/results/summary-cd993d77-dark.png">
-  <img alt="fix evaluator benchmark summary" src="bench/results/summary-cd993d77.png">
+  <source media="(prefers-color-scheme: dark)" srcset="bench/results/summary-9cbb9a47-dark.png">
+  <img alt="fix evaluator benchmark summary" src="bench/results/summary-9cbb9a47.png">
 </picture>
 
 ### Peak memory (RSS)
 
 <picture>
-  <source media="(prefers-color-scheme: dark)" srcset="bench/results/memory-cd993d77-dark.png">
-  <img alt="fix evaluator peak RSS summary" src="bench/results/memory-cd993d77.png">
+  <source media="(prefers-color-scheme: dark)" srcset="bench/results/memory-9cbb9a47-dark.png">
+  <img alt="fix evaluator peak RSS summary" src="bench/results/memory-9cbb9a47.png">
 </picture>
 
 The data behind the chart lives in [`bench/results/`](bench/results/):
