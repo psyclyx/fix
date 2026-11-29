@@ -192,13 +192,12 @@ pub const Compiler = struct {
     /// — selects the `·` joiner and lets real names take precedence.
     name_hint_synthetic: bool = false,
     /// Whether `name_hint` names a genuinely RECURSIVE binding — i.e. one whose
-    /// RHS can see it by name and resolve to itself. Only `let` bindings
-    /// qualify (Nix `let` is recursive, and an inner `let` shadows any outer
-    /// binding of the same name). Attr-set attrs do NOT: a same-named reference
-    /// in `{ overrides = self: super: (overrides …) …; }` resolves to an OUTER
-    /// `overrides`, not the attr. The strictness self-recursion fixpoint keys
-    /// off this so it never mistakes such a shadowing reference for a self-call.
-    name_hint_recursive: bool = false,
+    /// Exact `.lambda` AST node whose binding is a genuinely recursive `let`
+    /// RHS (`let f = <node>;`). Using pointer identity against `node` guarantees
+    /// that an ambient `name_hint` can never leak into an unrelated lambda in a
+    /// compound RHS (`let f = g (x: f x);`) or a following `let` body
+    /// (`let inherit (s) verify; in x: verify x`).
+    name_hint_recursive_node: ?*const Node = null,
     /// Always-on qualified-name node for the chunk this compiler emits (see
     /// `bytecode/name_tree.zig`). Threaded down the compiler chain: a named
     /// child extends it, an anonymous child inherits it. Unlike the `·`/`.`
@@ -335,9 +334,15 @@ pub const Compiler = struct {
             child.name_id = self.registry.childName(self.name_id, seg, self.name_hint_synthetic) catch self.name_id;
             self.name_hint = null;
             self.name_hint_synthetic = false;
-            self.name_hint_recursive = false;
+            self.name_hint_recursive_node = null;
         }
         return child;
+    }
+
+    pub fn clearNameHint(self: *Compiler) void {
+        self.name_hint = null;
+        self.name_hint_synthetic = false;
+        self.name_hint_recursive_node = null;
     }
 
     /// Arm the pending chunk name for the next child compiler: the first body
@@ -351,16 +356,19 @@ pub const Compiler = struct {
         // disasm-only. See `initChild`.
         self.name_hint = name_id;
         self.name_hint_synthetic = false;
-        self.name_hint_recursive = false;
+        self.name_hint_recursive_node = null;
     }
 
-    /// Like `armName`, but flags the binding as genuinely recursive (a `let`
-    /// binding — see `name_hint_recursive`). Used by `let` compilation so the
-    /// strictness self-recursion fixpoint may key off the lambda's own name.
-    pub fn armRecursiveName(self: *Compiler, name_id: InternId) void {
+    /// Like `armName`, but pins `target_lambda` (an unwrapped `.lambda` RHS of
+    /// a `let` binding) as a valid self-recursion target so `compileLambda`
+    /// recognizes `name_id` only when compiling that exact AST node.
+    pub fn armRecursiveName(self: *Compiler, name_id: InternId, target_node: ?*const Node) void {
         self.name_hint = name_id;
         self.name_hint_synthetic = false;
-        self.name_hint_recursive = true;
+        self.name_hint_recursive_node = if (target_node) |n| blk: {
+            const unwrapped = ast.unwrapParens(n);
+            break :blk if (unwrapped.tag == .lambda) unwrapped else null;
+        } else null;
     }
 
     /// Arm a *synthetic* name (e.g. `λpkgs` for an unbound lambda, `(apply)`

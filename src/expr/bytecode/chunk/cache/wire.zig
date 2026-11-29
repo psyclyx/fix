@@ -10,7 +10,7 @@ const registry = @import("../registry.zig");
 const deferred_table = @import("../../../compiler/deferred_table.zig");
 const LanguagePolicy = @import("../../../policy.zig").LanguagePolicy;
 
-pub const format_version: u32 = 11;
+pub const format_version: u32 = 12;
 pub const checksum_start = 8;
 pub const checksum_end = 16;
 pub const header_size = 80;

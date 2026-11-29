@@ -338,7 +338,8 @@ fn declareBindingSlots(self: *Compiler, bindings: []const Node.Binding, plan: Le
         switch (kind) {
             .literal => {
                 const leaf = plan.groups.singleLeaf(bindings, index).?;
-                self.armRecursiveName(name_id);
+                self.armRecursiveName(name_id, leaf.expr);
+                defer self.clearNameHint();
                 self.last_compiled_fn = null;
                 try access.compileContainerValue(self, leaf.expr, .{});
                 try emit.emitSetLocal(self, slot);
@@ -383,10 +384,10 @@ fn emitBindingInitializers(
         const leaf = plan.groups.singleLeaf(bindings, index).?;
         const name = attr_names.span(self, binding.path[0]);
         const slot = scope.resolveLocal(self, name) orelse return error.UndefinedVariable;
-        self.armRecursiveName(plan.name_ids[index]);
+        self.armRecursiveName(plan.name_ids[index], leaf.expr);
+        defer self.clearNameHint();
         self.last_compiled_fn = null;
         try self.compileNode(leaf.expr);
-        self.name_hint = null;
         try emit.emitSetLocal(self, slot);
         try recordKnownFnBinding(self, plan.name_ids[index], slot, leaf.expr);
     }
@@ -423,7 +424,9 @@ fn emitBindingInitializers(
             inherit_source_slot = state.slot;
         }
 
-        self.armRecursiveName(plan.name_ids[index]);
+        const single_leaf = plan.groups.singleLeaf(bindings, index);
+        self.armRecursiveName(plan.name_ids[index], if (single_leaf) |l| l.expr else null);
+        defer self.clearNameHint();
         self.last_compiled_fn = null;
         try compileLetRootBinding(self, bindings, plan.groups.members(index), slot, plan.eager[index], inherit_source_slot);
         switch (kind) {
@@ -431,7 +434,7 @@ fn emitBindingInitializers(
             .uncaptured => try emit.emitSetLocal(self, slot),
             .literal, .unreferenced => unreachable,
         }
-        if (plan.groups.singleLeaf(bindings, index)) |leaf| {
+        if (single_leaf) |leaf| {
             try recordKnownFnBinding(self, plan.name_ids[index], slot, leaf.expr);
         }
     }
@@ -444,10 +447,10 @@ fn emitBindingInitializers(
         const leaf = plan.groups.singleLeaf(bindings, index).?;
         const name = attr_names.span(self, binding.path[0]);
         const slot = scope.resolveLocal(self, name) orelse return error.UndefinedVariable;
-        self.armRecursiveName(plan.name_ids[index]);
+        self.armRecursiveName(plan.name_ids[index], leaf.expr);
+        defer self.clearNameHint();
         self.last_compiled_fn = null;
         try self.compileNode(leaf.expr);
-        self.name_hint = null;
         try emit.emitSetLocal(self, slot);
         try recordKnownFnBinding(self, plan.name_ids[index], slot, leaf.expr);
     }

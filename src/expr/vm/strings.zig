@@ -13,6 +13,7 @@ const source_paths = @import("store").realization.source_path;
 
 const closures = @import("closures.zig");
 const force = @import("force.zig");
+const builtin_strings = @import("builtins/strings.zig");
 const context_merge = @import("context_merge.zig");
 const trace = @import("trace.zig");
 const prof = @import("../probe.zig").prof;
@@ -461,6 +462,131 @@ pub fn concatStackStrings(self: *VM, count: u32) !Value {
         // already-accumulated context values live only in Zig memory,
         // so re-root them across each part's walk. The parts themselves
         // stay rooted in their stack slots.
+        const gc_roots = force.rootsBegin(self);
+        defer force.rootsEnd(self, gc_roots);
+        for (context.items) |e| force.rootKeep(self, e.value);
+        try appendStringContext(self, &context, self.stack[base + i]);
+    }
+    if (context.items.len == 0) return Value.string(text_id);
+    return Value.contextString(try self.heap.addContextStringEntries(text_id, context.items));
+}
+
+inline fn formatIntDec(buf: *[24]u8, value: i64) []const u8 {
+    var idx: usize = buf.len;
+    const neg = value < 0;
+    var mag: u64 = if (neg) @as(u64, @bitCast(-%value)) else @intCast(value);
+    while (true) {
+        idx -= 1;
+        buf[idx] = @intCast('0' + (mag % 10));
+        mag /= 10;
+        if (mag == 0) break;
+    }
+    if (neg) {
+        idx -= 1;
+        buf[idx] = '-';
+    }
+    return buf[idx..];
+}
+
+/// `str_cat_fmt` opcode body: like `concatStackStrings`, with bit `i` of
+/// `to_string_mask` (`i < 16`) marking parts lowered from unshadowed
+/// `${toString expr}`. Inline ints, bools, and null format directly into stack
+/// buffers without a builtin call or ephemeral string interning; complex types
+/// delegate to `builtin_strings.coerceToStringValue`.
+pub fn concatStackStringsFmt(self: *VM, count: u32, to_string_mask: u16) !Value {
+    std.debug.assert(count >= 1 and self.sp >= count);
+    const base = self.sp - count;
+
+    var i: u32 = 0;
+    while (i < count) : (i += 1) {
+        const is_to_str = i < 16 and ((to_string_mask & (@as(u16, 1) << @as(u4, @intCast(i)))) != 0);
+        if (!is_to_str) {
+            self.stack[base + i] = try coerceLanguageStringValueOpt(self, self.stack[base + i], true);
+        } else {
+            const v = try force.forceValue(self, self.stack[base + i]);
+            self.stack[base + i] = v;
+            switch (v.kind()) {
+                .int, .bool_true, .bool_false, .null, .string, .string_context, .heap_string => {},
+                .path => self.stack[base + i] = Value.string(v.asInternId()),
+                .boxed_int, .float, .list, .attrs => {
+                    self.stack[base + i] = try builtin_strings.coerceToStringValue(self, v);
+                },
+                else => return error.TypeError,
+            }
+        }
+    }
+
+    if (count == 1) {
+        const v = self.stack[base];
+        if ((to_string_mask & 1) != 0) {
+            return switch (v.kind()) {
+                .int => blk: {
+                    var num_buf: [24]u8 = undefined;
+                    break :blk makeUniqueString(self, formatIntDec(&num_buf, v.asInt()));
+                },
+                .bool_true => Value.string(try self.intern.intern("1")),
+                .bool_false, .null => Value.string(try self.intern.intern("")),
+                else => v,
+            };
+        }
+        return v;
+    }
+
+    var slice_buf: [16][]const u8 = undefined;
+    const slices = if (count <= slice_buf.len)
+        slice_buf[0..count]
+    else
+        try self.allocator.alloc([]const u8, count);
+    defer if (count > slice_buf.len) self.allocator.free(slices);
+
+    var int_bufs: [16][24]u8 = undefined;
+    var total: usize = 0;
+    var ctx_parts: u32 = 0;
+    var sole_ctx_idx: u32 = 0;
+    i = 0;
+    while (i < count) : (i += 1) {
+        const v = self.stack[base + i];
+        const is_to_str = i < 16 and ((to_string_mask & (@as(u16, 1) << @as(u4, @intCast(i)))) != 0);
+        const s: []const u8 = if (is_to_str) switch (v.kind()) {
+            .int => formatIntDec(&int_bufs[i], v.asInt()),
+            .bool_true => "1",
+            .bool_false, .null => "",
+            else => try stringBytes(self, v),
+        } else try stringBytes(self, v);
+        slices[i] = s;
+        total += s.len;
+        if (v.isContextString()) {
+            ctx_parts += 1;
+            sole_ctx_idx = i;
+        }
+    }
+
+    const any_context = ctx_parts != 0;
+    if (comptime prof.enabled) {
+        prof_census.ctxInc(&prof_census.ctx.concat_stack_calls, 1);
+        if (ctx_parts == 0)
+            prof_census.ctxInc(&prof_census.ctx.concat_stack_plain, 1)
+        else if (ctx_parts == 1)
+            prof_census.ctxInc(&prof_census.ctx.concat_stack_one_ctx, 1)
+        else
+            prof_census.ctxInc(&prof_census.ctx.concat_stack_multi_ctx, 1);
+    }
+    if (comptime prof.enabled) if (self.workerId() == 0)
+        prof_census.recordLongString(total, any_context);
+    if (!any_context) return makeConcatString(self, slices, total);
+
+    const text_id = try internConcatParts(self, slices, total);
+    if (ctx_parts == 1) {
+        const ctx = (try self.heap.getContextString(self.stack[base + sole_ctx_idx].asObjectId())).context;
+        if (ctx.len() == 0) return Value.string(text_id);
+        return Value.contextString(try self.heap.addContextString(text_id, ctx));
+    }
+
+    var context: std.ArrayListUnmanaged(heap_mod.AttrEntry) = .empty;
+    defer context.deinit(self.allocator);
+    i = 0;
+    while (i < count) : (i += 1) {
+        if (!self.stack[base + i].isContextString()) continue;
         const gc_roots = force.rootsBegin(self);
         defer force.rootsEnd(self, gc_roots);
         for (context.items) |e| force.rootKeep(self, e.value);

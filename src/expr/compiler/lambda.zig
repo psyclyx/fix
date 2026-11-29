@@ -130,6 +130,19 @@ fn compileApplyWithOp(self: *Compiler, node: *const Node, op: OpCode) !void {
     }
 
     const ap = node.data.apply;
+    if (try isImmediateSelfCall(self, ap.func, 1)) {
+        if ((self.self_rec_strict_mask & 1) != 0 and isCompactEagerArg(self.source, ap.arg)) {
+            try self.compileNode(ap.arg);
+        } else if (try access.compileImmediateContainerValue(self, ap.arg, .{ .raw_identifier = true })) {
+            // Immediate value or bare local/upvalue reference.
+        } else {
+            try thunks.compileThunk(self, ap.arg);
+        }
+        const self_op: OpCode = if (op == .call_tail) .call_self_tail else .call_self;
+        try emit.emitOp(self, self_op);
+        self.builder.fused_dispatch_weight += 3;
+        return;
+    }
     try self.compileNode(ap.func);
     // Directly-applied lambda `(x: body) arg` (whose body must-forces `x`) or
     // `({ ... }: body) arg` (whose `attr_bind` unconditionally forces `arg`),
@@ -419,13 +432,30 @@ fn resolveSelfRecursiveStrictMask(self: *Compiler, head_raw: *const Node, arity:
     return 0;
 }
 
+fn isImmediateSelfCall(self: *const Compiler, head_raw: *const Node, arity: usize) !bool {
+    if (self.registry.preserve_bindings) return false;
+    const rec_name = self.self_rec_name orelse return false;
+    if (self.self_rec_arity != arity) return false;
+    const head = unwrapParens(head_raw);
+    if (head.tag != .identifier) return false;
+    const atom = head.data.atom;
+    const name_id = if (atom.len == 0)
+        @as(InternId, @intCast(atom.offset))
+    else
+        try self.intern.intern(self.source[atom.offset .. atom.offset + atom.len]);
+    if (name_id != rec_name) return false;
+    return scope.resolveLocalId(self, name_id) == null;
+}
+
 fn isSelfRecursiveStrictSingleCall(self: *Compiler, func_raw: *const Node) !bool {
     return (try resolveSelfRecursiveStrictMask(self, func_raw, 1) & 1) != 0;
 }
 
 /// Lower a saturated self-recursive multi-arg call `go a0 a1 ...` by evaluating
 /// its compact strict arguments directly onto the stack instead of wrapping
-/// them in spine thunks that `forceStrictArgs` would immediately force.
+/// them in spine thunks that `forceStrictArgs` would immediately force. When
+/// targeting the immediately executing chunk (`isImmediateSelfCall`), also
+/// emit `call_self_n` / `call_self_tail_n` to stay directly on `frame.chunk_ptr`.
 fn compileSelfRecursiveMultiCall(
     self: *Compiler,
     head: *const Node,
@@ -434,8 +464,12 @@ fn compileSelfRecursiveMultiCall(
 ) !bool {
     const n = args_rev.len;
     if (n > types.max_uncurry_arity) return false;
-    const strict_mask = try resolveSelfRecursiveStrictMask(self, head, n);
-    if (strict_mask == 0) return false;
+    const immediate_self = try isImmediateSelfCall(self, head, n);
+    const strict_mask = if (immediate_self)
+        self.self_rec_strict_mask
+    else
+        try resolveSelfRecursiveStrictMask(self, head, n);
+    if (!immediate_self and strict_mask == 0) return false;
 
     var eager_mask: u8 = 0;
     for (0..n) |idx| {
@@ -446,9 +480,9 @@ fn compileSelfRecursiveMultiCall(
         eager_mask |= bit;
         if (!builtin_strictness.exprProducesWhnf(self.source, self.intern, arg, self)) break;
     }
-    if (eager_mask == 0) return false;
+    if (!immediate_self and eager_mask == 0) return false;
 
-    try self.compileNode(head);
+    if (!immediate_self) try self.compileNode(head);
     for (0..n) |idx| {
         const arg = args_rev[n - 1 - idx];
         if ((eager_mask & (@as(u8, 1) << @as(u3, @intCast(idx)))) != 0) {
@@ -457,8 +491,14 @@ fn compileSelfRecursiveMultiCall(
             try compileSpineArg(self, arg);
         }
     }
-    const call_op: OpCode = if (op == .call_tail) .call_tail_n else .call_n;
-    try emit.emitOpByte(self, call_op, @intCast(n));
+    if (immediate_self) {
+        const self_op: OpCode = if (op == .call_tail) .call_self_tail_n else .call_self_n;
+        try emit.emitOpByte(self, self_op, @intCast(n));
+        self.builder.fused_dispatch_weight += 3;
+    } else {
+        const call_op: OpCode = if (op == .call_tail) .call_tail_n else .call_n;
+        try emit.emitOpByte(self, call_op, @intCast(n));
+    }
     return true;
 }
 
@@ -604,15 +644,12 @@ pub fn compileLambda(self: *Compiler, node: *const Node) !void {
     }
     const body = cur;
 
-    // The binding name this lambda is armed for, captured before `initChild`
-    // consumes `name_hint`. Only a genuinely RECURSIVE binding (a `let` — see
-    // `name_hint_recursive`) is a valid self-recursion target: an attr-set attr
-    // of the same name (`{ overrides = self: super: (overrides …) …; }`)
-    // resolves OUTWARD, not to itself, so treating it as a self-call would
-    // wrongly force a fixed-point knot. This is what the strictness fixpoint
-    // keys off to recognize the lambda's own recursive calls.
+    // Only recognize self-recursion when `compileLambda` is compiling the exact
+    // `.lambda` AST node pinned by `let.zig`'s `armRecursiveName` — never a
+    // sibling lambda in the `let` body (`let inherit (s) verify; in x: verify x`)
+    // or a lambda nested inside a compound RHS (`let f = wrap (x: f x);`).
     const self_name_id: ?InternId =
-        if (self.name_hint_recursive and !self.name_hint_synthetic) self.name_hint else null;
+        if (self.name_hint_recursive_node == node and !self.name_hint_synthetic) self.name_hint else null;
 
     // Unbound lambda (no attr/let binding armed a name): synthesize one from
     // the parameter, so e.g. a module's top `pkgs: …` reads as `λpkgs`.
@@ -646,17 +683,9 @@ pub fn compileLambda(self: *Compiler, node: *const Node) !void {
         try demand_prefix.forcesNameFirst(self.allocator, self.intern, self.source, body, param_ids[0], self);
     if (n > 1) child.known_whnf_locals = strict_mask;
     if (self_name_id) |rec_name| {
-        if (n == 1) {
-            if (n1_forces_first) {
-                child.self_rec_name = rec_name;
-                child.self_rec_arity = 1;
-                child.self_rec_strict_mask = 1;
-            }
-        } else if (strict_mask != 0) {
-            child.self_rec_name = rec_name;
-            child.self_rec_arity = n;
-            child.self_rec_strict_mask = strict_mask;
-        }
+        child.self_rec_name = rec_name;
+        child.self_rec_arity = n;
+        child.self_rec_strict_mask = if (n == 1) (if (n1_forces_first) 1 else 0) else strict_mask;
     }
     compileTailExpression(&child, body) catch |err| {
         try diagnostics.absorbChildDiagnostics(self, &child);

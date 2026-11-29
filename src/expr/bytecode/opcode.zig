@@ -77,6 +77,10 @@ pub const OpCode = enum(u8) {
     jump,
     /// Jump forward if top of stack is false (operand: 4-byte unsigned offset).
     jump_false,
+    /// Pop top of stack and jump forward if it is false (operand: 4-byte
+    /// unsigned offset). Fuses `jump_false` + `pop` on both branches for
+    /// `if`/`else` and `assert`.
+    jump_false_pop,
     /// Raise an assertion failure.
     fail,
 
@@ -133,6 +137,12 @@ pub const OpCode = enum(u8) {
     /// is a bare string coercion — no re-intern of the coerced text.
     /// Operand: 2-byte count (N >= 1).
     str_cat,
+    /// Concatenate N string-like values with a 16-bit mask identifying parts
+    /// lowered from unshadowed `${toString expr}` interpolations. Primitives
+    /// (inline ints, bools, null) format straight into stack buffers without
+    /// a builtin call or ephemeral string interning; complex values delegate
+    /// to `coerceToStringValue`. Operand: count:u16 + to_string_mask:u16.
+    str_cat_fmt,
     /// Concatenate N parts into a single path, canonicalizing the whole path
     /// ONCE at the end. Stack before: [base, part2, ..., partN] (base lowest);
     /// after: [path]. The base part is a path literal; the rest are coerced
@@ -227,6 +237,17 @@ pub const OpCode = enum(u8) {
     call_n,
     /// `call_n` in tail position.
     call_tail_n,
+    /// Direct 1-arg self-recursive call to the currently executing chunk
+    /// (reusing `frame.chunk_ptr`, `frame.upvalues`, `frame.upvalue_owner`,
+    /// and `code` with no closure or registry lookup). Stack before: [arg].
+    call_self,
+    /// `call_self` in tail position (reuses the current frame in place).
+    call_self_tail,
+    /// Direct N-arg self-recursive call (operand: 1-byte N >= 2).
+    /// Stack before: [arg1, ..., argN].
+    call_self_n,
+    /// `call_self_n` in tail position.
+    call_self_tail_n,
 
     // ---- fused value+ret super-ops ----
     /// Fused `push_const + ret`: load constant N onto the stack and
@@ -494,7 +515,7 @@ fn cnt(comptime w: Width, comptime noun: []const u8) Operand {
 pub fn layout(op: OpCode) []const Operand {
     return switch (op) {
         // No operands.
-        .push_null, .push_true, .push_false, .pop, .int_add, .int_sub, .int_mul, .int_div, .int_neg, .flt_add, .flt_sub, .flt_mul, .flt_div, .cmp_eq, .cmp_ne, .cmp_lt, .cmp_le, .cmp_gt, .cmp_ge, .cmp_eq_null, .cmp_ne_null, .bool_not, .bool_check, .fail, .attrs_merge, .attrs_merge_strict, .list_cat, .push_builtins, .attr_get_dyn, .attr_get_dyn_or, .call, .call_tail, .cell_new, .thunk_shell, .ret, .halt, .breakpoint => comptime &[_]Operand{},
+        .push_null, .push_true, .push_false, .pop, .int_add, .int_sub, .int_mul, .int_div, .int_neg, .flt_add, .flt_sub, .flt_mul, .flt_div, .cmp_eq, .cmp_ne, .cmp_lt, .cmp_le, .cmp_gt, .cmp_ge, .cmp_eq_null, .cmp_ne_null, .bool_not, .bool_check, .fail, .attrs_merge, .attrs_merge_strict, .list_cat, .push_builtins, .attr_get_dyn, .attr_get_dyn_or, .call, .call_tail, .call_self, .call_self_tail, .cell_new, .thunk_shell, .ret, .halt, .breakpoint => comptime &[_]Operand{},
 
         .push_const, .push_const_ret => comptime &[_]Operand{.const_idx},
 
@@ -503,7 +524,7 @@ pub fn layout(op: OpCode) []const Operand {
         .loc_get_w, .loc_grab_w, .loc_set_w, .cell_set_w, .cell_init_w, .loc_get_ret_w => comptime &[_]Operand{slot(.b2, .local)},
         .up_grab, .up_get, .up_get_ret => comptime &[_]Operand{slot(.b2, .upvalue)},
 
-        .jump, .jump_false => comptime &[_]Operand{.jump},
+        .jump, .jump_false, .jump_false_pop => comptime &[_]Operand{.jump},
 
         // Collection builders.
         .attrs_new, .attrs_new_srt => comptime &[_]Operand{cnt(.b2, "entries")},
@@ -512,7 +533,8 @@ pub fn layout(op: OpCode) []const Operand {
         .list_new => comptime &[_]Operand{cnt(.b2, "items")},
         .list_cat_n => comptime &[_]Operand{cnt(.b2, "lists")},
         .str_cat, .path_cat => comptime &[_]Operand{cnt(.b2, "parts")},
-        .call_n, .call_tail_n => comptime &[_]Operand{cnt(.b1, "args")},
+        .str_cat_fmt => comptime &[_]Operand{ cnt(.b2, "parts"), .{ .skip = .b2 } },
+        .call_n, .call_tail_n, .call_self_n, .call_self_tail_n => comptime &[_]Operand{cnt(.b1, "args")},
 
         .file_find => comptime &[_]Operand{.{ .intern = .b2 }},
         .file_find_w => comptime &[_]Operand{.{ .intern = .b4 }},

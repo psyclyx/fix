@@ -43,30 +43,29 @@ pub fn compileIfElseBody(self: *Compiler, node: *const Node, tail_branches: bool
 
     try self.compileNode(ife.cond);
 
-    // Emit placeholder for jump_false
+    // `jump_false_pop` pops the condition on both paths, replacing the
+    // `jump_false` + `pop` / `pop` sequence (saves 2 bytes and 1 dispatch per
+    // branch while keeping `scheduling_weight` invariant).
     const jump_pos = self.builder.code.items.len;
-    try emit.emitOpU32(self, .jump_false, 0);
-    try emit.emitOp(self, .pop);
+    try emit.emitOpU32(self, .jump_false_pop, 0);
+    self.builder.fused_dispatch_weight += 2;
 
     if (tail_branches) {
         try lambda.compileTailExpression(self, ife.then_branch);
-    } else {
-        try self.compileNode(ife.then_branch);
+        try emit.emitRet(self);
+        self.builder.fused_dispatch_weight += 4;
+        emit.patchJump(self, jump_pos, self.builder.code.items.len);
+        try lambda.compileTailExpression(self, ife.else_branch);
+        return;
     }
+
+    try self.compileNode(ife.then_branch);
     const jump_over_pos = self.builder.code.items.len;
     try emit.emitOpU32(self, .jump, 0);
 
-    // Patch jump_false target
     emit.patchJump(self, jump_pos, self.builder.code.items.len);
+    try self.compileNode(ife.else_branch);
 
-    try emit.emitOp(self, .pop);
-    if (tail_branches) {
-        try lambda.compileTailExpression(self, ife.else_branch);
-    } else {
-        try self.compileNode(ife.else_branch);
-    }
-
-    // Patch jump (skip else)
     emit.patchJump(self, jump_over_pos, self.builder.code.items.len);
 }
 
@@ -84,19 +83,23 @@ pub fn compileAssertBody(self: *Compiler, node: *const Node, tail_body: bool) an
     try self.compileNode(assert_node.cond);
 
     const fail_jump = self.builder.code.items.len;
-    try emit.emitOpU32(self, .jump_false, 0);
-    try emit.emitOp(self, .pop);
+    try emit.emitOpU32(self, .jump_false_pop, 0);
+    self.builder.fused_dispatch_weight += 2;
 
     if (tail_body) {
         try lambda.compileTailExpression(self, assert_node.body);
-    } else {
-        try self.compileNode(assert_node.body);
+        try emit.emitRet(self);
+        self.builder.fused_dispatch_weight += 4;
+        emit.patchJump(self, fail_jump, self.builder.code.items.len);
+        try emit.emitOp(self, .fail);
+        return;
     }
+
+    try self.compileNode(assert_node.body);
     const end_jump = self.builder.code.items.len;
     try emit.emitOpU32(self, .jump, 0);
 
     emit.patchJump(self, fail_jump, self.builder.code.items.len);
-    try emit.emitOp(self, .pop);
     try emit.emitOp(self, .fail);
 
     emit.patchJump(self, end_jump, self.builder.code.items.len);

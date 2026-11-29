@@ -736,7 +736,7 @@ test "let-float floats a branch-local binding so its slot is set only inside the
     // param-independent RHS would float past the lambda entirely.)
     var d = try disassemble(&ev, "c: let x = builtins.length [ c ]; in if c then x + x else 0");
     defer d.deinit(testing.allocator);
-    const jump_line = d.find("jump_false").?;
+    const jump_line = d.find("jump_false_pop").?;
     const set_line = d.find("loc_set").?;
     try testing.expect(jump_line < set_line);
 }
@@ -1436,7 +1436,7 @@ test "known-WHNF strict lambda params propagate demand_prefix and compact interp
         defer d.deinit(testing.allocator);
         try testing.expect(!d.contains("thunk "));
         try testing.expect(!d.contains("thunk_st"));
-        try testing.expect(d.contains("str_cat"));
+        try testing.expect(d.contains("str_cat") or d.contains("str_cat_fmt"));
     }
     try testing.expect((try ev.evaluate("((acc: i: builtins.substring 0 64 \"u${toString i}-${acc}\") \"seed\" 7) == \"u7-seed\"")).asBool());
     // Negative start index must fail before evaluating the interpolated string.
@@ -1468,7 +1468,7 @@ test "strict self-recursive calls lower compact args inline while respecting lex
         defer d.deinit(testing.allocator);
         try testing.expect(!d.contains("thunk_arg"));
         try testing.expect(!d.contains("thunk "));
-        try testing.expect(d.contains("call_tail_n"));
+        try testing.expect(d.contains("call_tail_n") or d.contains("call_self_tail_n"));
     }
     try testing.expectEqual(
         @as(i64, 55),
@@ -1562,5 +1562,111 @@ test "arg_or_jump, local known-fn strictness, and calleeForcesArg preserve lazin
     try testing.expectEqual(
         @as(i64, 1),
         (try ev.evaluate("let p = builtins.add (builtins.throw \"never\"); in 1")).asInt(),
+    );
+}
+
+test "Track 3 Phase C: jump_false_pop, tail-if ret, call_self, str_cat_fmt, and projection pushdown" {
+    var ev = try Engine.init(testing.allocator, .{ .worker_count = 0 });
+    defer ev.deinit();
+
+    // 1. `jump_false_pop` + tail-`if` fused `loc_get_ret` + `call_self` on recursive fib.
+    {
+        var d = try disassemble(&ev, "let fib = n: if n < 2 then n else fib (n - 1) + fib (n - 2); in fib");
+        defer d.deinit(testing.allocator);
+        try testing.expect(d.contains("jump_false_pop"));
+        try testing.expect(d.contains("loc_get_ret"));
+        try testing.expect(d.contains("call_self"));
+        try testing.expect(!d.contains("jump "));
+        try testing.expect(!d.contains("up_get"));
+    }
+    try testing.expectEqual(
+        @as(i64, 6765),
+        (try ev.evaluate("let fib = n: if n < 2 then n else fib (n - 1) + fib (n - 2); in fib 20")).asInt(),
+    );
+
+    // Tail self-recursion (1-arg and multi-arg) + shadowing + rec __overrides + max-call-depth.
+    {
+        var d = try disassemble(&ev, "let go = acc: n: if n == 0 then acc else go (acc + n) (n - 1); in go");
+        defer d.deinit(testing.allocator);
+        try testing.expect(d.contains("call_self_tail_n"));
+    }
+    try testing.expectEqual(
+        @as(i64, 5050),
+        (try ev.evaluate("let go = acc: n: if n == 0 then acc else go (acc + n) (n - 1); in go 0 100")).asInt(),
+    );
+    // Shadowed inner binding must NOT emit a self-call to the outer function.
+    try testing.expectEqual(
+        @as(i64, 99),
+        (try ev.evaluate("let f = x: let f = _: 99; in f x; in f 1")).asInt(),
+    );
+    // Dangling `let inherit (s) verify;` or compound RHS `let f = wrap (x: ...);`
+    // must NEVER misattribute self-recursion to an unrelated lambda.
+    try testing.expectEqual(
+        @as(i64, 7),
+        (try ev.evaluate("let s = { verify = x: x == 7; }; mk = let inherit (s) verify; in c: assert verify c; c; in mk 7")).asInt(),
+    );
+    try testing.expectEqual(
+        @as(i64, 42),
+        (try ev.evaluate("let wrap = g: x: if x == 0 then 42 else g x; f = wrap (x: f (x - 1)); in f 3")).asInt(),
+    );
+    // `rec` with `__overrides` must NOT bypass the override via `call_self`.
+    {
+        var p = ev.languagePolicy();
+        p.allow_rec_set_overrides = true;
+        ev.configureLanguage(p);
+        defer {
+            p.allow_rec_set_overrides = false;
+            ev.configureLanguage(p);
+        }
+        try testing.expectEqual(
+            @as(i64, 142),
+            (try ev.evaluate("(rec { f = n: if n <= 0 then 0 else f (n - 1); __overrides = { f = _: 142; }; }).f 5")).asInt(),
+        );
+    }
+    // Infinite tail self-recursion still respects `max-call-depth`.
+    {
+        var p = ev.languagePolicy();
+        p.max_call_depth = 32;
+        ev.configureLanguage(p);
+        defer {
+            p.max_call_depth = 10000;
+            ev.configureLanguage(p);
+        }
+        try testing.expectError(
+            error.CallDepthExceeded,
+            ev.evaluate("let loop = x: loop (x + 1); in loop 0"),
+        );
+    }
+
+    // 2. `str_cat_fmt` inlines unshadowed `${toString expr}` without a call or intermediate intern.
+    {
+        var d = try disassemble(&ev, "g: i: \"group-${toString g}-entry-${builtins.toString i}\"");
+        defer d.deinit(testing.allocator);
+        try testing.expect(d.contains("str_cat_fmt"));
+        try testing.expect(!d.contains("call"));
+    }
+    const fmt_val = try ev.evaluate("let g = -7; i = 42; b = true; f = false; n = null; in \"${toString g}:${toString i}:${toString b}:${toString f}:${toString n}:${toString [ 1 2 ]}\"");
+    try testing.expectEqualStrings("-7:42:1:::1 2", ev.intern.get(fmt_val.asInternId()));
+    // Shadowed `toString` must NOT use `str_cat_fmt`.
+    const shadow_val = try ev.evaluate("let toString = _: \"custom\"; in \"x-${toString 5}\"");
+    try testing.expectEqualStrings("x-custom", ev.intern.get(shadow_val.asInternId()));
+    // Uncoercible value in `${toString ...}` still raises TypeError.
+    try testing.expectError(error.TypeError, ev.evaluate("\"x-${toString (y: y)}\""));
+
+    // 3. Extended projection pushdown: `s.k or def`, `s ? k`, and static literal `//` chains.
+    {
+        var d = try disassemble(&ev, "x: let s = { a = x + 1; b = 2; } // { b = x * 3; c = 9; }; in (s.a or 0) + (s.missing or 5) + (if s ? b && !(s ? nope) then s.b else 0)");
+        defer d.deinit(testing.allocator);
+        try testing.expect(!d.contains("attrs_new"));
+        try testing.expect(!d.contains("attrs_merge"));
+    }
+    try testing.expectEqual(
+        @as(i64, 23),
+        (try ev.evaluate("let x = 4; s = { a = x + 1; b = 2; } // { b = x * 3; c = 9; }; in (s.a or 0) + (s.missing or 5) + (if s ? b && !(s ? nope) then s.b else 0) + (if s ? a then 1 else 0)")).asInt(),
+    );
+    // Shadowing `true`/`false` must NOT corrupt scalar-replaced `s ? k` booleans.
+    try testing.expectEqual(
+        @as(i64, 1),
+        (try ev.evaluate("let true = 99; false = 88; s = { a = 1; }; in if s ? a && !(s ? b) then 1 else 0")).asInt(),
     );
 }

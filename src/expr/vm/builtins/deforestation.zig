@@ -122,6 +122,7 @@ fn classifyPureStreamChunk(ch: *const Chunk) enum { none, pure_all, pure_no_str_
             .bool_check,
             .jump,
             .jump_false,
+            .jump_false_pop,
             .fail,
             .push_const_ret,
             .loc_get_ret,

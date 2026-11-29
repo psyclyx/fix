@@ -617,6 +617,34 @@ fn replaceCurrentFrameMulti(self: *VM, ch: *const Chunk, chunk_id: types.ChunkId
     trace_log.framePush(self.vm_trace, self.workerId(), self.frames_len, chunk_id, frame_base);
 }
 
+/// Tail self-recursion frame reuse: `chunk_ptr`, `chunk_id`, `local_count`,
+/// `upvalues`, and `upvalue_owner` are unchanged. Moves `n` arguments from
+/// `args_base..args_base+n` down to `frame.frame_base`, clears any remaining
+/// local slots, increments `call_depth`, and resets `ip = 0`.
+pub inline fn replaceCurrentFrameSelf(self: *VM, frame: *Frame, args_base: u32, n: u32) !void {
+    const new_depth = frame.call_depth + 1;
+    if (new_depth > self.policy.max_call_depth) return trace.callDepthExceeded(self);
+    const frame_base = frame.frame_base;
+    if (n == 1) {
+        self.stack[frame_base] = self.stack[args_base];
+    } else {
+        var j: u32 = 0;
+        while (j < n) : (j += 1) self.stack[frame_base + j] = self.stack[args_base + j];
+    }
+    const arg_end = frame_base + n;
+    const reserved = frame.local_count - n;
+    if (reserved != 0) {
+        const new_sp = arg_end + reserved;
+        @memset(self.stack[@intCast(arg_end)..@intCast(new_sp)], Value.null_val);
+        self.sp = new_sp;
+    } else {
+        self.sp = arg_end;
+    }
+    frame.ip = 0;
+    frame.call_depth = new_depth;
+    trace_log.framePush(self.vm_trace, self.workerId(), self.frames_len, frame.chunk_id, frame_base);
+}
+
 /// `call_n`: apply `callee` to `n` args, all already on the stack as
 /// `[callee, arg1, ..., argN]` (sp just past argN). Semantically identical
 /// to `n` sequential `call`s; the win is the saturated fast path

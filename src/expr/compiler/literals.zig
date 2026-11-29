@@ -18,6 +18,7 @@ const OpCode = bytecode.OpCode;
 const emit = @import("emit.zig");
 const fold = @import("fold.zig");
 const attr_names = @import("attr_names.zig");
+const builtin_strictness = @import("builtin_strictness.zig");
 const scope = @import("scope.zig");
 const diagnostics = @import("diagnostics.zig");
 const int_ops = @import("runtime").int;
@@ -83,10 +84,12 @@ pub fn compileStringAtom(self: *Compiler, atom: Node.Atom) !void {
     const parsed = try string_syntax.parseLiteral(self.allocator, self.source, literal);
     defer parsed.deinit();
 
-    // Push every part, then assemble with ONE `str_cat` — the
-    // old `int_add` fold interned every intermediate prefix (hash +
-    // copy + permanent intern-table bytes per `${}` boundary).
+    // Push every part, then assemble with ONE `str_cat` (or `str_cat_fmt` when
+    // any of the first 16 parts is an unshadowed `${toString expr}`, avoiding
+    // both the builtin call and ephemeral interning of intermediate digits).
     var parts: u16 = 0;
+    var to_string_mask: u16 = 0;
+    var fmt_parts_total: u32 = 0;
     var total_parts: u32 = 0;
     var ops_emitted: u32 = 0;
     var first_is_interp = false;
@@ -120,14 +123,19 @@ pub fn compileStringAtom(self: *Compiler, atom: Node.Atom) !void {
             },
             .interpolation => |span| {
                 if (total_parts == 0) first_is_interp = true;
-                try compileInterpolatedExpr(self, self.source[span.start..span.end], span.start);
+                const allow_inline_to_string = parts < 16 and !self.registry.preserve_bindings;
+                if (try compileInterpolatedExprWithToString(self, self.source[span.start..span.end], span.start, allow_inline_to_string)) {
+                    to_string_mask |= @as(u16, 1) << @as(u4, @intCast(parts));
+                    fmt_parts_total += 1;
+                }
                 parts += 1;
                 total_parts += 1;
                 single_is_text = false;
             },
         }
         if (parts == max_concat_parts) {
-            try emit.emitOpU16(self, .str_cat, parts);
+            try emitStrCat(self, parts, to_string_mask);
+            to_string_mask = 0;
             ops_emitted += 1;
             parts = 1;
         }
@@ -137,23 +145,34 @@ pub fn compileStringAtom(self: *Compiler, atom: Node.Atom) !void {
         0 => try self.builder.emitConstant(self.allocator, Value.string(try self.intern.intern(""))),
         // A lone text part is already a string constant. A lone
         // interpolation still needs the string coercion (`"${x}"`);
-        // `str_cat 1` coerces without re-interning the text.
+        // `str_cat 1` / `str_cat_fmt 1 mask` coerces without re-interning.
         1 => if (!single_is_text) {
-            try emit.emitOpU16(self, .str_cat, 1);
+            try emitStrCat(self, 1, to_string_mask);
             ops_emitted += 1;
         },
         else => {
-            try emit.emitOpU16(self, .str_cat, parts);
+            try emitStrCat(self, parts, to_string_mask);
             ops_emitted += 1;
         },
     }
 
     // Normalize scheduling weight to the equivalent `int_add` sequence so
-    // compact `str_cat` encoding does not make the same work look cheaper.
+    // compact `str_cat` / `str_cat_fmt` encoding does not make the same work
+    // look cheaper.
     if (ops_emitted != 0) {
-        const expanded_weight: u32 = (total_parts - 1) + @as(u32, if (first_is_interp) 4 else 0);
+        const expanded_weight: u32 = (total_parts - 1) + @as(u32, if (first_is_interp) 4 else 0) + fmt_parts_total * 4;
         const encoded_weight: u32 = 3 * ops_emitted;
         self.builder.fused_dispatch_weight += expanded_weight -| encoded_weight;
+    }
+}
+
+fn emitStrCat(self: *Compiler, parts: u16, to_string_mask: u16) !void {
+    if (to_string_mask != 0) {
+        try emit.emitOp(self, .str_cat_fmt);
+        try self.builder.writeU16(self.allocator, parts);
+        try self.builder.writeU16(self.allocator, to_string_mask);
+    } else {
+        try emit.emitOpU16(self, .str_cat, parts);
     }
 }
 
@@ -204,6 +223,15 @@ pub fn materializeElided(self: *Compiler, node: *const Node) anyerror!*Node {
 }
 
 pub fn compileInterpolatedExpr(self: *Compiler, expr_source: []const u8, source_offset: u32) !void {
+    _ = try compileInterpolatedExprWithToString(self, expr_source, source_offset, false);
+}
+
+fn compileInterpolatedExprWithToString(
+    self: *Compiler,
+    expr_source: []const u8,
+    source_offset: u32,
+    allow_inline_to_string: bool,
+) !bool {
     var arena = ast.AstArena.init(self.allocator);
     defer arena.deinit();
 
@@ -214,7 +242,20 @@ pub fn compileInterpolatedExpr(self: *Compiler, expr_source: []const u8, source_
         return err;
     };
     offsetNode(expr, source_offset);
+    if (allow_inline_to_string) {
+        const unwrapped = ast.unwrapParens(expr);
+        if (unwrapped.tag == .apply) {
+            const ap = unwrapped.data.apply;
+            if (try builtin_strictness.resolveStaticHead(self.source, self.intern, ap.func, self, builtin_strictness.NoInnerShadow{})) |resolved| {
+                if (resolved.id == .toString) {
+                    try self.compileNode(ap.arg);
+                    return true;
+                }
+            }
+        }
+    }
     try self.compileNode(expr);
+    return false;
 }
 
 pub fn compilePath(self: *Compiler, node: *const Node) !void {

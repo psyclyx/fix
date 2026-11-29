@@ -424,7 +424,7 @@ pub fn decide(
             var floated_scalar = false;
             if (b.leaf) |leaf| {
                 const shape = ast.unwrapParens(effectiveNode(replacements, leaf));
-                if (shape.tag == .attr_set) {
+                if (isStaticAttrShape(shape)) {
                     var live_fl: std.ArrayListUnmanaged(analysis.Use) = .empty;
                     defer live_fl.deinit(allocator);
                     for (use_lists[i].items) |ui| {
@@ -440,7 +440,7 @@ pub fn decide(
                             self,
                             allocator,
                             i,
-                            shape.data.attr_set,
+                            shape,
                             live_fl.items,
                             unit.state,
                             replacements,
@@ -666,12 +666,12 @@ pub fn decide(
         // `s`'s slot position. Eliminates the attrset allocation, unused key
         // thunks, and every `attr_get` while preserving exact call-by-need
         // sharing (including inside `many` regions) and lexical scope.
-        if (shape.tag == .attr_set) {
+        if (isStaticAttrShape(shape)) {
             if (try tryScalarReplaceAttrSet(
                 self,
                 allocator,
                 i,
-                shape.data.attr_set,
+                shape,
                 live.items,
                 unit.state,
                 replacements,
@@ -961,90 +961,226 @@ fn inheritGroupKeptCount(graph: *const analysis.Graph, keep: []const bool, group
     return count;
 }
 
-/// Scalar-replace a non-escaping simple static attrset binding `s = { k = e; ... }`
-/// when every live use of `s` is a plain static projection `s.k...` targeting a
-/// key present in the literal. Emits one synthetic `\x00pr.<n>` binding per
-/// distinct referenced key at `origin_group` and rewrites every projection site.
+fn isStaticAttrShape(node: *const Node) bool {
+    return node.tag == .attr_set or (node.tag == .binary_op and node.data.binary.op == .update);
+}
+
+fn collectStaticAttrKeys(
+    self: *Compiler,
+    allocator: std.mem.Allocator,
+    node_raw: *const Node,
+    replacements: *const std.AutoHashMapUnmanaged(*const Node, *const Node),
+    key_exprs: *std.AutoHashMapUnmanaged(InternId, *const Node),
+) !bool {
+    const node = ast.unwrapParens(effectiveNode(replacements, node_raw));
+    switch (node.tag) {
+        .attr_set => {
+            const set = node.data.attr_set;
+            if (!try access.literalSetHasSimpleStaticShape(self, set)) return false;
+            for (set.entries) |entry| {
+                // `inherit (src) a b;` entries inside an attrset share one lazy
+                // evaluation of `src`; splitting keys into independent let
+                // bindings would evaluate `src` once per referenced key.
+                if (entry.inherit_group != 0) return false;
+            }
+            for (set.entries) |entry| {
+                const key_id = try attr_names.intern(self, entry.path[0]);
+                try key_exprs.put(allocator, key_id, entry.expr);
+            }
+            return true;
+        },
+        .binary_op => {
+            if (node.data.binary.op != .update) return false;
+            if (!try collectStaticAttrKeys(self, allocator, node.data.binary.left, replacements, key_exprs)) return false;
+            return collectStaticAttrKeys(self, allocator, node.data.binary.right, replacements, key_exprs);
+        },
+        else => return false,
+    }
+}
+
+/// Scalar-replace a non-escaping static attrset binding `s = { k = e; ... }`
+/// (or static literal `//` chain `{ ... } // { ... }`) when every live use of
+/// `s` is a plain static projection (`s.k...`, `s.k... or def`, or `s ? k...`).
+/// Emits one synthetic `\x00pr.<n>` binding per distinct referenced key at
+/// `origin_group` and rewrites every projection site.
 fn tryScalarReplaceAttrSet(
     self: *Compiler,
     allocator: std.mem.Allocator,
     origin_group: u32,
-    set: Node.AttrSet,
+    shape: *const Node,
     live: []const analysis.Use,
     state: *model.UnitState,
     replacements: *std.AutoHashMapUnmanaged(*const Node, *const Node),
     extra_bindings: *std.ArrayListUnmanaged(model.ExtraBinding),
 ) !bool {
-    if (!try access.literalSetHasSimpleStaticShape(self, set)) return false;
-    for (set.entries) |entry| {
-        // `inherit (src) a b;` entries inside an attrset share one lazy
-        // evaluation of `src`; splitting keys into independent let bindings
-        // would evaluate `src` once per referenced key.
-        if (entry.inherit_group != 0) return false;
-    }
-
     var key_exprs: std.AutoHashMapUnmanaged(InternId, *const Node) = .empty;
     defer key_exprs.deinit(allocator);
-    try key_exprs.ensureTotalCapacity(allocator, @intCast(set.entries.len));
-    for (set.entries) |entry| {
-        const key_id = try attr_names.intern(self, entry.path[0]);
-        key_exprs.putAssumeCapacity(key_id, entry.expr);
-    }
+    if (!try collectStaticAttrKeys(self, allocator, shape, replacements, &key_exprs)) return false;
 
     // Validate EVERY live use before mutating `replacements` or `extra_bindings`.
     for (live) |use| {
         if (use.pinned or use.site == null) return false;
-        const ap_node = use.attr_path_site orelse return false;
-        if (replacements.contains(ap_node)) return false;
-        if (ap_node.tag != .attr_path or ap_node.data.attr_path.segments.len == 0) return false;
-        const seg0 = ap_node.data.attr_path.segments[0];
-        if (attr_names.hasInterpolation(self, seg0)) return false;
-        if (effectiveNode(replacements, ast.unwrapParens(ap_node.data.attr_path.root)) != use.site.?) return false;
-        const key_id = try attr_names.intern(self, seg0);
-        if (!key_exprs.contains(key_id)) return false;
+        const proj = use.attr_path_site orelse return false;
+        if (replacements.contains(proj)) return false;
+        switch (proj.tag) {
+            .attr_path => {
+                const ap = proj.data.attr_path;
+                if (ap.segments.len == 0) return false;
+                if (attr_names.hasInterpolation(self, ap.segments[0])) return false;
+                if (effectiveNode(replacements, ast.unwrapParens(ap.root)) != use.site.?) return false;
+                const key_id = try attr_names.intern(self, ap.segments[0]);
+                if (!key_exprs.contains(key_id)) return false;
+            },
+            .attr_or => {
+                const ap_node = ast.unwrapParens(proj.data.attr_or.attr_path);
+                if (ap_node.tag != .attr_path or ap_node.data.attr_path.segments.len == 0) return false;
+                const ap = ap_node.data.attr_path;
+                if (attr_names.hasInterpolation(self, ap.segments[0])) return false;
+                if (effectiveNode(replacements, ast.unwrapParens(ap.root)) != use.site.?) return false;
+            },
+            .has_attr => {
+                const ha = proj.data.has_attr;
+                if (ha.segments.len == 0) return false;
+                if (attr_names.hasInterpolation(self, ha.segments[0])) return false;
+                if (effectiveNode(replacements, ast.unwrapParens(ha.root)) != use.site.?) return false;
+            },
+            else => return false,
+        }
     }
 
     const arena = rootAstArena(self) orelse return false;
     var key_to_atom: std.AutoHashMapUnmanaged(InternId, Node.Atom) = .empty;
     defer key_to_atom.deinit(allocator);
 
-    for (live) |use| {
-        const ap_node = use.attr_path_site.?;
-        const ap = ap_node.data.attr_path;
-        const key_id = try attr_names.intern(self, ap.segments[0]);
-        const gop = try key_to_atom.getOrPut(allocator, key_id);
-        if (!gop.found_existing) {
-            var buf: [24]u8 = undefined;
-            const synth_name = std.fmt.bufPrint(&buf, "\x00pr.{d}", .{state.synth_counter}) catch unreachable;
-            state.synth_counter += 1;
-            const synth_id = try self.intern.intern(synth_name);
-            const atom = Node.Atom{ .offset = @intCast(synth_id), .len = 0 };
-            const path = try arena.allocSlice(Node.Atom, 1);
-            path[0] = atom;
-            try extra_bindings.append(allocator, .{
-                .origin_group = origin_group,
-                .binding = .{
-                    .name_offset = atom.offset,
-                    .name_len = 0,
-                    .path = path,
-                    .expr = @constCast(key_exprs.get(key_id).?),
-                },
-            });
-            gop.value_ptr.* = atom;
+    const getOrEmitKey = struct {
+        fn run(
+            c: *Compiler,
+            alloc: std.mem.Allocator,
+            ast_arena: *ast.AstArena,
+            st: *model.UnitState,
+            orig_group: u32,
+            k_exprs: *const std.AutoHashMapUnmanaged(InternId, *const Node),
+            k_atoms: *std.AutoHashMapUnmanaged(InternId, Node.Atom),
+            extras: *std.ArrayListUnmanaged(model.ExtraBinding),
+            key_id: InternId,
+        ) !Node.Atom {
+            const gop = try k_atoms.getOrPut(alloc, key_id);
+            if (!gop.found_existing) {
+                var buf: [24]u8 = undefined;
+                const synth_name = std.fmt.bufPrint(&buf, "\x00pr.{d}", .{st.synth_counter}) catch unreachable;
+                st.synth_counter += 1;
+                const synth_id = try c.intern.intern(synth_name);
+                const atom = Node.Atom{ .offset = @intCast(synth_id), .len = 0 };
+                const path = try ast_arena.allocSlice(Node.Atom, 1);
+                path[0] = atom;
+                try extras.append(alloc, .{
+                    .origin_group = orig_group,
+                    .binding = .{
+                        .name_offset = atom.offset,
+                        .name_len = 0,
+                        .path = path,
+                        .expr = @constCast(k_exprs.get(key_id).?),
+                    },
+                });
+                gop.value_ptr.* = atom;
+            }
+            return gop.value_ptr.*;
         }
-        const ident = try arena.createNode(.identifier, .{ .atom = gop.value_ptr.* });
-        ident.span = ap_node.span;
-        if (ap.segments.len == 1) {
-            try replacements.put(allocator, ap_node, ident);
-        } else {
-            const new_ap = try arena.createNode(.attr_path, .{
-                .attr_path = .{
-                    .root = ident,
-                    .segments = ap.segments[1..],
-                },
-            });
-            new_ap.span = ap_node.span;
-            try replacements.put(allocator, ap_node, new_ap);
+    }.run;
+
+    for (live) |use| {
+        const proj = use.attr_path_site.?;
+        switch (proj.tag) {
+            .attr_path => {
+                const ap = proj.data.attr_path;
+                const key_id = try attr_names.intern(self, ap.segments[0]);
+                const atom = try getOrEmitKey(self, allocator, arena, state, origin_group, &key_exprs, &key_to_atom, extra_bindings, key_id);
+                const ident = try arena.createNode(.identifier, .{ .atom = atom });
+                ident.span = proj.span;
+                if (ap.segments.len == 1) {
+                    try replacements.put(allocator, proj, ident);
+                } else {
+                    const new_ap = try arena.createNode(.attr_path, .{
+                        .attr_path = .{
+                            .root = ident,
+                            .segments = ap.segments[1..],
+                        },
+                    });
+                    new_ap.span = proj.span;
+                    try replacements.put(allocator, proj, new_ap);
+                }
+            },
+            .attr_or => {
+                const ao = proj.data.attr_or;
+                const ap = ast.unwrapParens(ao.attr_path).data.attr_path;
+                const key_id = try attr_names.intern(self, ap.segments[0]);
+                if (key_exprs.contains(key_id)) {
+                    const atom = try getOrEmitKey(self, allocator, arena, state, origin_group, &key_exprs, &key_to_atom, extra_bindings, key_id);
+                    const ident = try arena.createNode(.identifier, .{ .atom = atom });
+                    ident.span = proj.span;
+                    if (ap.segments.len == 1) {
+                        try replacements.put(allocator, proj, ident);
+                    } else {
+                        const new_ap = try arena.createNode(.attr_path, .{
+                            .attr_path = .{
+                                .root = ident,
+                                .segments = ap.segments[1..],
+                            },
+                        });
+                        new_ap.span = proj.span;
+                        const new_or = try arena.createNode(.attr_or, .{
+                            .attr_or = .{
+                                .attr_path = new_ap,
+                                .default = ao.default,
+                            },
+                        });
+                        new_or.span = proj.span;
+                        try replacements.put(allocator, proj, new_or);
+                    }
+                } else {
+                    try replacements.put(allocator, proj, ao.default);
+                }
+            },
+            .has_attr => {
+                const ha = proj.data.has_attr;
+                const key_id = try attr_names.intern(self, ha.segments[0]);
+                if (key_exprs.contains(key_id)) {
+                    if (ha.segments.len == 1) {
+                        // `{ k = {}; } ? k` folds to `push_true` immune to
+                        // `let true = ...` shadowing or `scopedImport`.
+                        const empty = try arena.createNode(.attr_set, .{ .attr_set = .{ .entries = &.{}, .recursive = false } });
+                        empty.span = proj.span;
+                        const entries = try arena.allocSlice(Node.AttrSetEntry, 1);
+                        entries[0] = .{ .path = ha.segments[0..1], .expr = empty };
+                        const singleton = try arena.createNode(.attr_set, .{ .attr_set = .{ .entries = entries, .recursive = false } });
+                        singleton.span = proj.span;
+                        const const_true = try arena.createNode(.has_attr, .{
+                            .has_attr = .{ .root = singleton, .segments = ha.segments[0..1] },
+                        });
+                        const_true.span = proj.span;
+                        try replacements.put(allocator, proj, const_true);
+                    } else {
+                        const atom = try getOrEmitKey(self, allocator, arena, state, origin_group, &key_exprs, &key_to_atom, extra_bindings, key_id);
+                        const ident = try arena.createNode(.identifier, .{ .atom = atom });
+                        ident.span = proj.span;
+                        const new_ha = try arena.createNode(.has_attr, .{
+                            .has_attr = .{ .root = ident, .segments = ha.segments[1..] },
+                        });
+                        new_ha.span = proj.span;
+                        try replacements.put(allocator, proj, new_ha);
+                    }
+                } else {
+                    // `{} ? k` folds to `push_false` immune to shadowing.
+                    const empty = try arena.createNode(.attr_set, .{ .attr_set = .{ .entries = &.{}, .recursive = false } });
+                    empty.span = proj.span;
+                    const const_false = try arena.createNode(.has_attr, .{
+                        .has_attr = .{ .root = empty, .segments = ha.segments[0..1] },
+                    });
+                    const_false.span = proj.span;
+                    try replacements.put(allocator, proj, const_false);
+                }
+            },
+            else => unreachable,
         }
     }
     return true;

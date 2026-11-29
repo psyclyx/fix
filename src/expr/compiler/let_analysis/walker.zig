@@ -674,18 +674,35 @@ pub const Walker = struct {
                 self.in_attr_or_path = saved_or;
             },
             .attr_or => {
+                const ao = node.data.attr_or;
                 const saved_or = self.in_attr_or_path;
-                self.in_attr_or_path = true;
-                try self.walk(node.data.attr_or.attr_path);
+                const ap_unwrapped = ast.unwrapParens(ao.attr_path);
+                if (ap_unwrapped.tag == .attr_path and
+                    ap_unwrapped.data.attr_path.segments.len >= 1 and
+                    !attr_names.hasInterpolation(self.c, ap_unwrapped.data.attr_path.segments[0]) and
+                    ast.unwrapParens(ap_unwrapped.data.attr_path.root).tag == .identifier)
+                {
+                    self.in_attr_or_path = false;
+                    self.enclosing_attr_path = node;
+                    try self.walk(ap_unwrapped.data.attr_path.root);
+                    self.enclosing_attr_path = null;
+                    for (ap_unwrapped.data.attr_path.segments) |seg| try self.wordsInSpan(seg);
+                } else {
+                    self.in_attr_or_path = true;
+                    try self.walk(ao.attr_path);
+                }
                 self.in_attr_or_path = saved_or;
                 self.once_depth += 1;
-                try self.walk(node.data.attr_or.default);
+                try self.walk(ao.default);
                 self.once_depth -= 1;
             },
             .has_attr => {
                 const ha = node.data.has_attr;
                 if (try self.tryWalkStaticHasAttr(ha.root, ha.segments)) return;
+                const can_project = ha.segments.len >= 1 and !attr_names.hasInterpolation(self.c, ha.segments[0]);
+                self.enclosing_attr_path = if (can_project) node else null;
                 try self.walk(ha.root);
+                self.enclosing_attr_path = null;
                 for (ha.segments) |seg| try self.wordsInSpan(seg);
             },
             .has_attr_mixed => {

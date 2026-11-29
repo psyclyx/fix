@@ -523,6 +523,17 @@ fn opJumpIfFalse(vm: *VM, frame: *Frame, code: []const u8, ip: usize, stop_depth
     return dispatch(vm, frame, code, next_ip, stop_depth);
 }
 
+fn opJumpIfFalsePop(vm: *VM, frame: *Frame, code: []const u8, ip: usize, stop_depth: usize) anyerror!void {
+    frame.ip = ip;
+    const offset = readU32(code, ip);
+    // Keep `cond` on the operand stack across `expectBool` (GC safepoint),
+    // then pop it before branching.
+    const cond = vm.stack[vm.sp - 1];
+    const truthy = try expectBool(vm, cond);
+    vm.sp -= 1;
+    return dispatch(vm, frame, code, ip + 4 + if (!truthy) @as(usize, offset) else 0, stop_depth);
+}
+
 /// A source-line breakpoint (patched over another opcode's byte by the
 /// debugger). Pause into the debugger at this location, then chain to the
 /// original opcode's handler — the operands were never touched, and `ip`
@@ -683,6 +694,16 @@ fn opConcatStrings(vm: *VM, frame: *Frame, code: []const u8, ip: usize, stop_dep
     stack.dropN(vm, count);
     try stack.push(vm, result);
     return dispatch(vm, frame, code, ip + 2, stop_depth);
+}
+
+fn opConcatStringsFmt(vm: *VM, frame: *Frame, code: []const u8, ip: usize, stop_depth: usize) anyerror!void {
+    frame.ip = ip;
+    const count = readU16(code, ip);
+    const mask = readU16(code, ip + 2);
+    const result = try strings.concatStackStringsFmt(vm, count, mask);
+    stack.dropN(vm, count);
+    try stack.push(vm, result);
+    return dispatch(vm, frame, code, ip + 4, stop_depth);
 }
 
 fn opConcatPath(vm: *VM, frame: *Frame, code: []const u8, ip: usize, stop_depth: usize) anyerror!void {
@@ -882,6 +903,38 @@ fn opTailCallN(vm: *VM, frame: *Frame, code: []const u8, ip: usize, stop_depth: 
     try closures.doTailCallN(vm, n);
     const new_frame = stack.currentFrame(vm);
     return dispatch(vm, new_frame, vm.executableCode(new_frame.chunk_id, new_frame.chunk_ptr), new_frame.ip, stop_depth);
+}
+
+fn opCallSelf(vm: *VM, frame: *Frame, code: []const u8, ip: usize, stop_depth: usize) anyerror!void {
+    frame.ip = ip;
+    try stack.pushFrame(vm, frame.chunk_ptr, frame.chunk_id, 1, frame.upvalues, frame.upvalue_owner, true);
+    return dispatch(vm, stack.currentFrame(vm), code, 0, stop_depth);
+}
+
+fn opCallSelfTail(vm: *VM, frame: *Frame, code: []const u8, ip: usize, stop_depth: usize) anyerror!void {
+    frame.ip = ip;
+    try closures.replaceCurrentFrameSelf(vm, frame, vm.sp - 1, 1);
+    return dispatch(vm, frame, code, 0, stop_depth);
+}
+
+fn opCallSelfN(vm: *VM, frame: *Frame, code: []const u8, ip: usize, stop_depth: usize) anyerror!void {
+    const n: u16 = code[ip];
+    frame.ip = ip + 1;
+    const ch = frame.chunk_ptr;
+    const args_base = vm.sp - n;
+    try closures.forceStrictArgs(vm, ch, args_base, n);
+    try stack.pushFrame(vm, ch, frame.chunk_id, n, frame.upvalues, frame.upvalue_owner, true);
+    return dispatch(vm, stack.currentFrame(vm), code, 0, stop_depth);
+}
+
+fn opCallSelfTailN(vm: *VM, frame: *Frame, code: []const u8, ip: usize, stop_depth: usize) anyerror!void {
+    const n: u16 = code[ip];
+    frame.ip = ip + 1;
+    const ch = frame.chunk_ptr;
+    const args_base = vm.sp - n;
+    try closures.forceStrictArgs(vm, ch, args_base, n);
+    try closures.replaceCurrentFrameSelf(vm, frame, args_base, n);
+    return dispatch(vm, frame, code, 0, stop_depth);
 }
 
 // ---- handlers: thunks ----
@@ -1430,6 +1483,7 @@ fn handlerFor(comptime op: OpCode) HandlerFn {
         .bool_check => opCheckBool,
         .jump => opJump,
         .jump_false => opJumpIfFalse,
+        .jump_false_pop => opJumpIfFalsePop,
         .fail => opFailAssertion,
         .attrs_new => opBuildAttrs,
         .attrs_new_srt => opBuildAttrsSorted,
@@ -1443,6 +1497,7 @@ fn handlerFor(comptime op: OpCode) HandlerFn {
         .list_cat => opConcatLists,
         .list_cat_n => opConcatListsN,
         .str_cat => opConcatStrings,
+        .str_cat_fmt => opConcatStringsFmt,
         .path_cat => opConcatPath,
         .push_builtins => opPushBuiltins,
         .file_find => internOp(.find_file, false),
@@ -1462,6 +1517,10 @@ fn handlerFor(comptime op: OpCode) HandlerFn {
         .call_tail => opTailCall,
         .call_n => opCallN,
         .call_tail_n => opTailCallN,
+        .call_self => opCallSelf,
+        .call_self_tail => opCallSelfTail,
+        .call_self_n => opCallSelfN,
+        .call_self_tail_n => opCallSelfTailN,
         .push_const_ret => opConstantRet,
         .loc_get_ret => slotOp(.get_ret, false),
         .loc_get_ret_w => slotOp(.get_ret, true),
