@@ -546,15 +546,31 @@ pub const FileCache = struct {
         var name_bytes: std.ArrayListUnmanaged(u8) = .empty;
         defer name_bytes.deinit(self.allocator);
 
-        var iter = dir.iterate();
-        while (try iter.next(io)) |dir_entry| {
-            const off = name_bytes.items.len;
-            try name_bytes.appendSlice(self.allocator, dir_entry.name);
-            try spans.append(self.allocator, .{
-                .off = off,
-                .len = dir_entry.name.len,
-                .kind = fileKindFromStd(dir_entry.kind),
-            });
+        var dir_buf: [32 * 1024]u8 align(@alignOf(usize)) = undefined;
+        var reader: std.Io.Dir.Reader = .{
+            .dir = dir,
+            // Freshly opened directory handle: skip the redundant lseek(0).
+            .state = .reading,
+            .buffer = &dir_buf,
+            .index = 0,
+            .end = 0,
+        };
+        var batch: [64]std.Io.Dir.Entry = undefined;
+        while (true) {
+            const n = try reader.read(io, &batch);
+            if (n == 0) {
+                if (reader.state == .finished) break;
+                continue;
+            }
+            for (batch[0..n]) |dir_entry| {
+                const off = name_bytes.items.len;
+                try name_bytes.appendSlice(self.allocator, dir_entry.name);
+                try spans.append(self.allocator, .{
+                    .off = off,
+                    .len = dir_entry.name.len,
+                    .kind = fileKindFromStd(dir_entry.kind),
+                });
+            }
         }
 
         const name_slab = try name_bytes.toOwnedSlice(self.allocator);

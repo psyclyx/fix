@@ -144,7 +144,7 @@ inline fn canonicalMemoUpvalue(self: *const VM, v: Value) u64 {
     var cur = v;
     var hops: u3 = 0;
     while (cur.isThunk() and hops < 4) : (hops += 1) {
-        const t = self.heap.getThunk(cur.asObjectId()) catch break;
+        const t = self.heap.getThunkAssumeValid(cur.asObjectId());
         cur = t.peekResolvedEffectFree() orelse break;
     }
     return cur.bits;

@@ -3688,7 +3688,7 @@ pub const ObjectHeap = struct {
 
         const pos_range = try self.appendAttrPositions(positions);
         errdefer self.releaseAttrPositions(pos_range);
-        self.sortAttrPositions(pos_range);
+        if (!attrPositionsSorted(positions)) self.sortAttrPositions(pos_range);
         return self.noteNamed(self.commitObjectSlot(pending, Object.initAttrs(range, AttrPositions.fromRange(pos_range))), name, sig);
     }
 
@@ -4273,35 +4273,79 @@ pub const ObjectHeap = struct {
         return range;
     }
 
-    // Block sort deliberately: runtime-built attr entries carry names in
-    // near-generation order (long ascending runs), which the merge-based
-    // block sort consumes in O(n) while pdq's partial-insertion heuristic
-    // measurably thrashes on (attrset-heavy bench, 2026-08). Stability is
-    // incidental — duplicate names are rejected after every sort.
     fn sortAttrs(self: *ObjectHeap, range: AttrRange) void {
-        // Co-sort the two planes by name via a temporary interleaved copy
-        // and the STABLE BLOCK sort. pdq was measured pathological against
-        // generation-ordered names in the attrset-sort round (and a
-        // context-sort re-introduction of it cost ~2% w=1); the linear
-        // materialize/split is cheap next to the sort itself. Small sets —
-        // the vast majority — use a stack buffer.
         const v = self.attrsViewMutOf(range);
-        var stack_buf: [64]AttrEntry = undefined;
-        const entries: []AttrEntry = if (v.names.len <= stack_buf.len)
-            stack_buf[0..v.names.len]
-        else
-            self.allocator.alloc(AttrEntry, v.names.len) catch {
-                // Allocation-free fallback: insertion co-sort (rare, big,
-                // OOM-pressured — correctness over speed).
-                insertionCoSort(v.names, v.values);
-                return;
-            };
-        defer if (v.names.len > stack_buf.len) self.allocator.free(entries);
-        for (entries, v.names, v.values) |*e, n, val| e.* = .{ .name = n, .value = val };
-        std.mem.sort(AttrEntry, entries, {}, attrEntryLessThan);
-        for (entries, v.names, v.values) |e, *n, *val| {
-            n.* = e.name;
-            val.* = e.value;
+        const len = v.names.len;
+        if (len <= 16) {
+            insertionCoSort(v.names, v.values);
+            return;
+        }
+        if (len < 128) {
+            var stack_buf: [128]AttrEntry = undefined;
+            const entries = stack_buf[0..len];
+            for (entries, v.names, v.values) |*e, n, val| e.* = .{ .name = n, .value = val };
+            std.mem.sort(AttrEntry, entries, {}, attrEntryLessThan);
+            for (entries, v.names, v.values) |e, *n, *val| {
+                n.* = e.name;
+                val.* = e.value;
+            }
+            return;
+        }
+        // Large attrsets: branchless O(N) 8-bit LSD radix sort on `u32`
+        // `InternId` keys over SoA planes (skips zero/constant high bytes,
+        // avoiding O(N log N) comparison sort and 16B AoS copy overhead).
+        var max_name: InternId = 0;
+        for (v.names) |n| {
+            if (n > max_name) max_name = n;
+        }
+        const vals_bytes = len * @sizeOf(Value);
+        const total_bytes = vals_bytes + len * @sizeOf(InternId);
+        const raw = self.allocator.alignedAlloc(u8, .@"8", total_bytes) catch {
+            insertionCoSort(v.names, v.values);
+            return;
+        };
+        defer self.allocator.free(raw);
+        const tmp_values: []Value = @as([*]Value, @ptrCast(@alignCast(raw.ptr)))[0..len];
+        const tmp_names: []InternId = @as([*]InternId, @ptrCast(@alignCast(raw.ptr + vals_bytes)))[0..len];
+
+        var in_orig = true;
+        inline for (.{ 0, 8, 16, 24 }) |shift| {
+            if (shift > 0 and (max_name >> shift) == 0) break;
+            const src_names = if (in_orig) v.names else tmp_names;
+            const src_values = if (in_orig) v.values else tmp_values;
+            const dst_names = if (in_orig) tmp_names else v.names;
+            const dst_values = if (in_orig) tmp_values else v.values;
+
+            var buckets: [256]u32 = @splat(0);
+            for (src_names) |n| buckets[(n >> shift) & 0xFF] += 1;
+            var all_same = false;
+            for (buckets) |c| {
+                if (c == len) {
+                    all_same = true;
+                    break;
+                }
+                if (c != 0) break;
+            }
+            if (!all_same) {
+                var sum: u32 = 0;
+                for (&buckets) |*c| {
+                    const prev = c.*;
+                    c.* = sum;
+                    sum += prev;
+                }
+                for (src_names, src_values) |n, val| {
+                    const bucket = (n >> shift) & 0xFF;
+                    const idx = buckets[bucket];
+                    buckets[bucket] = idx + 1;
+                    dst_names[idx] = n;
+                    dst_values[idx] = val;
+                }
+                in_orig = !in_orig;
+            }
+        }
+        if (!in_orig) {
+            @memcpy(v.names, tmp_names);
+            @memcpy(v.values, tmp_values);
         }
     }
 
@@ -4375,27 +4419,59 @@ pub const ObjectHeap = struct {
         const right_positions = self.attrPositionsSlice(right_id);
         if (left_positions.len == 0 and right_positions.len == 0) return empty_attr_positions;
 
-        var merged = try std.ArrayListUnmanaged(AttrPosEntry).initCapacity(
-            self.allocator,
-            left_positions.len + right_positions.len,
-        );
-        defer merged.deinit(self.allocator);
+        const reserved = try self.reserveAttrPositionsLocal(@intCast(left_positions.len + right_positions.len));
+        errdefer self.releaseAttrPositions(reserved);
+        const dst = self.attr_positions.sliceMut(reserved);
 
-        for (left_positions) |position| {
-            if (binarySearchAttrIndex(right_attrs.names, position.name) == null) {
-                merged.appendAssumeCapacity(position);
+        const rnames = right_attrs.names;
+        const use_bsearch_l = left_positions.len * 8 < rnames.len;
+        const use_bsearch_r = right_positions.len * 8 < rnames.len;
+        var li: usize = 0;
+        var ri: usize = 0;
+        var rai_l: usize = 0;
+        var rai_r: usize = 0;
+        var out: usize = 0;
+
+        while (li < left_positions.len and attrNameInSorted(rnames, &rai_l, left_positions[li].name, use_bsearch_l)) : (li += 1) {}
+        while (ri < right_positions.len and !attrNameInSorted(rnames, &rai_r, right_positions[ri].name, use_bsearch_r)) : (ri += 1) {}
+
+        while (li < left_positions.len and ri < right_positions.len) {
+            std.debug.assert(left_positions[li].name != right_positions[ri].name);
+            if (left_positions[li].name < right_positions[ri].name) {
+                dst[out] = left_positions[li];
+                out += 1;
+                li += 1;
+                while (li < left_positions.len and attrNameInSorted(rnames, &rai_l, left_positions[li].name, use_bsearch_l)) : (li += 1) {}
+            } else {
+                dst[out] = right_positions[ri];
+                out += 1;
+                ri += 1;
+                while (ri < right_positions.len and !attrNameInSorted(rnames, &rai_r, right_positions[ri].name, use_bsearch_r)) : (ri += 1) {}
             }
         }
-        for (right_positions) |position| {
-            if (binarySearchAttrIndex(right_attrs.names, position.name) != null) {
-                merged.appendAssumeCapacity(position);
+        while (li < left_positions.len) : (li += 1) {
+            if (!attrNameInSorted(rnames, &rai_l, left_positions[li].name, use_bsearch_l)) {
+                dst[out] = left_positions[li];
+                out += 1;
+            }
+        }
+        while (ri < right_positions.len) : (ri += 1) {
+            if (attrNameInSorted(rnames, &rai_r, right_positions[ri].name, use_bsearch_r)) {
+                dst[out] = right_positions[ri];
+                out += 1;
             }
         }
 
-        if (merged.items.len == 0) return empty_attr_positions;
-        const range = try self.appendAttrPositions(merged.items);
-        self.sortAttrPositions(range);
-        return range;
+        if (out == 0) {
+            self.releaseAttrPositions(reserved);
+            return empty_attr_positions;
+        }
+        self.releaseAttrPositionsTail(reserved, @intCast(out));
+        return .{
+            .segment = reserved.segment,
+            .offset = reserved.offset,
+            .len = @intCast(out),
+        };
     }
 
     /// Positions counterpart of the strict literal merge (`attrs_merge_strict`,
@@ -4529,7 +4605,10 @@ fn binarySearchAttrIndex(names: []const InternId, name: InternId) ?usize {
         const half = len >> 1;
         const entry_name = names[base + half];
         gcAssertNotPoisonName(entry_name);
-        base = if (entry_name <= name) base + half else base;
+        // Bitmask update guarantees branchless codegen (LLVM may lower ternary
+        // `if (entry_name <= name)` into a mispredicting conditional jump).
+        const mask = @as(usize, 0) -% @as(usize, @intFromBool(entry_name <= name));
+        base += half & mask;
         len -= half;
     }
     const found = names[base];
@@ -4539,6 +4618,22 @@ fn binarySearchAttrIndex(names: []const InternId, name: InternId) ?usize {
 
 fn attrPosEntryLessThan(_: void, lhs: AttrPosEntry, rhs: AttrPosEntry) bool {
     return lhs.name < rhs.name;
+}
+
+fn attrPositionsSorted(positions: []const AttrPosEntry) bool {
+    if (positions.len < 2) return true;
+    for (positions[1..], positions[0 .. positions.len - 1]) |cur, prev| {
+        if (cur.name < prev.name) return false;
+    }
+    return true;
+}
+
+inline fn attrNameInSorted(names: []const InternId, cursor: *usize, key: InternId, use_bsearch: bool) bool {
+    if (use_bsearch) return binarySearchAttrIndex(names, key) != null;
+    var i = cursor.*;
+    while (i < names.len and names[i] < key) : (i += 1) {}
+    cursor.* = i;
+    return i < names.len and names[i] == key;
 }
 
 fn attrEntriesContainName(entries: []const AttrEntry, name: InternId) bool {
@@ -4569,6 +4664,38 @@ test "binary attr search covers unrolled tiny sets and larger ranges" {
             try std.testing.expectEqual(@as(?usize, null), binarySearchAttrIndex(slice, entry_name - 1));
         }
         try std.testing.expectEqual(@as(?usize, null), binarySearchAttrIndex(slice, @intCast(len * 2 + 1)));
+    }
+}
+
+test "sortAttrs covers insertion, stack sort, and multi-byte LSD radix sort" {
+    var heap = try ObjectHeap.init(std.testing.allocator, 1);
+    defer heap.deinit();
+
+    var prng = std.Random.DefaultPrng.init(0x5047_A778);
+    const rng = prng.random();
+    const masks = [_]u32{ 0xFF, 0xFFFF, 0x00FF_FFFF, 0x7FFF_FFFF };
+    const counts = [_]usize{ 12, 64, 150, 400 };
+    for (counts, masks) |n, mask| {
+        const entries = try std.testing.allocator.alloc(AttrEntry, n);
+        defer std.testing.allocator.free(entries);
+        const stride: u32 = @max(1, mask / @as(u32, @intCast(n + 1)));
+        for (entries, 0..) |*e, i| {
+            e.* = .{
+                .name = @intCast(@as(u32, @intCast(i + 1)) * stride),
+                .value = Value.int(@intCast(i)),
+            };
+        }
+        rng.shuffle(AttrEntry, entries);
+        const obj_id = try heap.addAttrs(entries);
+        const view = try heap.materializeAttrs(obj_id);
+        try std.testing.expectEqual(n, view.names.len);
+        for (view.names[1..], view.names[0 .. n - 1]) |cur, prev| {
+            try std.testing.expect(prev < cur);
+        }
+        for (entries) |e| {
+            const found = (try heap.getAttrValueOpt(obj_id, e.name)).?;
+            try std.testing.expectEqual(e.value.bits, found.bits);
+        }
     }
 }
 
