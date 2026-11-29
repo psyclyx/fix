@@ -8,7 +8,7 @@
   openssh,
   gnutar,
   installShellFiles,
-  makeWrapper,
+  makeBinaryWrapper,
 }:
 let
   zig = zig_0_16;
@@ -45,7 +45,7 @@ stdenv.mkDerivation (finalAttrs: {
   nativeBuildInputs = [
     zig.hook
     installShellFiles
-    makeWrapper
+    makeBinaryWrapper
   ];
 
   # The direnv library (`use fix` / `use fix_flake`) is a plain shell file, so
