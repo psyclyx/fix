@@ -114,6 +114,11 @@ pub const Compiler = struct {
     /// speculatively. Deprecated recursive-set overrides use this while their
     /// binding cells are still eligible for the one-time re-point operation.
     suppress_child_speculation: bool,
+    /// Suppress `body_is_substantial` on the NEXT direct child chunk only (e.g.
+    /// an optional attrset-pattern default thunk), without suppressing inner
+    /// thunks created once that default is actually demanded.
+    suppress_direct_child_speculation: bool = false,
+    suppress_own_speculation: bool = false,
     /// Lexical nesting depth. u16 rather than u8 because every `let`, lambda
     /// body and `with` body opens a scope and Nix accepts such nesting far past
     /// 255; `beginScope` guards the top of this range.
@@ -227,6 +232,27 @@ pub const Compiler = struct {
     self_rec_name: ?InternId = null,
     self_rec_arity: u16 = 0,
     self_rec_strict_mask: u8 = 0,
+    /// Statically-known local `let`-bound lambdas in lexical scope, recording
+    /// their arity and proved strictness so calls to local helper functions
+    /// evaluate compact strict arguments eagerly without allocating thunks.
+    known_fns: std.ArrayListUnmanaged(KnownFn) = .empty,
+    /// Metadata stamped by `compileLambda` / `compileLambdaAttrs` when a lambda
+    /// finishes compiling into `self`; consumed by `let.zig` to populate `known_fns`.
+    last_compiled_fn: ?CompiledFnMeta = null,
+
+    pub const CompiledFnMeta = struct {
+        arity: u8,
+        strict_mask: u8,
+        forces_first: bool,
+    };
+
+    pub const KnownFn = struct {
+        name_id: InternId,
+        slot: u16,
+        arity: u8,
+        strict_mask: u8,
+        forces_first: bool,
+    };
 
     pub fn init(
         driver: *const Driver,
@@ -296,6 +322,8 @@ pub const Compiler = struct {
         child.source_file_id = self.source_file_id;
         child.registration_sink = self.registration_sink;
         child.suppress_child_speculation = self.suppress_child_speculation;
+        child.suppress_own_speculation = self.suppress_direct_child_speculation;
+        self.suppress_direct_child_speculation = false;
         // Qualified-name tree: the first child spun up for a named bound value
         // claims the pending name as a child node of this compiler's name and
         // becomes the parent for its own nested bodies. Real binding segments
@@ -357,7 +385,7 @@ pub const Compiler = struct {
     /// Register `ch`, tagging it with this compiler's qualified-name node.
     pub fn registerChunk(self: *Compiler, input: chunk.Chunk) !types.ChunkId {
         var ch = input;
-        if (self.suppress_child_speculation) ch.scheduling.body_is_substantial = false;
+        if (self.suppress_child_speculation or self.suppress_own_speculation) ch.scheduling.body_is_substantial = false;
         if (!self.registry.dedup_compiler_chunks) {
             // One-shot compilation overwhelmingly produces unique chunks.
             // Hashing every body and its side tables, then allocating a dedup
@@ -429,6 +457,7 @@ pub const Compiler = struct {
             self.allocator.free(message);
         }
         self.owned_diagnostic_messages.deinit(self.allocator);
+        self.known_fns.deinit(self.allocator);
         self.with_scopes.deinit(self.allocator);
         self.captures.deinit(self.allocator);
         self.locals.deinit(self.allocator);

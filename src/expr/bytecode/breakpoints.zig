@@ -811,6 +811,8 @@ fn evaluationStepBoundary(op: opcode.OpCode) bool {
         .with_lookup_w,
         .arg_or_lit,
         .arg_or_lit_w,
+        .arg_or_jump,
+        .arg_or_jump_w,
         .attrs_apply_overrides,
         => true,
         else => false,

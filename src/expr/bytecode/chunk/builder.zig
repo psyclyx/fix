@@ -55,6 +55,10 @@ pub const ChunkBuilder = struct {
     /// Dispatch-equivalent bytes represented by fused super-operations, used
     /// only for scheduling classification.
     fused_dispatch_weight: u32 = 0,
+    /// Cold-fallback prologue bytes (e.g. `arg_or_jump` optional-formal defaults)
+    /// excluded from `scheduling_weight` so parameter-binding prologues never
+    /// falsely tip small lambdas over `speculation_min_code_bytes`.
+    prologue_code_bytes: u32 = 0,
     /// Strictness signature computed by `compiler/strictness.zig`
     /// after the body is compiled. Carried through `finish` onto the
     /// resulting Chunk via `SchedulingHints`.
@@ -120,6 +124,7 @@ pub const ChunkBuilder = struct {
         self.body_span = null;
         self.last_op_offset = null;
         self.fused_dispatch_weight = 0;
+        self.prologue_code_bytes = 0;
         self.strictness = .{};
         self.strict_param = false;
         self.strict_via_upvalue = null;
@@ -227,7 +232,7 @@ pub const ChunkBuilder = struct {
         const capture_bytes = try allocator.dupe(u8, self.capture_bytes.items);
         errdefer allocator.free(capture_bytes);
         const source_map = try allocator.dupe(Chunk.SourceMapEntry, self.source_map.items);
-        const scheduling_weight = self.code.items.len + self.fused_dispatch_weight + self.schedulingSideTableWeight();
+        const scheduling_weight = (self.code.items.len -| self.prologue_code_bytes) + self.fused_dispatch_weight + self.schedulingSideTableWeight();
         return Chunk{
             .code = code,
             .constants = constants,

@@ -174,6 +174,107 @@ pub const BuiltinId = enum(u16) {
     lengthFilter = 128,
 };
 
+/// True iff `id` is an arity-1 builtin whose VM handler unconditionally forces
+/// its single argument to WHNF first (exact match to `builtin_strictness.info`).
+/// Excludes opaque error-catching / debugger / derivation builtins.
+pub fn strictArity1(id: BuiltinId) bool {
+    return switch (id) {
+        .isAttrs,
+        .isList,
+        .isString,
+        .isInt,
+        .isBool,
+        .isNull,
+        .isFloat,
+        .isFunction,
+        .isPath,
+        .typeOf,
+        .toJSON,
+        .toXML,
+        .length,
+        .head,
+        .tail,
+        .attrNames,
+        .attrValues,
+        .concatLists,
+        .listToAttrs,
+        .stringLength,
+        .toString,
+        .fromJSON,
+        .fromTOML,
+        .functionArgs,
+        .genericClosure,
+        .floor,
+        .ceil,
+        .baseNameOf,
+        .dirOf,
+        .splitVersion,
+        .parseDrvName,
+        .pathExists,
+        .readFile,
+        .readDir,
+        .readFileType,
+        .import,
+        .unsafeDiscardStringContext,
+        .unsafeDiscardOutputDependency,
+        .addDrvOutputDependencies,
+        .getContext,
+        .hasContext,
+        .placeholder,
+        .storePath,
+        .path,
+        .throw,
+        .abort,
+        => true,
+        else => false,
+    };
+}
+
+/// True iff `id` is a multi-arg builtin whose FINAL argument is unconditionally
+/// forced to WHNF before any fallible type-check or effect on its prior
+/// arguments (once all prior arguments are already WHNF). Excludes `map`,
+/// `trace`, `warn`, `substring`, `replaceStrings`, `deepSeq`, etc. whose
+/// earlier arguments may error or emit effects before forcing the final arg.
+pub fn strictLastArg(id: BuiltinId) bool {
+    return switch (id) {
+        .seq,
+        .hasAttr,
+        .getAttr,
+        .elemAt,
+        .removeAttrs,
+        .intersectAttrs,
+        .catAttrs,
+        .zipAttrsWith,
+        .filter,
+        .all,
+        .any,
+        .concatMap,
+        .genList,
+        .sort,
+        .partition,
+        .groupBy,
+        .concatStringsSep,
+        .unsafeGetAttrPos,
+        .add,
+        .sub,
+        .mul,
+        .div,
+        .lessThan,
+        .bitAnd,
+        .bitOr,
+        .bitXor,
+        .hashString,
+        .compareVersions,
+        .match,
+        .split,
+        .mapAttrs,
+        .elem,
+        .foldlStrict,
+        => true,
+        else => false,
+    };
+}
+
 /// Public spelling for an id, or null for an evaluator-internal continuation.
 /// Nearly every public name is the enum tag; keeping the exceptional spellings
 /// here avoids a second full registry that can drift from `BuiltinId`.

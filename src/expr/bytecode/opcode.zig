@@ -368,6 +368,17 @@ pub const OpCode = enum(u8) {
     arg_or_lit,
     /// Wide-intern form of `arg_or_lit` (4-byte InternId).
     arg_or_lit_w,
+    /// Bind an attrset-pattern formal with a non-literal default without
+    /// allocating a wrapper or default thunk when the caller supplies the key.
+    /// Looks up the formal name in the argument attrset on top of stack without
+    /// forcing the stored value: if present, replaces the stack top with that
+    /// value and jumps forward by the relative u32 offset (skipping default
+    /// thunk creation); if absent, pops the argument attrset and falls through
+    /// to emit the lazy default thunk.
+    /// Operands: 2-byte InternId, 4-byte relative jump offset.
+    arg_or_jump,
+    /// Wide-intern form of `arg_or_jump` (4-byte InternId, 4-byte relative jump).
+    arg_or_jump_w,
     /// Recursive-set `__overrides`: after the rec object is built (on the
     /// stack) and its binding cells filled, apply the `__overrides` attrset.
     /// Force `built.__overrides` (must be a set, else error); for each entry
@@ -533,6 +544,8 @@ pub fn layout(op: OpCode) []const Operand {
         .attr_get_path_mix_or, .attr_has_path_mix => comptime &[_]Operand{.mix},
         .arg_or_lit => comptime &[_]Operand{.{ .intern = .b2 }},
         .arg_or_lit_w => comptime &[_]Operand{.{ .intern = .b4 }},
+        .arg_or_jump => comptime &[_]Operand{ .{ .intern = .b2 }, .jump },
+        .arg_or_jump_w => comptime &[_]Operand{ .{ .intern = .b4 }, .jump },
         .attr_bind => comptime &[_]Operand{.{ .bind = .b2 }},
         .attr_bind_w => comptime &[_]Operand{.{ .bind = .b4 }},
         .with_lookup => comptime &[_]Operand{ .{ .intern = .b2 }, cnt(.b1, "scopes") },

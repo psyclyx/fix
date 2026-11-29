@@ -1230,6 +1230,27 @@ fn argOrLitOp(comptime wide: bool) HandlerFn {
     }.op;
 }
 
+fn argOrJumpOp(comptime wide: bool) HandlerFn {
+    return struct {
+        fn op(vm: *VM, frame: *Frame, code: []const u8, ip: usize, stop_depth: usize) anyerror!void {
+            frame.ip = ip;
+            const id_len: usize = if (wide) 4 else 2;
+            const name_id: types.InternId = if (wide) readU32(code, ip) else @intCast(readU16(code, ip));
+            const offset = readU32(code, ip + id_len);
+            const next_ip = ip + id_len + 4;
+            const attrs = try force.forceValue(vm, vm.stack[vm.sp - 1]);
+            if (attrs.isAttrs()) {
+                if (try access.lookupAttrOpt(vm, attrs.asObjectId(), name_id)) |val| {
+                    vm.stack[vm.sp - 1] = val;
+                    return dispatch(vm, frame, code, next_ip + @as(usize, offset), stop_depth);
+                }
+            }
+            vm.sp -= 1;
+            return dispatch(vm, frame, code, next_ip, stop_depth);
+        }
+    }.op;
+}
+
 fn opGetAttrPathMixedOr(vm: *VM, frame: *Frame, code: []const u8, ip: usize, stop_depth: usize) anyerror!void {
     frame.ip = ip;
     const segment_count = code[ip];
@@ -1477,6 +1498,8 @@ fn handlerFor(comptime op: OpCode) HandlerFn {
         .thunk_defer => opDeferAttrValue,
         .arg_or_lit => argOrLitOp(false),
         .arg_or_lit_w => argOrLitOp(true),
+        .arg_or_jump => argOrJumpOp(false),
+        .arg_or_jump_w => argOrJumpOp(true),
         .attrs_apply_overrides => opApplyOverrides,
         .ret => opRet,
         .halt => opHalt,

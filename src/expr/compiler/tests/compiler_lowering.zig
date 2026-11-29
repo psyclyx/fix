@@ -1486,3 +1486,81 @@ test "strict self-recursive calls lower compact args inline while respecting lex
         (try ev.evaluate("let f = a: b: if b == 0 then 7 else f (1 / 0) (b - 1); in f 0 3")).asInt(),
     );
 }
+
+test "arg_or_jump, local known-fn strictness, and calleeForcesArg preserve laziness and error order" {
+    var ev = try Engine.init(testing.allocator, .{ .worker_count = 0 });
+    defer ev.deinit();
+
+    // 1. Optional attrset-pattern defaults emit `arg_or_jump` so supplied keys
+    //    bind directly without allocating a wrapper or default thunk.
+    {
+        var d = try disassemble(&ev, "{ a ? 1 + 1, b ? [ 2 ], ... }: a + builtins.head b");
+        defer d.deinit(testing.allocator);
+        try testing.expect(d.contains("arg_or_jump"));
+    }
+    try testing.expectEqual(
+        @as(i64, 15),
+        (try ev.evaluate("({ a ? builtins.throw \"unused\", b ? [ 5 ] }: a + builtins.head b) { a = 10; }")).asInt(),
+    );
+    // Absent throwing default remains lazy when unused.
+    try testing.expectEqual(
+        @as(i64, 7),
+        (try ev.evaluate("({ a ? builtins.throw \"absent\" }: 7) {}")).asInt(),
+    );
+    // Acyclic and cyclic optional defaults keep exact Nix semantics.
+    try testing.expectEqual(
+        @as(i64, 42),
+        (try ev.evaluate("({ a ? b + 2, b ? 40 }: a) {}")).asInt(),
+    );
+    try testing.expectEqual(
+        @as(i64, 99),
+        (try ev.evaluate("({ a ? b, b ? a }: a) { b = 99; }")).asInt(),
+    );
+    try testing.expectError(
+        error.RecursiveThunk,
+        ev.evaluate("({ a ? b, b ? a }: a) {}"),
+    );
+
+    // 2. Local let-bound known functions propagate strictness to non-recursive
+    //    call sites (and respect lexical shadowing).
+    {
+        var d = try disassemble(&ev, "let add1 = x: x + 1; in y: add1 (y * 2)");
+        defer d.deinit(testing.allocator);
+        try testing.expect(!d.contains("thunk_arg"));
+        try testing.expect(!d.contains("thunk "));
+    }
+    try testing.expectEqual(
+        @as(i64, 11),
+        (try ev.evaluate("let add1 = x: x + 1; in add1 (5 * 2)")).asInt(),
+    );
+    try testing.expectEqual(
+        @as(i64, 1),
+        (try ev.evaluate("let f = x: x + 1; in let f = _: 1; in f (builtins.throw \"shadowed\")")).asInt(),
+    );
+
+    // 3. `calleeForcesArg` on strict arity-1 builtins, saturated builtin closures,
+    //    and partial applications preserves exact Nix laziness and error order.
+    try testing.expectEqual(
+        @as(i64, 3),
+        (try ev.evaluate("let f = builtins.length; in f ([ 1 2 ] ++ [ 3 ])")).asInt(),
+    );
+    try testing.expectEqual(
+        @as(i64, 9),
+        (try ev.evaluate("let p = builtins.add 4; in p (2 + 3)")).asInt(),
+    );
+    // Partial application with an unforced throwing arg0 must force arg0 BEFORE arg1.
+    try testing.expectError(
+        error.NixThrow,
+        ev.evaluate("let p = builtins.add (builtins.throw \"first\"); in p (1 / 0)"),
+    );
+    // Partial application of `map` with non-callable arg0 must fail NotCallable before arg1.
+    try testing.expectError(
+        error.NotCallable,
+        ev.evaluate("let p = builtins.map 42; in p (builtins.throw \"late\")"),
+    );
+    // Unapplied partial builtin must NEVER force its first argument.
+    try testing.expectEqual(
+        @as(i64, 1),
+        (try ev.evaluate("let p = builtins.add (builtins.throw \"never\"); in 1")).asInt(),
+    );
+}

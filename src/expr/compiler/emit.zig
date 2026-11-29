@@ -244,6 +244,29 @@ pub fn emitArgOrLit(self: *Compiler, id: InternId) !void {
     try emitInternOp(self, .arg_or_lit, .arg_or_lit_w, id);
 }
 
+/// Emit `arg_or_jump[_w] <name_id> <jump_placeholder>` and return the byte
+/// offset of the 4-byte jump placeholder for `patchJumpAt`.
+pub fn emitArgOrJump(self: *Compiler, id: InternId) !usize {
+    try emitInternOp(self, .arg_or_jump, .arg_or_jump_w, id);
+    const jump_operand_offset = self.builder.code.items.len;
+    try self.builder.writeU32(self.allocator, 0);
+    return jump_operand_offset;
+}
+
+/// Patch a 4-byte relative jump operand stored at `jump_operand_offset` so it
+/// targets `target_offset` (`relative = target_offset - (jump_operand_offset + 4)`).
+pub fn patchJumpAt(self: *Compiler, jump_operand_offset: usize, target_offset: usize) void {
+    const next_instruction = jump_operand_offset + 4;
+    const relative: u32 = @intCast(target_offset - next_instruction);
+    self.builder.code.items[jump_operand_offset] = @truncate(relative);
+    self.builder.code.items[jump_operand_offset + 1] = @truncate(relative >> 8);
+    self.builder.code.items[jump_operand_offset + 2] = @truncate(relative >> 16);
+    self.builder.code.items[jump_operand_offset + 3] = @truncate(relative >> 24);
+    if (target_offset == self.builder.code.items.len) {
+        self.builder.last_op_offset = null;
+    }
+}
+
 pub fn writeInternId(self: *Compiler, id: InternId, wide: bool) !void {
     try bytecode.writeInternId(&self.builder.code, self.allocator, id, wide);
 }

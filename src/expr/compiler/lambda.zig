@@ -384,8 +384,9 @@ fn compileDirectlyAppliedMultiLambda(
 }
 
 /// Walk enclosing compilers to see if `head_raw` is an unshadowed identifier
-/// referring to an enclosing self-recursive `let`-bound lambda of arity `arity`.
-/// Returns its strict-parameter bitmask, or 0 if not a matching self-call.
+/// referring to a known local `let`-bound lambda or enclosing self-recursive
+/// lambda of arity `arity`. Returns its strict-parameter bitmask, or 0 if not
+/// a matching known call.
 fn resolveSelfRecursiveStrictMask(self: *Compiler, head_raw: *const Node, arity: usize) !u8 {
     const head = unwrapParens(head_raw);
     if (head.tag != .identifier) return 0;
@@ -397,7 +398,18 @@ fn resolveSelfRecursiveStrictMask(self: *Compiler, head_raw: *const Node, arity:
 
     var cur: ?*const Compiler = self;
     while (cur) |c| : (cur = c.parent) {
-        if (scope.resolveLocalId(c, name_id) != null) return 0;
+        if (scope.resolveLocalId(c, name_id)) |local_slot| {
+            var i: usize = c.known_fns.items.len;
+            while (i > 0) {
+                i -= 1;
+                const kf = c.known_fns.items[i];
+                if (kf.name_id == name_id and kf.slot == local_slot) {
+                    if (kf.arity != arity) return 0;
+                    return if (arity == 1) (if (kf.forces_first) 1 else 0) else kf.strict_mask;
+                }
+            }
+            return 0;
+        }
         if (c.self_rec_name) |rec_name| {
             if (rec_name == name_id) {
                 return if (c.self_rec_arity == arity) c.self_rec_strict_mask else 0;
@@ -680,6 +692,11 @@ pub fn compileLambda(self: *Compiler, node: *const Node) !void {
     const child_chunk = try child_builder.finish(self.persistent, child.slot_count);
     const child_id = try child.registerChunk(child_chunk);
     try emit.emitClosureWithCaptures(self, child_id, child.captures.items);
+    self.last_compiled_fn = .{
+        .arity = @intCast(n),
+        .strict_mask = strict_mask,
+        .forces_first = n1_forces_first,
+    };
 }
 
 pub fn compileLambdaAttrs(self: *Compiler, node: *const Node) !void {
@@ -840,6 +857,11 @@ pub fn compileLambdaAttrs(self: *Compiler, node: *const Node) !void {
     const child_chunk = try child_builder.finish(self.persistent, child.slot_count);
     const child_id = try child.registerChunk(child_chunk);
     try emit.emitClosureWithCaptures(self, child_id, child.captures.items);
+    self.last_compiled_fn = .{
+        .arity = 1,
+        .strict_mask = 1,
+        .forces_first = true,
+    };
 }
 
 const OptParamRefMarker = struct {
@@ -926,6 +948,25 @@ fn compileAttrParam(self: *Compiler, arg_slot: u16, name_id: InternId, default: 
             try emit.emitArgOrLit(self, name_id);
             return;
         }
+        // Check whether `name_id` is already present in `args` BEFORE creating
+        // a default thunk: when supplied by the caller (the common case in
+        // nixpkgs/NixOS), binds the stored attr value directly with zero thunk
+        // allocation and zero wrapper chunk; when absent, falls through to emit
+        // one lazy thunk for `default_expr` (preserving Nix's `<CODE>` print and
+        // lazy error semantics). Suppress creation-time speculation on the
+        // absent default thunk (matching the prior wrapper thunk) and exclude
+        // prologue bytes from `scheduling_weight` so large formal lists do not
+        // tip small lambdas over `speculation_min_code_bytes`.
+        const before = self.builder.code.items.len;
+        try emit.emitGetLocal(self, arg_slot);
+        const jump_pos = try emit.emitArgOrJump(self, name_id);
+        const prev_suppress = self.suppress_direct_child_speculation;
+        self.suppress_direct_child_speculation = true;
+        defer self.suppress_direct_child_speculation = prev_suppress;
+        try thunks.compileThunk(self, default_expr);
+        emit.patchJumpAt(self, jump_pos, self.builder.code.items.len);
+        self.builder.prologue_code_bytes += @intCast(self.builder.code.items.len - before);
+        return;
     }
     try compileAttrParamThunk(self, arg_slot, name_id, default);
 }

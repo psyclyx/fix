@@ -179,28 +179,55 @@ pub fn makeBytecodeThunkFromCaptures(self: *VM, chunk_id: ChunkId, descriptors: 
     try stack.push(self, Value.thunk(id));
 }
 
-/// Does `callee` force its argument to WHNF? True for a closure whose
-/// chunk's body must-forces its parameter (`strict_param`). Conservative
-/// (false) for builtins, builtin-closures, and callable attrsets — those
-/// keep the lazy thunk. Cheap: one closure load + one chunk lookup, both
-/// of which `doCall` performs again immediately after.
+/// Does `callee` unconditionally force its next argument to WHNF before any
+/// other error or effect? True for strict closures, strict arity-1 builtins,
+/// saturated strict builtin-closures / partial applications whose earlier
+/// arguments are already WHNF, and 1-level forwarding closures (`x: f x`).
 pub fn calleeForcesArg(self: *VM, callee: Value) bool {
-    if (!callee.isNixClosure()) return false;
-    const cl = closureRef(self, callee) catch return false;
-    const slot = self.registry.slot(cl.chunk_id) orelse return false;
-    if (slot.strict_param) return true;
-    // Forwarding `x: f x`: forces x iff the captured `f` (an upvalue we
-    // hold here) forces its own argument. One level — enough to catch
-    // wrappers around directly-strict functions.
-    if (slot.strictViaUpvalue()) |idx| {
-        if (idx < cl.upvalues.len) {
-            const f = cl.upvalues[idx];
-            if (f.isNixClosure()) {
-                const fcl = closureRef(self, f) catch return false;
-                const fslot = self.registry.slot(fcl.chunk_id) orelse return false;
-                return fslot.strict_param;
+    if (callee.isNixClosure()) {
+        const cl = closureRef(self, callee) catch return false;
+        const slot = self.registry.slot(cl.chunk_id) orelse return false;
+        if (slot.strict_param) return true;
+        // Forwarding `x: f x`: forces x iff the captured `f` (an upvalue we
+        // hold here) forces its own argument. One level — enough to catch
+        // wrappers around directly-strict functions and arity-1 builtins.
+        if (slot.strictViaUpvalue()) |idx| {
+            if (idx < cl.upvalues.len) {
+                const f = cl.upvalues[idx];
+                if (f.isNixClosure()) {
+                    const fcl = closureRef(self, f) catch return false;
+                    const fslot = self.registry.slot(fcl.chunk_id) orelse return false;
+                    return fslot.strict_param;
+                }
+                if (f.isBuiltin()) return rt_builtins.strictArity1(@enumFromInt(f.asBuiltinId()));
             }
         }
+        return false;
+    }
+    if (callee.isBuiltin()) {
+        return rt_builtins.strictArity1(@enumFromInt(callee.asBuiltinId()));
+    }
+    if (callee.isBuiltinClosure()) {
+        const bc = self.heap.getBuiltinClosure(callee.asObjectId()) catch return false;
+        const bid: rt_builtins.BuiltinId = @enumFromInt(bc.builtin_id);
+        if (bc.args.len + 1 != rt_builtins.arity(bid)) return false;
+        if (!rt_builtins.strictLastArg(bid)) return false;
+        for (bc.args) |a| {
+            if (a.isThunk()) return false;
+        }
+        return true;
+    }
+    if (callee.isPartialApp()) {
+        const pa = self.heap.getPartialApp(callee.asObjectId()) catch return false;
+        if (!pa.func.isNixClosure()) return false;
+        const cl = closureRef(self, pa.func) catch return false;
+        const ch = self.registry.get(cl.chunk_id) orelse return false;
+        if (pa.args.len + 1 != ch.arity or pa.args.len >= 8) return false;
+        if ((ch.strict_params & (@as(u8, 1) << @as(u3, @intCast(pa.args.len)))) == 0) return false;
+        for (pa.args) |a| {
+            if (a.isThunk()) return false;
+        }
+        return true;
     }
     return false;
 }

@@ -115,6 +115,8 @@ fn compileLetInBody(self: *Compiler, node: *const Node, tail_body: bool) anyerro
     const let_in = target.data.let_in;
 
     try scope.beginScope(self);
+    const known_fn_mark = self.known_fns.items.len;
+    defer self.known_fns.shrinkRetainingCapacity(known_fn_mark);
 
     var plan = try LetPlan.init(self, let_in.bindings, let_in.body);
     defer plan.deinit(self.allocator);
@@ -313,6 +315,19 @@ const LetPlan = struct {
     }
 };
 
+fn recordKnownFnBinding(self: *Compiler, name_id: InternId, slot: u16, expr: *const Node) !void {
+    const meta = self.last_compiled_fn orelse return;
+    const u = ast.unwrapParens(expr);
+    if (u.tag != .lambda and u.tag != .lambda_attrs) return;
+    try self.known_fns.append(self.allocator, .{
+        .name_id = name_id,
+        .slot = slot,
+        .arity = meta.arity,
+        .strict_mask = meta.strict_mask,
+        .forces_first = meta.forces_first,
+    });
+}
+
 fn declareBindingSlots(self: *Compiler, bindings: []const Node.Binding, plan: LetPlan) !void {
     for (bindings, plan.kinds, 0..) |binding, kind, index| {
         if (!plan.groups.firstAt(index)) continue;
@@ -324,8 +339,10 @@ fn declareBindingSlots(self: *Compiler, bindings: []const Node.Binding, plan: Le
             .literal => {
                 const leaf = plan.groups.singleLeaf(bindings, index).?;
                 self.armRecursiveName(name_id);
+                self.last_compiled_fn = null;
                 try access.compileContainerValue(self, leaf.expr, .{});
                 try emit.emitSetLocal(self, slot);
+                try recordKnownFnBinding(self, name_id, slot, leaf.expr);
             },
             .uncaptured => {},
             .needs_cell => try emit.emitInitCellSlot(self, slot),
@@ -367,9 +384,11 @@ fn emitBindingInitializers(
         const name = attr_names.span(self, binding.path[0]);
         const slot = scope.resolveLocal(self, name) orelse return error.UndefinedVariable;
         self.armRecursiveName(plan.name_ids[index]);
+        self.last_compiled_fn = null;
         try self.compileNode(leaf.expr);
         self.name_hint = null;
         try emit.emitSetLocal(self, slot);
+        try recordKnownFnBinding(self, plan.name_ids[index], slot, leaf.expr);
     }
 
     // Pass 2 — lazy siblings in dependency-first SCC order: every acyclic
@@ -405,11 +424,15 @@ fn emitBindingInitializers(
         }
 
         self.armRecursiveName(plan.name_ids[index]);
+        self.last_compiled_fn = null;
         try compileLetRootBinding(self, bindings, plan.groups.members(index), slot, plan.eager[index], inherit_source_slot);
         switch (kind) {
             .needs_cell => try emit.emitSetCellLocal(self, slot),
             .uncaptured => try emit.emitSetLocal(self, slot),
             .literal, .unreferenced => unreachable,
+        }
+        if (plan.groups.singleLeaf(bindings, index)) |leaf| {
+            try recordKnownFnBinding(self, plan.name_ids[index], slot, leaf.expr);
         }
     }
 
@@ -422,9 +445,11 @@ fn emitBindingInitializers(
         const name = attr_names.span(self, binding.path[0]);
         const slot = scope.resolveLocal(self, name) orelse return error.UndefinedVariable;
         self.armRecursiveName(plan.name_ids[index]);
+        self.last_compiled_fn = null;
         try self.compileNode(leaf.expr);
         self.name_hint = null;
         try emit.emitSetLocal(self, slot);
+        try recordKnownFnBinding(self, plan.name_ids[index], slot, leaf.expr);
     }
 }
 

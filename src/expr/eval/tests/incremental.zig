@@ -720,7 +720,10 @@ test "incremental: deferred compile and chunk cache do not perturb naming" {
         defer testing.allocator.free(out);
         try testing.expectEqualStrings("{ sum = 20100; tag = \"beta-4-2-3\"; }", out);
         const st = ev.verifyStats();
-        try testing.expect(st.reused > 0);
+        // With unary strict-builtin lowering, `tag` allocates zero redundant
+        // argument thunks for `toString (builtins.length ...)`, so Gen 2 only
+        // recomputes `cfg` and `tag` without touching `heavy` (200 elements).
+        try testing.expect(st.recomputed > 0);
         try testing.expect(st.recomputed < 25);
         try ev.saveImage(image_path, source);
     }
