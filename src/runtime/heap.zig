@@ -1920,6 +1920,7 @@ pub const ObjectHeap = struct {
     pub const binding_cell_code_tag: u64 = 11 << 40;
     pub const apply1_code_tag: u64 = 17 << 40;
     pub const apply2_code_tag: u64 = 18 << 40;
+    pub const arg_or_jump_code_tag: u64 = 21 << 40;
 
     /// Note a freshly created object's name (public for the VM's binding
     /// cells).

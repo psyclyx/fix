@@ -1776,3 +1776,60 @@ test "incremental: lazy MappedList and GenList persist sparse slots across base+
         try testing.expectEqualStrings(want, out);
     }
 }
+
+test "incremental: arg_or_jump preserves nominal reuse and early cutoff on edited optional formals" {
+    const a = testing.allocator;
+    var p = try Project.init();
+    defer p.deinit();
+
+    // Models `nixpkgs/nixos/default.nix`: non-literal optional formals
+    // (`configuration ? {}`, `extra ? []`) lower to `arg_or_jump`. Editing a
+    // single field in the caller's `configuration` attrset must update the
+    // optional-formal cell in place so `base` early-cutoffs and `heavy` is not
+    // recomputed.
+    try p.write("eval_cfg.nix",
+        \\{ configuration ? {}, extra ? [] }:
+        \\let
+        \\  base = configuration.base;
+        \\  heavy = builtins.foldl' (acc: x: acc + x) 0 (builtins.genList (i: i + base) 200);
+        \\  host = configuration.hostName;
+        \\in { inherit heavy host; extraLen = builtins.length extra; }
+    );
+    try p.write("top.nix",
+        \\(import ./eval_cfg.nix) {
+        \\  configuration = { base = 1; hostName = "alpha"; };
+        \\}
+    );
+
+    const source = try p.importSource(a, "top.nix");
+    defer a.free(source);
+    const image_path = try std.fs.path.join(a, &.{ p.root, "arg_or_jump.img" });
+    defer a.free(image_path);
+
+    {
+        const out = try imageStep(source, image_path, 0, false);
+        defer a.free(out);
+        try testing.expectEqualStrings("{ extraLen = 0; heavy = 20100; host = \"alpha\"; }", out);
+    }
+
+    try p.write("top.nix",
+        \\(import ./eval_cfg.nix) {
+        \\  configuration = { base = 1; hostName = "beta"; };
+        \\}
+    );
+    {
+        var ev = try Engine.init(a, .{ .worker_count = 0 });
+        defer ev.deinit();
+        ev.setFileIo(std.testing.io);
+        try ev.enableIncremental();
+        try testing.expectEqual(.loaded, try ev.loadImage(image_path, source));
+        _ = try ev.beginRevision();
+        const out = try render(&ev, source);
+        defer a.free(out);
+        try testing.expectEqualStrings("{ extraLen = 0; heavy = 20100; host = \"beta\"; }", out);
+        const st = ev.verifyStats();
+        try testing.expect(st.reused > 0);
+        try testing.expect(st.cut_off > 0);
+        try testing.expect(st.recomputed < 30);
+    }
+}

@@ -1629,6 +1629,21 @@ pub fn makeCell(self: *VM, val: Value) !Value {
     return Value.thunk(id);
 }
 
+/// Incremental-only pass-through cell for `arg_or_jump`: keeps a stable
+/// in-place-updatable thunk `ObjectId` across revisions when a supplied
+/// optional-formal argument (e.g. NixOS's `configuration` attrset) changes,
+/// preserving nominal reuse for downstream closures and thunks.
+pub noinline fn makeNamedArgCell(self: *VM, val: Value, name_id: types.InternId) !Value {
+    const id = try self.heap.addNamedThunk(
+        Thunk.initPassThrough(val),
+        ObjectHeap.arg_or_jump_code_tag | name_id,
+        &.{val},
+        0,
+    );
+    recordCreatePassThrough(self, id);
+    return Value.thunk(id);
+}
+
 /// Allocate a recursive-let binding cell. The cell is born claimed by
 /// the calling fiber so concurrent forces see BUSY and park instead
 /// of CAS-claiming the placeholder. The corresponding `cell_set`

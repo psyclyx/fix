@@ -1294,7 +1294,10 @@ fn argOrJumpOp(comptime wide: bool) HandlerFn {
             const attrs = try force.forceValue(vm, vm.stack[vm.sp - 1]);
             if (attrs.isAttrs()) {
                 if (try access.lookupAttrOpt(vm, attrs.asObjectId(), name_id)) |val| {
-                    vm.stack[vm.sp - 1] = val;
+                    vm.stack[vm.sp - 1] = if (vm.incremental != null)
+                        try force.makeNamedArgCell(vm, val, name_id)
+                    else
+                        val;
                     return dispatch(vm, frame, code, next_ip + @as(usize, offset), stop_depth);
                 }
             }
