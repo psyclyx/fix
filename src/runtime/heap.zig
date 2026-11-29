@@ -1021,8 +1021,15 @@ pub const HeapLocal = struct {
     object_reuse_hits: u64 = 0,
     object_reuse_misses: u64 = 0,
     object_fresh_refills: u64 = 0,
+    /// Per-worker direct-mapped L1 caches for static literal sites and merge
+    /// plans (allocated lazily on first use). Zero atomics on hit and inline
+    /// `names_segment`/`names_offset` to skip `ShapeTable.entries` on every hit.
+    shape_site_l1: ?*[shapes_mod.site_l1_len]shapes_mod.LocalSiteEntry = null,
+    merge_plan_l1: ?*[shapes_mod.plan_l1_len]shapes_mod.LocalPlanEntry = null,
 
     fn deinit(self: *HeapLocal, allocator: std.mem.Allocator) void {
+        if (self.shape_site_l1) |p| allocator.destroy(p);
+        if (self.merge_plan_l1) |p| allocator.destroy(p);
         self.inc_edges_default.deinit(allocator);
         self.gc_free_objects.deinit(allocator);
         inline for (range_stores) |row|
@@ -2600,6 +2607,8 @@ pub const ObjectHeap = struct {
         self: *ObjectHeap,
         range: ValueRange,
         shape_id: ShapeId,
+        names_segment: u8,
+        names_offset: u32,
         positions: AttrPositions,
     ) !ObjectId {
         if (range.len == 0 and positions.len == 0) if (self.empty_attrs_id) |id| {
@@ -2609,8 +2618,7 @@ pub const ObjectHeap = struct {
             if (positions.heapLen() != 0) self.releaseAttrPositions(positions.heapRange());
             return err;
         };
-        const se = self.shapes.entry(shape_id);
-        return self.commitObjectSlot(object, Object.initShapedAttrs(range, shape_id, se.names_segment, se.names_offset, positions));
+        return self.commitObjectSlot(object, Object.initShapedAttrs(range, shape_id, names_segment, names_offset, positions));
     }
 
     pub fn attrsMutSlice(self: *ObjectHeap, pending: PendingAttrs) AttrsViewMut {
@@ -4535,12 +4543,133 @@ pub const ObjectHeap = struct {
             try self.mergeAttrPositions(left_id, right_id, self.shapedAttrsViewOf(right_obj));
         errdefer if (positions.len != 0) self.releaseAttrPositions(positions);
 
-        const se = self.shapes.entry(plan.out_shape);
         return self.noteNamed(
-            self.commitObjectSlot(pending, Object.initShapedAttrs(range, plan.out_shape, se.names_segment, se.names_offset, AttrPositions.fromRange(positions))),
+            self.commitObjectSlot(pending, Object.initShapedAttrs(range, plan.out_shape, plan.out_names_segment, plan.out_names_offset, AttrPositions.fromRange(positions))),
             name,
             sig,
         );
+    }
+
+    pub inline fn lookupSiteL1(self: *ObjectHeap, chunk_id: ChunkId, ip: u32) ?*const shapes_mod.LocalSiteEntry {
+        const table = self.currentLocal().shape_site_l1 orelse return null;
+        const entry = &table[shapes_mod.siteL1Index(chunk_id, ip)];
+        if (entry.key == shapes_mod.siteCacheKey(chunk_id, ip)) return entry;
+        return null;
+    }
+
+    pub noinline fn storeSiteL1(
+        self: *ObjectHeap,
+        chunk_id: ChunkId,
+        ip: u32,
+        shape_id: ShapeId,
+        names_segment: u8,
+        names_offset: u32,
+        kind: shapes_mod.SiteCacheResult.Kind,
+        payload: u32,
+    ) void {
+        const local = self.currentLocal();
+        const table = local.shape_site_l1 orelse blk: {
+            const alloc = self.allocator.create([shapes_mod.site_l1_len]shapes_mod.LocalSiteEntry) catch return;
+            for (alloc) |*s| s.* = .{};
+            local.shape_site_l1 = alloc;
+            break :blk alloc;
+        };
+        table[shapes_mod.siteL1Index(chunk_id, ip)] = .{
+            .key = shapes_mod.siteCacheKey(chunk_id, ip),
+            .shape_id = shape_id,
+            .names_offset = names_offset,
+            .payload = payload,
+            .names_segment = names_segment,
+            .kind = kind,
+        };
+    }
+
+    pub inline fn lookupMergePlanL1(self: *ObjectHeap, left_shape: ShapeId, right_shape: ShapeId) ?u32 {
+        const table = self.currentLocal().merge_plan_l1 orelse return null;
+        const entry = &table[shapes_mod.planL1Index(left_shape, right_shape)];
+        if (entry.key == shapes_mod.planCacheKey(left_shape, right_shape)) return entry.plan_id;
+        return null;
+    }
+
+    pub noinline fn storeMergePlanL1(self: *ObjectHeap, left_shape: ShapeId, right_shape: ShapeId, plan_id: u32) void {
+        const local = self.currentLocal();
+        const table = local.merge_plan_l1 orelse blk: {
+            const alloc = self.allocator.create([shapes_mod.plan_l1_len]shapes_mod.LocalPlanEntry) catch return;
+            for (alloc) |*s| s.* = .{};
+            local.merge_plan_l1 = alloc;
+            break :blk alloc;
+        };
+        table[shapes_mod.planL1Index(left_shape, right_shape)] = .{
+            .key = shapes_mod.planCacheKey(left_shape, right_shape),
+            .plan_id = plan_id,
+        };
+    }
+
+    /// Build a `.shaped_attrs` object using pre-resolved `(names_segment,
+    /// names_offset)` from the per-worker L1 site cache (zero `ShapeTable.entries`
+    /// chase on the hot path).
+    pub fn addShapedAttrsDirect(
+        self: *ObjectHeap,
+        shape_id: ShapeId,
+        names_segment: u8,
+        names_offset: u32,
+        values: []const Value,
+        positions: AttrPositions,
+    ) !ObjectId {
+        if (values.len == 0) if (self.empty_attrs_id) |id| return id;
+        if (self.incremental != null) return self.addShapedAttrs(shape_id, values, positions);
+        std.debug.assert(positionsSortedByName(self.attrPositionsEntries(positions)));
+        const pending = try self.beginObjectSlot();
+        errdefer self.abortObjectSlot(pending);
+        const range = try self.reserveValuesLocal(@intCast(values.len));
+        @memcpy(self.values.sliceMut(range), values);
+        return self.commitObjectSlot(pending, Object.initShapedAttrs(range, shape_id, names_segment, names_offset, positions));
+    }
+
+    pub fn addShapedAttrsInlinePermDirect(
+        self: *ObjectHeap,
+        shape_id: ShapeId,
+        names_segment: u8,
+        names_offset: u32,
+        values: []const Value,
+        packed_perm: u32,
+        positions: AttrPositions,
+    ) !ObjectId {
+        std.debug.assert(values.len <= 8);
+        if (values.len == 0) if (self.empty_attrs_id) |id| return id;
+        if (self.incremental != null) return self.addShapedAttrsInlinePerm(shape_id, values, packed_perm, positions);
+        std.debug.assert(positionsSortedByName(self.attrPositionsEntries(positions)));
+        const pending = try self.beginObjectSlot();
+        errdefer self.abortObjectSlot(pending);
+        const range = try self.reserveValuesLocal(@intCast(values.len));
+        const dst = self.values.sliceMut(range);
+        var bits = packed_perm;
+        for (dst) |*slot| {
+            slot.* = values[bits & 7];
+            bits >>= 3;
+        }
+        return self.commitObjectSlot(pending, Object.initShapedAttrs(range, shape_id, names_segment, names_offset, positions));
+    }
+
+    pub fn addShapedAttrsPermutedDirect(
+        self: *ObjectHeap,
+        shape_id: ShapeId,
+        names_segment: u8,
+        names_offset: u32,
+        values: []const Value,
+        perm: []const u16,
+        positions: AttrPositions,
+    ) !ObjectId {
+        std.debug.assert(values.len == perm.len);
+        if (values.len == 0) if (self.empty_attrs_id) |id| return id;
+        if (self.incremental != null) return self.addShapedAttrsPermuted(shape_id, values, perm, positions);
+        std.debug.assert(positionsSortedByName(self.attrPositionsEntries(positions)));
+        const pending = try self.beginObjectSlot();
+        errdefer self.abortObjectSlot(pending);
+        const range = try self.reserveValuesLocal(@intCast(values.len));
+        const dst = self.values.sliceMut(range);
+        for (perm, dst) |src_idx, *slot| slot.* = values[src_idx];
+        return self.commitObjectSlot(pending, Object.initShapedAttrs(range, shape_id, names_segment, names_offset, positions));
     }
 
     /// Build a `.shaped_attrs` object whose values are already in canonical

@@ -84,16 +84,20 @@ pub const MergeStep = packed struct(u32) {
 
 /// Precomputed merge schedule for `(shape_L, shape_R)` serving both `//`
 /// (right-biased) and `attrs_merge_strict` (recursive on `.both` collisions).
+/// Embeds `out_names_segment`/`out_names_offset` so merges never chase
+/// `ShapeTable.entries` on every merged attrset allocation.
 pub const MergePlan = extern struct {
     out_shape: ShapeId,
     out_len: u32,
-    steps_segment: u8,
-    has_collisions: bool,
-    _pad: [2]u8 = @splat(0),
     steps_offset: u32,
+    out_names_offset: u32,
+    steps_segment: u8,
+    out_names_segment: u8,
+    has_collisions: bool,
+    _pad: u8 = 0,
 
     comptime {
-        std.debug.assert(@sizeOf(MergePlan) == 16);
+        std.debug.assert(@sizeOf(MergePlan) == 20);
     }
 
     pub inline fn stepsRange(self: *const MergePlan) StepStore.Range {
@@ -172,13 +176,45 @@ comptime {
 const shard_count: usize = 64;
 const shard_mask: usize = shard_count - 1;
 
-/// Lock-free write-once direct-mapped + linear-probe table (8 probes) shared
-/// read-mostly across all workers. Slots transition `0 (empty) -> 1 (filling) ->
-/// key (immutable, bit 63 set)`, so readers never lock and published cache lines
-/// stay in MESI Shared state with zero per-worker L2 duplication.
-pub const site_cache_len: usize = 131_072; // 131K × 16B = 2 MiB virtual (demand-paged, shared across all workers)
-pub const plan_cache_len: usize = 8192; // 8192 × 16B = 128 KiB shared
+/// Per-worker direct-mapped L1 caches (allocated lazily on first use in
+/// `HeapLocal`). Zero atomics on hit and inline `names_segment`/`names_offset`
+/// so hot attrset-literal construction never touches the shared table or
+/// `ShapeTable.entries`.
+pub const site_l1_len: usize = 512; // 512 × 32B = 16 KiB per worker (fits in L1d/L2)
+pub const plan_l1_len: usize = 256; // 256 × 16B = 4 KiB per worker (1 page)
+
+/// Shared write-once L2 backing caches allocated lazily ONLY once a heap has
+/// enough distinct shapes/plans to outgrow the per-worker L1 cache (so small
+/// evaluations pay 0 bytes and 0 page faults).
+pub const site_cache_len: usize = 32_768; // 32K × 16B = 512 KiB shared
+pub const plan_cache_len: usize = 2048; // 2K × 16B = 32 KiB shared
+const site_backing_min_shapes: u32 = 128;
+const plan_backing_min_plans: u32 = 64;
 const cache_max_probes: usize = 16;
+
+pub const LocalSiteEntry = struct {
+    key: u64 = 0,
+    shape_id: ShapeId = 0,
+    names_offset: u32 = 0,
+    payload: u32 = 0,
+    names_segment: u8 = 0,
+    kind: SiteCacheResult.Kind = .identity,
+    _pad: [10]u8 = @splat(0),
+
+    comptime {
+        std.debug.assert(@sizeOf(LocalSiteEntry) == 32);
+    }
+};
+
+pub const LocalPlanEntry = struct {
+    key: u64 = 0,
+    plan_id: u32 = 0,
+    _pad: u32 = 0,
+
+    comptime {
+        std.debug.assert(@sizeOf(LocalPlanEntry) == 16);
+    }
+};
 
 const WriteOnceSlot = struct {
     key: std.atomic.Value(u64) = .init(0),
@@ -209,17 +245,30 @@ pub inline fn packInlinePerm(perm: []const u16) u32 {
     return bits;
 }
 
-inline fn siteCacheKey(chunk_id: types.ChunkId, ip: u32) u64 {
+pub inline fn siteCacheKey(chunk_id: types.ChunkId, ip: u32) u64 {
     return ((@as(u64, chunk_id) << 32) | @as(u64, ip)) | (@as(u64, 1) << 63);
 }
 
-inline fn siteCacheIndex(chunk_id: types.ChunkId, ip: u32) usize {
-    const mixed: u64 = ((@as(u64, chunk_id) *% 0x9E3779B97F4A7C15) ^ (@as(u64, ip) *% 0xBF58476D1CE4E5B9));
-    return @intCast((mixed >> 32) & (site_cache_len - 1));
+inline fn siteCacheHash(chunk_id: types.ChunkId, ip: u32) u64 {
+    return (@as(u64, chunk_id) *% 0x9E3779B97F4A7C15) ^ (@as(u64, ip) *% 0xBF58476D1CE4E5B9);
 }
 
-inline fn planCacheKey(left_shape: ShapeId, right_shape: ShapeId) u64 {
+pub inline fn siteL1Index(chunk_id: types.ChunkId, ip: u32) usize {
+    return @intCast((siteCacheHash(chunk_id, ip) >> 32) & (site_l1_len - 1));
+}
+
+inline fn siteCacheIndex(chunk_id: types.ChunkId, ip: u32) usize {
+    return @intCast((siteCacheHash(chunk_id, ip) >> 32) & (site_cache_len - 1));
+}
+
+pub inline fn planCacheKey(left_shape: ShapeId, right_shape: ShapeId) u64 {
     return ((@as(u64, left_shape) << 32) | @as(u64, right_shape)) | (@as(u64, 1) << 63);
+}
+
+pub inline fn planL1Index(left_shape: ShapeId, right_shape: ShapeId) usize {
+    const shift: u5 = comptime @intCast(32 - @as(u6, std.math.log2_int(u32, plan_l1_len)));
+    const mixed: u32 = (left_shape ^ (right_shape *% 0x9E3779B9)) *% 0x85EBCA6B;
+    return @intCast((mixed >> shift) & (plan_l1_len - 1));
 }
 
 inline fn planCacheIndex(left_shape: ShapeId, right_shape: ShapeId) usize {
@@ -416,7 +465,10 @@ pub const ShapeTable = struct {
         payload: u32,
     ) !void {
         if (shape_id >= 0x100_0000) return;
-        const ptr = self.site_cache.load(.acquire) orelse try self.ensureCache(allocator, &self.site_cache, site_cache_len);
+        const ptr = self.site_cache.load(.acquire) orelse blk: {
+            if (self.entries.count() < site_backing_min_shapes) return;
+            break :blk try self.ensureCache(allocator, &self.site_cache, site_cache_len);
+        };
         const key = siteCacheKey(chunk_id, ip);
         const val = (@as(u64, payload) << 26) | (@as(u64, @intFromEnum(kind)) << 24) | @as(u64, shape_id);
         const start = siteCacheIndex(chunk_id, ip);
@@ -457,7 +509,10 @@ pub const ShapeTable = struct {
         right_shape: ShapeId,
         plan_id: u32,
     ) void {
-        const ptr = self.plan_cache.load(.acquire) orelse (self.ensureCache(allocator, &self.plan_cache, plan_cache_len) catch return);
+        const ptr = self.plan_cache.load(.acquire) orelse blk: {
+            if (self.merge_plans.count() < plan_backing_min_plans) return;
+            break :blk self.ensureCache(allocator, &self.plan_cache, plan_cache_len) catch return;
+        };
         const key = planCacheKey(left_shape, right_shape);
         const start = planCacheIndex(left_shape, right_shape);
         var p: usize = 0;
@@ -627,12 +682,15 @@ pub const ShapeTable = struct {
 
         const steps_range = try self.merge_steps.reserve(allocator, @intCast(out));
         @memcpy(self.merge_steps.sliceMut(steps_range), steps_buf[0..out]);
+        const out_entry = self.entry(out_shape);
         const plan_id = try self.merge_plans.append(allocator, .{
             .out_shape = out_shape,
             .out_len = @intCast(out),
-            .steps_segment = @intCast(steps_range.segment),
-            .has_collisions = has_collisions,
             .steps_offset = steps_range.offset,
+            .out_names_offset = out_entry.names_offset,
+            .steps_segment = @intCast(steps_range.segment),
+            .out_names_segment = out_entry.names_segment,
+            .has_collisions = has_collisions,
         });
         try shard.map.put(allocator, key, plan_id);
         self.insertMergePlanFast(allocator, left_shape, right_shape, plan_id);

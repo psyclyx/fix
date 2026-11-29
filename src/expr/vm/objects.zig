@@ -42,13 +42,19 @@ pub fn buildAttrs(self: *VM, count: u16) !void {
 }
 
 inline fn lookupOrBuildMergePlan(self: *VM, left_shape: types.ShapeId, right_shape: types.ShapeId) !?u32 {
-    if (self.heap.shapes.lookupMergePlanFast(left_shape, right_shape)) |plan_id| return plan_id;
-    return self.heap.shapes.getOrBuildMergePlan(self.heap.allocator, left_shape, right_shape);
+    if (self.heap.lookupMergePlanL1(left_shape, right_shape)) |plan_id| return plan_id;
+    return lookupOrBuildMergePlanCold(self, left_shape, right_shape);
+}
+
+noinline fn lookupOrBuildMergePlanCold(self: *VM, left_shape: types.ShapeId, right_shape: types.ShapeId) !?u32 {
+    const plan_id = (try self.heap.shapes.getOrBuildMergePlan(self.heap.allocator, left_shape, right_shape)) orelse return null;
+    self.heap.storeMergePlanL1(left_shape, right_shape, plan_id);
+    return plan_id;
 }
 
 /// `attrs_new_named*`: entries are compile-time sorted by interned name and
 /// duplicate-free — skip the construction sort and look up the canonical shape
-/// via the shared lock-free write-once site cache (zero per-worker L2 cost).
+/// via the per-worker L1 cache (zero atomics, zero `ShapeTable.entries` chase).
 pub fn buildAttrsNamedSorted(
     self: *VM,
     chunk_id: types.ChunkId,
@@ -61,22 +67,36 @@ pub fn buildAttrsNamedSorted(
     const values = self.stack[start..self.sp];
     const id = if (count == 0)
         try self.heap.addAttrsFromValuesSorted(names, values, positions)
-    else blk: {
-        const shape_id: types.ShapeId = if (self.heap.shapes.lookupSite(chunk_id, ip)) |hit|
-            hit.shape_id
-        else shape_blk: {
-            const sid = try self.heap.shapes.intern(self.heap.allocator, names);
-            try self.heap.shapes.insertSite(self.heap.allocator, chunk_id, ip, sid, .identity, 0);
-            break :shape_blk sid;
-        };
-        break :blk try self.heap.addShapedAttrs(shape_id, values, positions);
-    };
+    else if (self.heap.lookupSiteL1(chunk_id, ip)) |hit|
+        try self.heap.addShapedAttrsDirect(hit.shape_id, hit.names_segment, hit.names_offset, values, positions)
+    else
+        try buildAttrsNamedSortedCold(self, chunk_id, ip, names, values, positions);
     if (comptime prof.enabled) {
         prof_census.ctxInc(&prof_math.shapes.created_static_named, 1);
         prof_census.ctxInc(&prof_math.shapes.entries_static_named, count);
     }
     self.sp = start;
     try stack.push(self, Value.attrs(id));
+}
+
+noinline fn buildAttrsNamedSortedCold(
+    self: *VM,
+    chunk_id: types.ChunkId,
+    ip: u32,
+    names: []const u32,
+    values: []const Value,
+    positions: heap_mod.AttrPositions,
+) !types.ObjectId {
+    const sid: types.ShapeId = if (self.heap.shapes.lookupSite(chunk_id, ip)) |hit|
+        hit.shape_id
+    else blk: {
+        const id = try self.heap.shapes.intern(self.heap.allocator, names);
+        try self.heap.shapes.insertSite(self.heap.allocator, chunk_id, ip, id, .identity, 0);
+        break :blk id;
+    };
+    const se = self.heap.shapes.entry(sid);
+    self.heap.storeSiteL1(chunk_id, ip, sid, se.names_segment, se.names_offset, .identity, 0);
+    return self.heap.addShapedAttrsDirect(sid, se.names_segment, se.names_offset, values, positions);
 }
 
 /// Unsorted twin of `buildAttrsNamedSorted`, dispatched by the
@@ -97,10 +117,10 @@ pub fn buildAttrsNamed(
     const values = self.stack[start..self.sp];
     const id = if (count == 0)
         try self.heap.addAttrsFromValues(names, values, positions)
-    else if (self.heap.shapes.lookupSite(chunk_id, ip)) |hit| switch (hit.kind) {
-        .identity => try self.heap.addShapedAttrs(hit.shape_id, values, positions),
-        .inline_perm => try self.heap.addShapedAttrsInlinePerm(hit.shape_id, values, hit.payload, positions),
-        .external_perm => try self.heap.addShapedAttrsPermuted(hit.shape_id, values, self.heap.shapes.sitePermSlice(hit.payload), positions),
+    else if (self.heap.lookupSiteL1(chunk_id, ip)) |hit| switch (hit.kind) {
+        .identity => try self.heap.addShapedAttrsDirect(hit.shape_id, hit.names_segment, hit.names_offset, values, positions),
+        .inline_perm => try self.heap.addShapedAttrsInlinePermDirect(hit.shape_id, hit.names_segment, hit.names_offset, values, hit.payload, positions),
+        .external_perm => try self.heap.addShapedAttrsPermutedDirect(hit.shape_id, hit.names_segment, hit.names_offset, values, self.heap.shapes.sitePermSlice(hit.payload), positions),
     } else try buildAttrsNamedCold(self, chunk_id, ip, names, values, positions);
     if (comptime prof.enabled) {
         prof_census.ctxInc(&prof_math.shapes.created_static_named, 1);
@@ -118,6 +138,16 @@ noinline fn buildAttrsNamedCold(
     values: []const Value,
     positions: heap_mod.AttrPositions,
 ) !types.ObjectId {
+    if (self.heap.shapes.lookupSite(chunk_id, ip)) |hit| {
+        const se = self.heap.shapes.entry(hit.shape_id);
+        self.heap.storeSiteL1(chunk_id, ip, hit.shape_id, se.names_segment, se.names_offset, hit.kind, hit.payload);
+        return switch (hit.kind) {
+            .identity => self.heap.addShapedAttrsDirect(hit.shape_id, se.names_segment, se.names_offset, values, positions),
+            .inline_perm => self.heap.addShapedAttrsInlinePermDirect(hit.shape_id, se.names_segment, se.names_offset, values, hit.payload, positions),
+            .external_perm => self.heap.addShapedAttrsPermutedDirect(hit.shape_id, se.names_segment, se.names_offset, values, self.heap.shapes.sitePermSlice(hit.payload), positions),
+        };
+    }
+
     const n = names.len;
     var stack_perm: [64]u16 = undefined;
     var stack_names: [64]u32 = undefined;
@@ -156,19 +186,23 @@ noinline fn buildAttrsNamedCold(
     }
 
     const sid = try self.heap.shapes.intern(self.heap.allocator, sorted_names);
+    const se = self.heap.shapes.entry(sid);
     if (is_identity) {
         try self.heap.shapes.insertSite(self.heap.allocator, chunk_id, ip, sid, .identity, 0);
-        return self.heap.addShapedAttrs(sid, values, positions);
+        self.heap.storeSiteL1(chunk_id, ip, sid, se.names_segment, se.names_offset, .identity, 0);
+        return self.heap.addShapedAttrsDirect(sid, se.names_segment, se.names_offset, values, positions);
     }
     if (n <= 8) {
         const packed_perm = shapes_mod.packInlinePerm(perm);
         try self.heap.shapes.insertSite(self.heap.allocator, chunk_id, ip, sid, .inline_perm, packed_perm);
-        return self.heap.addShapedAttrsInlinePerm(sid, values, packed_perm, positions);
+        self.heap.storeSiteL1(chunk_id, ip, sid, se.names_segment, se.names_offset, .inline_perm, packed_perm);
+        return self.heap.addShapedAttrsInlinePermDirect(sid, se.names_segment, se.names_offset, values, packed_perm, positions);
     }
 
     const perm_idx = try self.heap.shapes.addSitePerm(self.heap.allocator, perm);
     try self.heap.shapes.insertSite(self.heap.allocator, chunk_id, ip, sid, .external_perm, perm_idx);
-    return self.heap.addShapedAttrsPermuted(sid, values, perm, positions);
+    self.heap.storeSiteL1(chunk_id, ip, sid, se.names_segment, se.names_offset, .external_perm, perm_idx);
+    return self.heap.addShapedAttrsPermutedDirect(sid, se.names_segment, se.names_offset, values, perm, positions);
 }
 
 pub fn buildAttrsSorted(self: *VM, count: u16, positions: []const heap_mod.AttrPosEntry) !void {
@@ -286,7 +320,7 @@ pub fn mergeAttrLiteralObjects(self: *VM, left_id: types.ObjectId, right_id: typ
                     prof_census.ctxInc(&prof_census.merge_ops.strict_key_passthrough, plan.out_len);
                 }
                 const positions = try self.heap.mergeAttrPositionsStrict(left_id, right_id);
-                return self.heap.publishMergedShapedAttrsWithPositions(reserved, plan.out_shape, positions);
+                return self.heap.publishMergedShapedAttrsWithPositions(reserved, plan.out_shape, plan.out_names_segment, plan.out_names_offset, positions);
             }
 
             const gc_roots = force.rootsBegin(self);
@@ -317,7 +351,7 @@ pub fn mergeAttrLiteralObjects(self: *VM, left_id: types.ObjectId, right_id: typ
                 prof_census.ctxInc(&prof_census.merge_ops.strict_key_passthrough, plan.out_len - collisions);
             }
             const positions = try self.heap.mergeAttrPositionsStrict(left_id, right_id);
-            return self.heap.publishMergedShapedAttrsWithPositions(reserved, plan.out_shape, positions);
+            return self.heap.publishMergedShapedAttrsWithPositions(reserved, plan.out_shape, plan.out_names_segment, plan.out_names_offset, positions);
         }
     }
 
