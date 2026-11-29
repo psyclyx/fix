@@ -730,9 +730,65 @@ pub fn builtinFoldlGenList(self: *VM, op_arg: Value, nul_arg: Value, fn_arg: Val
     const acc_scope = vm_force.rootsBegin(self);
     defer vm_force.rootsEnd(self, acc_scope);
 
+    // Trivial `genList` generators (`i: i`, `_: C`) produce WHNF values
+    // directly with zero possibility of error or divergence, so we never need
+    // `Apply1` thunks or generator frames even when `op` is non-strict in its
+    // element argument.
+    const hf = try lists.hoistFunc1(self, func);
+    const strict_acc = hop.isStrictAcc();
+    if (hf == .identity) {
+        if (hop == .closure2) {
+            const ocl = hop.closure2;
+            var i: usize = 0;
+            while (i < n) : (i += 1) {
+                if (i & 8191 == 0 and vm_force.specBailRequested(self)) return error.SpeculativeBail;
+                if (strict_acc and acc.isThunk()) acc = try vm_force.forceValue(self, acc);
+                try vm_stack.push(self, acc);
+                try vm_stack.push(self, Value.int(@intCast(i)));
+                const oraw = try vm_closures.runIsolatedFrame(self, ocl.chunk, ocl.closure.chunk_id, 2, ocl.closure.upvalues, ocl.closure.owner, true);
+                acc = try vm_force.forceValue(self, oraw);
+                vm_force.rootsEnd(self, acc_scope);
+                vm_force.rootKeep(self, acc);
+            }
+            return acc;
+        }
+        var i: usize = 0;
+        while (i < n) : (i += 1) {
+            if (i & 8191 == 0 and vm_force.specBailRequested(self)) return error.SpeculativeBail;
+            acc = try stepFoldGeneral(self, hop, acc, Value.int(@intCast(i)));
+            vm_force.rootsEnd(self, acc_scope);
+            vm_force.rootKeep(self, acc);
+        }
+        return acc;
+    }
+    if (hf == .constant) {
+        const elem = hf.constant;
+        if (hop == .closure2) {
+            const ocl = hop.closure2;
+            var i: usize = 0;
+            while (i < n) : (i += 1) {
+                if (i & 8191 == 0 and vm_force.specBailRequested(self)) return error.SpeculativeBail;
+                if (strict_acc and acc.isThunk()) acc = try vm_force.forceValue(self, acc);
+                try vm_stack.push(self, acc);
+                try vm_stack.push(self, elem);
+                const oraw = try vm_closures.runIsolatedFrame(self, ocl.chunk, ocl.closure.chunk_id, 2, ocl.closure.upvalues, ocl.closure.owner, true);
+                acc = try vm_force.forceValue(self, oraw);
+                vm_force.rootsEnd(self, acc_scope);
+                vm_force.rootKeep(self, acc);
+            }
+            return acc;
+        }
+        var i: usize = 0;
+        while (i < n) : (i += 1) {
+            if (i & 8191 == 0 and vm_force.specBailRequested(self)) return error.SpeculativeBail;
+            acc = try stepFoldGeneral(self, hop, acc, elem);
+            vm_force.rootsEnd(self, acc_scope);
+            vm_force.rootKeep(self, acc);
+        }
+        return acc;
+    }
+
     if (hop.isStrictElem()) {
-        const hf = try lists.hoistFunc1(self, func);
-        const strict_acc = hop.isStrictAcc();
         if (hf == .closure1 and hop == .closure2) {
             const fcl = hf.closure1;
             const ocl = hop.closure2;

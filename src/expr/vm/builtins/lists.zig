@@ -362,9 +362,68 @@ pub fn closure1ForcesArg(self: *VM, closure: vm_closures.ClosureRef) bool {
     return false;
 }
 
-/// Hoisted 1-arg callable for fused list/string loops: resolves 1-arg Nix
-/// closures and saturated multi-arg partial applications once outside the loop.
+const TrivialFunc1 = union(enum) {
+    identity,
+    constant: Value,
+};
+
+/// Classify trivial 1-arg lambdas whose body needs no VM frame:
+/// - identity `i: i` (`loc_get_ret #0; halt`)
+/// - constant literal `_: C` (`push_const_ret #idx; halt` or `push_null/true/false; ret; halt`)
+/// - constant non-thunk capture `_: up` (`up_get_ret #idx; halt`, outside incremental mode)
+fn classifyTrivialFunc1(self: *const VM, func: Value) ?TrivialFunc1 {
+    if (func.isFunction()) {
+        const slot = self.registry.slot(func.asFunctionChunkId()) orelse return null;
+        const ch = slot.ptr;
+        if (ch.arity != 1 or ch.code.len < 3) return null;
+        const op0: opcode_mod.OpCode = @enumFromInt(ch.code[0]);
+        if (op0 == .loc_get_ret and ch.code.len == 3 and ch.code[1] == 0 and
+            @as(opcode_mod.OpCode, @enumFromInt(ch.code[2])) == .halt)
+        {
+            return .identity;
+        }
+        if (op0 == .push_const_ret and ch.code.len == 4 and
+            @as(opcode_mod.OpCode, @enumFromInt(ch.code[3])) == .halt)
+        {
+            const idx = std.mem.readInt(u16, ch.code[1..3], .little);
+            if (idx < ch.constants.len) return .{ .constant = ch.constants[idx] };
+        }
+        if ((op0 == .push_null or op0 == .push_true or op0 == .push_false) and ch.code.len == 3 and
+            @as(opcode_mod.OpCode, @enumFromInt(ch.code[1])) == .ret and
+            @as(opcode_mod.OpCode, @enumFromInt(ch.code[2])) == .halt)
+        {
+            return .{ .constant = switch (op0) {
+                .push_null => Value.null_val,
+                .push_true => Value.boolVal(true),
+                .push_false => Value.boolVal(false),
+                else => unreachable,
+            } };
+        }
+        return null;
+    }
+    if (self.incremental == null and func.isClosure()) {
+        const cl = self.heap.getClosure(func.asObjectId()) catch return null;
+        const slot = self.registry.slot(cl.chunk_id) orelse return null;
+        const ch = slot.ptr;
+        if (ch.arity == 1 and ch.code.len == 4 and
+            @as(opcode_mod.OpCode, @enumFromInt(ch.code[0])) == .up_get_ret and
+            @as(opcode_mod.OpCode, @enumFromInt(ch.code[3])) == .halt)
+        {
+            const idx = std.mem.readInt(u16, ch.code[1..3], .little);
+            if (idx < cl.upvalues.len and !cl.upvalues[idx].isThunk()) {
+                return .{ .constant = cl.upvalues[idx] };
+            }
+        }
+    }
+    return null;
+}
+
+/// Hoisted 1-arg callable for fused list/string loops: resolves trivial
+/// identity/constant lambdas, 1-arg Nix closures, and saturated multi-arg
+/// partial applications once outside the loop.
 pub const HoistedFunc1 = union(enum) {
+    identity,
+    constant: Value,
     closure1: struct {
         closure: vm_closures.ClosureRef,
         chunk: *const Chunk,
@@ -379,6 +438,12 @@ pub const HoistedFunc1 = union(enum) {
 };
 
 pub fn hoistFunc1(self: *VM, func: Value) !HoistedFunc1 {
+    if (classifyTrivialFunc1(self, func)) |triv| {
+        return switch (triv) {
+            .identity => .identity,
+            .constant => |v| .{ .constant = v },
+        };
+    }
     if (func.isNixClosure()) {
         const closure = try vm_closures.closureRef(self, func);
         const ch = self.registry.get(closure.chunk_id) orelse return error.InvalidChunk;
@@ -408,6 +473,8 @@ pub fn hoistFunc1(self: *VM, func: Value) !HoistedFunc1 {
 
 pub fn evalHoistedFunc1(self: *VM, hf: HoistedFunc1, item: Value) !Value {
     switch (hf) {
+        .identity => return vm_force.forceValue(self, item),
+        .constant => |val| return val,
         .closure1 => |cl| {
             const arg = if (cl.strict_arg) try vm_force.forceValue(self, item) else item;
             try vm_stack.push(self, arg);
@@ -853,52 +920,19 @@ pub fn builtinGenList(self: *VM, fn_arg: Value, count_arg: Value) !Value {
         prof_census.ctxInc(&prof_math.fusion.genlist_items, len);
     }
 
-    // Direct fast paths for zero-capture trivial 1-arg lambdas:
-    // - identity `i: i` (`loc_get_ret #0; halt`) -> `[0, 1, ..., len-1]` directly
-    // - constant `_: C` (`push_const_ret #idx; halt` or `push_null/true/false; ret; halt`) -> `[C, C, ...]`
-    // Avoids allocating `len` `genlist_apply` thunks + `len` forced frames on
-    // the pervasive `builtins.genList (i: i) n` idiom.
-    if (func.isFunction()) {
-        if (self.registry.slot(func.asFunctionChunkId())) |slot| {
-            const ch = slot.ptr;
-            if (ch.arity == 1 and ch.code.len >= 3) {
-                const op0: opcode_mod.OpCode = @enumFromInt(ch.code[0]);
-                if (op0 == .loc_get_ret and ch.code.len == 3 and ch.code[1] == 0 and
-                    @as(opcode_mod.OpCode, @enumFromInt(ch.code[2])) == .halt)
-                {
-                    const out = try self.allocator.alloc(Value, len);
-                    defer self.allocator.free(out);
-                    for (out, 0..) |*value, i| value.* = Value.int(@intCast(i));
-                    return Value.list(try self.heap.addList(out));
-                }
-                if (op0 == .push_const_ret and ch.code.len == 4 and
-                    @as(opcode_mod.OpCode, @enumFromInt(ch.code[3])) == .halt)
-                {
-                    const idx = std.mem.readInt(u16, ch.code[1..3], .little);
-                    if (idx < ch.constants.len) {
-                        const out = try self.allocator.alloc(Value, len);
-                        defer self.allocator.free(out);
-                        @memset(out, ch.constants[idx]);
-                        return Value.list(try self.heap.addList(out));
-                    }
-                }
-                if ((op0 == .push_null or op0 == .push_true or op0 == .push_false) and ch.code.len == 3 and
-                    @as(opcode_mod.OpCode, @enumFromInt(ch.code[1])) == .ret and
-                    @as(opcode_mod.OpCode, @enumFromInt(ch.code[2])) == .halt)
-                {
-                    const lit: Value = switch (op0) {
-                        .push_null => Value.null_val,
-                        .push_true => Value.boolVal(true),
-                        .push_false => Value.boolVal(false),
-                        else => unreachable,
-                    };
-                    const out = try self.allocator.alloc(Value, len);
-                    defer self.allocator.free(out);
-                    @memset(out, lit);
-                    return Value.list(try self.heap.addList(out));
-                }
-            }
+    // Direct fast paths for trivial 1-arg lambdas (`i: i`, `_: C`) — avoids
+    // allocating `len` `genlist_apply` thunks + `len` forced frames on the
+    // pervasive `builtins.genList (i: i) n` idiom.
+    if (classifyTrivialFunc1(self, func)) |triv| {
+        const out = try self.allocator.alloc(Value, len);
+        defer self.allocator.free(out);
+        switch (triv) {
+            .identity => for (out, 0..) |*value, i| {
+                value.* = Value.int(@intCast(i));
+            },
+            .constant => |lit| @memset(out, lit),
         }
+        return Value.list(try self.heap.addList(out));
     }
 
     const speculatable = vm_force_speculate.isSpeculatableMapFunc(self, func);

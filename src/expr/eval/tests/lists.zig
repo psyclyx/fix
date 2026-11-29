@@ -374,6 +374,28 @@ test "shortcut deforestation preserves semantics, laziness, error order, and sha
     );
     defer std_testing.allocator.free(pos);
     try std_testing.expectEqualStrings("\"/test/deforest.nix\"", pos);
+
+    // Trivial identity/constant generator fast paths (`i: i`, `_: C`, `_: cap`)
+    // preserve exact foldl' semantics including lazy seed handling.
+    const trivial_gen = try renderStrictForTest(
+        \\let
+        \\  cap = 7;
+        \\in {
+        \\  id_sum = builtins.foldl' (acc: i: acc + i) 0 (builtins.genList (i: i) 10);
+        \\  const_lit = builtins.foldl' (acc: x: acc + x) 0 (builtins.genList (_: 3) 5);
+        \\  const_cap = builtins.foldl' (acc: x: acc + x) 0 (builtins.genList (_: cap) 4);
+        \\  const_null = builtins.foldl' (acc: x: if x == null then acc + 1 else acc) 0 (builtins.genList (_: null) 3);
+        \\  lazy_seed = builtins.foldl' (_: x: x) (builtins.throw "lazy") (builtins.genList (i: i) 4);
+        \\  lazy_elem = builtins.foldl' (acc: i: if acc < 3 then acc + 1 else acc) 0 (builtins.genList (x: x) 10);
+        \\  substr_step = builtins.foldl' (acc: i: builtins.substring 0 8 "u${toString i}-${acc}") "s" (builtins.genList (x: x) 3);
+        \\  map_id = builtins.foldl' (acc: x: acc + x) 0 (builtins.map (x: x) [ 1 2 3 4 ]);
+        \\}
+    );
+    defer std_testing.allocator.free(trivial_gen);
+    try std_testing.expectEqualStrings(
+        "{ const_cap = 28; const_lit = 15; const_null = 3; id_sum = 45; lazy_elem = 3; lazy_seed = 3; map_id = 10; substr_step = \"u2-u1-u0\"; }",
+        trivial_gen,
+    );
 }
 
 test "virtual MappedList and GenList preserve laziness, sharing, recursion, XML/print, and streaming" {
