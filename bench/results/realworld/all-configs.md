@@ -1,7 +1,8 @@
-| Command | Mean Wall Time [s] | Change | Factor |
+| Command | Mean Wall Time [ms] | Change | Factor |
 |:---|---:|---:|:---|
-| `fix (warm)` | 1.593 ± 0.044 |  |  |
-| `fix (cold)` | 1.675 ± 0.039 | +5.1% |  |
-| `nix` | 6.373 ± 0.044 | +300.0% | (4.0x slower) |
-| `lix` | 6.436 ± 0.142 | +303.9% | (4.0x slower) |
-| `detsys` | 4.496 ± 0.057 | +182.2% | (2.8x slower) |
+| `fix (inc)` | 9.3 ± 0.4 |  |  |
+| `fix (warm)` | 1627.2 ± 18.8 | +17437.7% | (175.4x slower) |
+| `fix (cold)` | 1652.5 ± 94.3 | +17710.7% | (178.1x slower) |
+| `nix` | 6418.3 ± 39.6 | +69077.1% | (691.8x slower) |
+| `lix` | 6493.4 ± 115.0 | +69886.5% | (699.9x slower) |
+| `detsys` | 4559.9 ± 54.1 | +49047.2% | (491.5x slower) |

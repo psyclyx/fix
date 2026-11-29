@@ -1,9 +1,11 @@
 | Command | Mean Wall Time [ms] | Change | Factor |
 |:---|---:|---:|:---|
-| `fix (warm)` | 104.8 ± 2.1 |  |  |
-| `fix (cold)` | 106.2 ± 1.4 | +1.3% |  |
-| `iets (warm)` | 67.5 ± 1.4 | -35.5% | (1.6x faster) |
-| `iets (cold)` | 67.3 ± 0.6 | -35.8% | (1.6x faster) |
-| `nix` | 367.5 ± 3.9 | +250.8% | (3.5x slower) |
-| `lix` | 474.2 ± 12.4 | +352.7% | (4.5x slower) |
-| `detsys` | 537.8 ± 8.9 | +413.3% | (5.1x slower) |
+| `fix (inc)` | 3.8 ± 0.3 |  |  |
+| `fix (warm)` | 83.9 ± 2.9 | +2114.2% | (22.1x slower) |
+| `fix (cold)` | 82.5 ± 1.2 | +2077.6% | (21.8x slower) |
+| `iets (inc)` | 3.7 ± 0.2 | -2.7% |  |
+| `iets (warm)` | 69.1 ± 1.9 | +1724.2% | (18.2x slower) |
+| `iets (cold)` | 68.5 ± 1.7 | +1707.2% | (18.1x slower) |
+| `nix` | 371.9 ± 4.7 | +9718.5% | (98.2x slower) |
+| `lix` | 473.7 ± 4.8 | +12405.2% | (125.1x slower) |
+| `detsys` | 525.2 ± 9.8 | +13766.5% | (138.7x slower) |
