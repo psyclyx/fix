@@ -243,6 +243,18 @@ pub fn effectiveChunkId(self: *VM, thunk: *const Thunk) ?ChunkId {
             }
             break :blk null;
         },
+        .apply1 => blk: {
+            const f = thunk.payload.target.apply1.func;
+            if (!f.isNixClosure()) break :blk null;
+            const cl = @import("closures.zig").closureRef(self, f) catch break :blk null;
+            break :blk cl.chunk_id;
+        },
+        .apply2 => blk: {
+            const f = thunk.payload.target.apply2.func;
+            if (!f.isNixClosure()) break :blk null;
+            const cl = @import("closures.zig").closureRef(self, f) catch break :blk null;
+            break :blk cl.chunk_id;
+        },
         .pass_through, .attr_access, .deferred => null,
     };
 }

@@ -21,8 +21,8 @@ const prof_math = @import("../../probe.zig").prof_math;
 fn isMapAttrsThunk(self: *const VM, v: Value) bool {
     if (!v.isThunk()) return false;
     const th = self.heap.getThunkAssumeValid(v.asObjectId());
-    if (th.targetKind() != .bytecode) return false;
-    return th.targetLeadingRacy(types.ChunkId) == self.registry.well_known.mapattrs_apply;
+    return th.targetKind() == .apply2 or
+        (th.targetKind() == .bytecode and th.targetLeadingRacy(types.ChunkId) == self.registry.well_known.mapattrs_apply);
 }
 
 const makeBuiltinThunk = shared.makeBuiltinThunk;
@@ -42,7 +42,7 @@ pub fn builtinCatAttrs(self: *VM, name_arg: Value, list_arg: Value) !Value {
     if (comptime prof.enabled) {
         if (items.len > 0 and items[0].isThunk()) {
             const th = self.heap.getThunkAssumeValid(items[0].asObjectId());
-            if (th.targetKind() == .bytecode and th.targetLeadingRacy(types.ChunkId) == self.registry.well_known.genlist_apply) {
+            if (th.targetKind() == .apply1 or (th.targetKind() == .bytecode and th.targetLeadingRacy(types.ChunkId) == self.registry.well_known.genlist_apply)) {
                 prof_census.ctxInc(&prof_math.fusion.cons_catattrs_calls, 1);
                 prof_census.ctxInc(&prof_math.fusion.cons_catattrs_items, items.len);
             }
@@ -143,9 +143,10 @@ pub fn builtinZipAttrsWith(self: *VM, func_arg: Value, list_arg: Value) !Value {
     for (groups.items, entries) |group, *entry| {
         const start = group.cursor - group.count;
         const values = Value.list(try self.heap.addList(flat_vals[start..group.cursor]));
+        const tid = try self.heap.addApply2ThunkKeyed(func, Value.string(group.name), values, group.name);
         entry.* = .{
             .name = group.name,
-            .value = try makeBuiltinThunk(self, .zipAttrsValue, &.{ func, Value.string(group.name), values }),
+            .value = Value.thunk(tid),
         };
     }
     return Value.attrs(try self.heap.addAttrs(entries));
@@ -260,37 +261,19 @@ pub fn builtinMapAttrs(self: *VM, fn_arg: Value, attrs_arg: Value) !Value {
     const out = try self.allocator.alloc(heap_mod.AttrEntry, attr_entries.len());
     defer self.allocator.free(out);
 
-    // Two paths. When `fn_arg` is already a callable value (closure,
-    // builtin, builtin-closure, callable attrs), use the
-    // `mapattrs_apply` bytecode-thunk path — one Object per entry
-    // instead of two (BuiltinClosureObject + Thunk).
-    //
-    // When `fn_arg` is still a thunk, we can't safely pre-force it
-    // here: recursive-attrset eval can route a self-reference
-    // through the function being mapped, and forcing eagerly would
-    // blackhole. Fall back to the `.mapAttrValue` builtin-closure
-    // path; that handler forces `func` on the forcing fiber, where
-    // the claim identity differs from ours.
-    if (fn_arg.isThunk()) {
-        for (attr_entries.names, attr_entries.values, out) |entry_name, entry_value, *mapped| {
-            mapped.* = .{
-                .name = entry_name,
-                .value = try makeBuiltinThunk(self, .mapAttrValue, &.{ fn_arg, Value.string(entry_name), entry_value }),
-            };
-        }
-        // `out` preserves the input's order (names copied 1:1 from the
-        // already sorted+deduped source attrs), so it is sorted+unique by
-        // construction — skip the redundant sort+dedup in `addAttrs`.
-        return Value.attrs(try self.heap.addAttrsSorted(out));
-    }
-
-    const speculatable = shared.isSpeculatableUserFunc(self, fn_arg);
+    // Inline `.apply2` thunks store `(fn_arg, name, value)` directly inside the
+    // 24-byte `ThunkTarget` with zero `values`-store spill and zero
+    // `BuiltinClosure` object. When `fn_arg` is still a thunk, `evalThunkTarget`
+    // forces it on the forcing fiber (preserving `rec` blackhole safety), and we
+    // skip speculative submission until it is known callable.
+    const speculatable = !fn_arg.isThunk() and shared.isSpeculatableUserFunc(self, fn_arg);
     for (attr_entries.names, attr_entries.values, out) |entry_name, entry_value, *mapped| {
-        const tid = try self.heap.addBytecodeThunkKeyed(apply_chunk_id, &.{ fn_arg, Value.string(entry_name), entry_value }, entry_name);
+        const tid = try self.heap.addApply2ThunkKeyed(fn_arg, Value.string(entry_name), entry_value, entry_name);
         if (speculatable) _ = self.workers.submitSpeculativeThunk(tid, self.workerId());
         mapped.* = .{ .name = entry_name, .value = Value.thunk(tid) };
     }
-    // Sorted+unique by construction (see the thunk-path note above).
+    // `out` preserves the input's order (names copied 1:1 from the already
+    // sorted+deduped source attrs), so skip the redundant sort+dedup in `addAttrs`.
     return Value.attrs(try self.heap.addAttrsSorted(out));
 }
 

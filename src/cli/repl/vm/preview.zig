@@ -569,6 +569,14 @@ pub fn Methods(comptime Explorer: type) type {
                             },
                             .attr_access => |access| try lines.append(arena, try std.fmt.allocPrint(arena, " attribute intern[0x{x}]", .{access.name})),
                             .deferred => |body| try lines.append(arena, try std.fmt.allocPrint(arena, " deferred[0x{x}] · {d} captures", .{ body.id, body.captures })),
+                            .apply1 => |app| {
+                                const rendered = try Explorer.Ops.pages.renderValueRef(self, arena, app.func, content_width -| 8, true);
+                                try lines.append(arena, try std.fmt.allocPrint(arena, " apply1 {s}", .{rendered.text}));
+                            },
+                            .apply2 => |app| {
+                                const rendered = try Explorer.Ops.pages.renderValueRef(self, arena, app.func, content_width -| 8, true);
+                                try lines.append(arena, try std.fmt.allocPrint(arena, " apply2 {s}", .{rendered.text}));
+                            },
                         },
                         .result => |value| {
                             const rendered = try Explorer.Ops.pages.renderValueRef(self, arena, value, content_width -| 8, true);

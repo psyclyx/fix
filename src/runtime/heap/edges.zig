@@ -157,6 +157,15 @@ fn walkTarget(
         .closure => try sink.value(heap, target.closure),
         .pass_through => try sink.value(heap, target.pass_through),
         .attr_access => try sink.value(heap, target.attr_access.base),
+        .apply1 => {
+            try sink.value(heap, target.apply1.func);
+            try sink.value(heap, target.apply1.arg);
+        },
+        .apply2 => {
+            try sink.value(heap, target.apply2.func);
+            try sink.value(heap, target.apply2.arg1);
+            try sink.value(heap, target.apply2.arg2);
+        },
         .bytecode => {
             const bytecode = &target.bytecode;
             try sink.chunk(bytecode.chunk_id);

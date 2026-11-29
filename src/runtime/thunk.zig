@@ -195,9 +195,36 @@ pub const AttrAccess = extern struct {
     _pad: u32 = 0,
 };
 
+/// Frameless inline 1-arg application (`func arg`). Fits inside the 24-byte
+/// `ThunkTarget` with zero `values`-store spill and zero `BuiltinClosure`
+/// allocation. Used by `map`, `genList`, `concatMap`, and `filter`.
+pub const Apply1 = extern struct {
+    func: Value,
+    arg: Value,
+    _pad: u64 = 0,
+
+    comptime {
+        std.debug.assert(@sizeOf(Apply1) == 24);
+    }
+};
+
+/// Frameless inline 2-arg application (`func arg1 arg2`). Fits inside the
+/// 24-byte `ThunkTarget` with zero `values`-store spill and zero
+/// `BuiltinClosure` allocation. Used by `mapAttrs` (eager & lazy) and
+/// `zipAttrsWith`.
+pub const Apply2 = extern struct {
+    func: Value,
+    arg1: Value,
+    arg2: Value,
+
+    comptime {
+        std.debug.assert(@sizeOf(Apply2) == 24);
+    }
+};
+
 /// Discriminant for `ThunkTarget`. Stored beside the generic future rather
 /// than in the bare target union, avoiding the union's alignment padding.
-pub const TargetKind = enum(u8) { closure, bytecode, pass_through, attr_access, deferred };
+pub const TargetKind = enum(u8) { closure, bytecode, pass_through, attr_access, deferred, apply1, apply2 };
 
 /// Bare (untagged) extern union — the active arm is named by `Thunk.targetKind()`,
 /// set at construction and immutable thereafter (a target is never mutated after
@@ -209,6 +236,8 @@ pub const ThunkTarget = extern union {
     pass_through: Value,
     attr_access: AttrAccess,
     deferred: DeferredThunk,
+    apply1: Apply1,
+    apply2: Apply2,
 };
 
 pub const ForceOutcome = union(enum) {
@@ -342,6 +371,16 @@ pub const Thunk = extern struct {
         var p = std.mem.zeroes(Payload);
         p.target = .{ .attr_access = .{ .base = base, .name = name } };
         return initWithFuture(Future.init(), .attr_access, p);
+    }
+
+    /// A frameless inline 1-arg application thunk (`func arg`).
+    pub fn initApply1(func: Value, arg: Value) Thunk {
+        return initWithFuture(Future.init(), .apply1, .{ .target = .{ .apply1 = .{ .func = func, .arg = arg } } });
+    }
+
+    /// A frameless inline 2-arg application thunk (`func arg1 arg2`).
+    pub fn initApply2(func: Value, arg1: Value, arg2: Value) Thunk {
+        return initWithFuture(Future.init(), .apply2, .{ .target = .{ .apply2 = .{ .func = func, .arg1 = arg1, .arg2 = arg2 } } });
     }
 
     /// A "cell" thunk: holds a Value to be forced lazily.

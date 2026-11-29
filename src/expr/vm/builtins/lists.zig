@@ -31,8 +31,8 @@ const prof_math = @import("../../probe.zig").prof_math;
 fn listIsMappedOrGen(self: *const VM, items: []const Value) bool {
     if (items.len == 0 or !items[0].isThunk()) return false;
     const th = self.heap.getThunkAssumeValid(items[0].asObjectId());
-    if (th.targetKind() != .bytecode) return false;
-    return th.targetLeadingRacy(types.ChunkId) == self.registry.well_known.genlist_apply;
+    return th.targetKind() == .apply1 or
+        (th.targetKind() == .bytecode and th.targetLeadingRacy(types.ChunkId) == self.registry.well_known.genlist_apply);
 }
 
 const isCallable = strings.isCallable;
@@ -481,11 +481,10 @@ pub fn builtinFilter(self: *VM, pred_arg: Value, list_arg: Value) !Value {
     {
         const pred_thunks = try self.allocator.alloc(Value, n);
         defer self.allocator.free(pred_thunks);
-        const apply_chunk_id = self.registry.well_known.genlist_apply;
         var i: usize = 0;
         while (i < n) : (i += 1) {
             const item = try self.heap.getListItem(list_id, i);
-            const tid = try self.heap.addBytecodeThunk(apply_chunk_id, &.{ pred, item });
+            const tid = try self.heap.addApply1Thunk(pred, item);
             pred_thunks[i] = Value.thunk(tid);
         }
         const thunks_list_id = try self.heap.addList(pred_thunks);
@@ -555,12 +554,9 @@ pub fn builtinMap(self: *VM, fn_arg: Value, list_arg: Value) !Value {
     const out = try self.allocator.alloc(Value, items.len);
     defer self.allocator.free(out);
 
-    // `genlist_apply` only calls `upvalues[0] upvalues[1]`, so it also serves
-    // list elements and avoids a distinct wrapper closure for each one.
-    const apply_chunk_id = self.registry.well_known.genlist_apply;
     const speculatable = shared.isSpeculatableUserFunc(self, func);
     for (items, out) |item, *mapped| {
-        const tid = try self.heap.addBytecodeThunk(apply_chunk_id, &.{ func, item });
+        const tid = try self.heap.addApply1Thunk(func, item);
         if (speculatable) _ = self.workers.submitSpeculativeThunk(tid, self.workerId());
         mapped.* = Value.thunk(tid);
     }
@@ -594,11 +590,10 @@ pub fn builtinConcatMap(self: *VM, fn_arg: Value, list_arg: Value) !Value {
     {
         const apply_thunks = try self.allocator.alloc(Value, n);
         defer self.allocator.free(apply_thunks);
-        const apply_chunk_id = self.registry.well_known.genlist_apply;
         var i: usize = 0;
         while (i < n) : (i += 1) {
             const item = try self.heap.getListItem(list_id, i);
-            const tid = try self.heap.addBytecodeThunk(apply_chunk_id, &.{ func, item });
+            const tid = try self.heap.addApply1Thunk(func, item);
             apply_thunks[i] = Value.thunk(tid);
         }
         const thunks_list_id = try self.heap.addList(apply_thunks);
@@ -701,15 +696,14 @@ pub fn builtinGenList(self: *VM, fn_arg: Value, count_arg: Value) !Value {
         }
     }
 
-    // Each element is one bytecode thunk over `genlist_apply`, with upvalues
-    // `[func, index]`. Submit heavy user functions for speculative forcing.
-    const apply_chunk_id = self.registry.well_known.genlist_apply;
+    // Each element is an inline `.apply1` thunk `(func, index)`. Submit heavy
+    // user functions for speculative forcing.
     const speculatable = shared.isSpeculatableUserFunc(self, func);
     for (out, 0..) |*value, i| {
         // Abandon a speculative genList of a never-demanded result rather
         // than allocate the whole list (see force.specBailRequested).
         if (i & 8191 == 0 and vm_force.specBailRequested(self)) return error.SpeculativeBail;
-        const tid = try self.heap.addBytecodeThunk(apply_chunk_id, &.{ func, Value.int(@intCast(i)) });
+        const tid = try self.heap.addApply1Thunk(func, Value.int(@intCast(i)));
         if (speculatable) _ = self.workers.submitSpeculativeThunk(tid, self.workerId());
         value.* = Value.thunk(tid);
     }

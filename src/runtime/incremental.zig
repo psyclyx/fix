@@ -185,6 +185,8 @@ pub const Saved = struct {
             .pass_through => std.mem.doNotOptimizeAway(self.target.pass_through),
             .attr_access => std.mem.doNotOptimizeAway(self.target.attr_access),
             .deferred => std.mem.doNotOptimizeAway(self.target.deferred),
+            .apply1 => std.mem.doNotOptimizeAway(self.target.apply1),
+            .apply2 => std.mem.doNotOptimizeAway(self.target.apply2),
         }
     }
 };

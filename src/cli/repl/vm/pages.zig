@@ -293,6 +293,15 @@ pub fn Methods(comptime Explorer: type) type {
                                 try page.line(try std.fmt.allocPrint(arena, "deferred[0x{x}]", .{body.id}), .none);
                                 try page.line(try std.fmt.allocPrint(arena, "captures    {d}", .{body.captures}), .none);
                             },
+                            .apply1 => |app| {
+                                try appendValueRef(self, &page, "function", app.func);
+                                try appendValueRef(self, &page, "arg", app.arg);
+                            },
+                            .apply2 => |app| {
+                                try appendValueRef(self, &page, "function", app.func);
+                                try appendValueRef(self, &page, "arg1", app.arg1);
+                                try appendValueRef(self, &page, "arg2", app.arg2);
+                            },
                         },
                     }
                 },

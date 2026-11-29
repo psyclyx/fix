@@ -371,6 +371,15 @@ pub const Context = struct {
                             });
                         },
                         .deferred => |body| try self.writer.print("  deferred: 0x{x}\n  captures: {d}\n", .{ body.id, body.captures }),
+                        .apply1 => |app| {
+                            try self.writeHeapValueRef("function", app.func);
+                            try self.writeHeapValueRef("arg", app.arg);
+                        },
+                        .apply2 => |app| {
+                            try self.writeHeapValueRef("function", app.func);
+                            try self.writeHeapValueRef("arg1", app.arg1);
+                            try self.writeHeapValueRef("arg2", app.arg2);
+                        },
                     },
                 }
             },

@@ -160,6 +160,8 @@ pub const ThunkTargetInfo = union(enum) {
     pass_through: ValueRef,
     attr_access: struct { base: ValueRef, name: InternId },
     deferred: struct { id: u32, captures: u32 },
+    apply1: struct { func: ValueRef, arg: ValueRef },
+    apply2: struct { func: ValueRef, arg1: ValueRef, arg2: ValueRef },
 };
 
 pub const ThunkInfo = struct {
@@ -215,6 +217,15 @@ pub fn thunkInfo(thunk: *const Thunk) ThunkInfo {
             .deferred => .{ .deferred = .{
                 .id = thunk.payload.target.deferred.deferred_id,
                 .captures = thunk.payload.target.deferred.env_count,
+            } },
+            .apply1 => .{ .apply1 = .{
+                .func = valueRef(thunk.payload.target.apply1.func),
+                .arg = valueRef(thunk.payload.target.apply1.arg),
+            } },
+            .apply2 => .{ .apply2 = .{
+                .func = valueRef(thunk.payload.target.apply2.func),
+                .arg1 = valueRef(thunk.payload.target.apply2.arg1),
+                .arg2 = valueRef(thunk.payload.target.apply2.arg2),
             } },
         } },
     };

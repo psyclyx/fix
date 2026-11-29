@@ -810,6 +810,8 @@ const Repl = struct {
                             .pass_through => try w.writeAll(" (pass-through cell)\n"),
                             .attr_access => try w.writeAll(" (attribute access)\n"),
                             .deferred => try w.writeAll(" (deferred compile — forced on first use)\n"),
+                            .apply1 => try w.writeAll(" (1-arg application)\n"),
+                            .apply2 => try w.writeAll(" (2-arg application)\n"),
                         }
                     },
                 }

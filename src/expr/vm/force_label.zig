@@ -90,6 +90,18 @@ pub fn critTargetLabel(self: *VM, th: *thunk_mod.Thunk, buf: []u8, follow: bool)
             if (b.chunk_id == self.registry.well_known.genlist_apply) break :blk observ.Subject.literal("map/genList");
             break :blk .none;
         },
+        .apply1 => blk: {
+            const a = rawArm(th, thunk_mod.Apply1);
+            if (!stillEvaluating(th)) break :blk .none;
+            const fn_loc = critClosureLabel(self, a.func, buf);
+            break :blk if (!fn_loc.isEmpty()) fn_loc else observ.Subject.literal("map/genList");
+        },
+        .apply2 => blk: {
+            const a = rawArm(th, thunk_mod.Apply2);
+            if (!stillEvaluating(th)) break :blk .none;
+            const fn_loc = critClosureLabel(self, a.func, buf);
+            break :blk if (!fn_loc.isEmpty()) fn_loc else observ.Subject.literal("mapAttrs");
+        },
         .closure => blk: {
             const cv = rawArm(th, Value);
             if (!stillEvaluating(th)) break :blk .none;

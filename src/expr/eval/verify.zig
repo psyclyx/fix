@@ -1612,6 +1612,11 @@ pub const Pass = struct {
                 if (!self.sameDeferred(da.deferred_id, db.deferred_id)) break :blk false;
                 break :blk try self.pushSlices(self.engine.heap.deferredEnv(da), self.engine.heap.deferredEnv(db));
             },
+            .apply1 => try self.pushPair(&ta.apply1.func, &tb.apply1.func) and
+                try self.pushPair(&ta.apply1.arg, &tb.apply1.arg),
+            .apply2 => try self.pushPair(&ta.apply2.func, &tb.apply2.func) and
+                try self.pushPair(&ta.apply2.arg1, &tb.apply2.arg1) and
+                try self.pushPair(&ta.apply2.arg2, &tb.apply2.arg2),
         };
     }
 

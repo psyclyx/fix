@@ -73,6 +73,14 @@ inline fn pathKey(self: *VM, target: *const ThunkTarget, kind: thunk_mod.TargetK
         .pass_through => prof_path.pass_through_key,
         .attr_access => prof_path.other_key,
         .deferred => prof_path.other_key,
+        .apply1 => blk: {
+            const f = target.apply1.func;
+            break :blk if (f.isFunction()) f.asFunctionChunkId() else if (f.isClosure()) if (self.heap.getClosure(f.asObjectId())) |cl| cl.chunk_id else |_| prof_path.other_key else prof_path.other_key;
+        },
+        .apply2 => blk: {
+            const f = target.apply2.func;
+            break :blk if (f.isFunction()) f.asFunctionChunkId() else if (f.isClosure()) if (self.heap.getClosure(f.asObjectId())) |cl| cl.chunk_id else |_| prof_path.other_key else prof_path.other_key;
+        },
     };
 }
 
@@ -1096,7 +1104,7 @@ fn forceClaimedThunkAs(comptime tracked: bool, self: *VM, thunk: *Thunk, thunk_i
     // ahead of demand, so main must compute it itself.
     var age_t: u64 = std.math.maxInt(u64);
     if (comptime prof.enabled) {
-        if (thunk.targetKind() == .bytecode and thunk.payload.target.bytecode.chunk_id == self.registry.well_known.mapattrs_apply) {
+        if (thunk.targetKind() == .apply2 or (thunk.targetKind() == .bytecode and thunk.payload.target.bytecode.chunk_id == self.registry.well_known.mapattrs_apply)) {
             const prof_math = @import("../probe.zig").prof_math;
             prof_census.ctxInc(&prof_math.mapattrs.thunks_claimed, 1);
             if (real_demand) prof_census.ctxInc(&prof_math.mapattrs.thunks_demanded, 1);
@@ -1341,11 +1349,7 @@ fn enforceSpeculationBudget(self: *VM, thunk: *Thunk, thunk_id: types.ObjectId) 
 
 fn claimedMemoKey(self: *VM, thunk: *Thunk) ?MemoKey {
     const key: ?MemoKey = switch (thunk.targetKind()) {
-        // The second upvalue makes every map/genList application key unique.
-        .bytecode => if (thunk.payload.target.bytecode.chunk_id == self.registry.well_known.genlist_apply)
-            null
-        else
-            memoKeyForBytecode(self, &thunk.payload.target.bytecode),
+        .bytecode => memoKeyForBytecode(self, &thunk.payload.target.bytecode),
         else => null,
     };
     if (comptime prof.enabled) {
@@ -1526,18 +1530,18 @@ pub fn evalThunkTarget(self: *VM, target: *const ThunkTarget, kind: thunk_mod.Ta
         // copy. `target` points into the heap's stable thunk store.
         .bytecode => blk: {
             const bytecode = &target.bytecode;
-            // Fast path for the shared single-arg application stub that
-            // backs every map/genList element thunk. Its body is exactly
-            // `up_grab 0; up_grab 1; call_tail` — call func on the arg — so
-            // skip pushing the stub frame and dispatching those ops and call
-            // directly. This halves the per-element frame/dispatch work on
-            // list-bound workloads (map/genList are the hottest list ops).
-            if (bytecode.chunk_id == self.registry.well_known.genlist_apply) {
-                const ups = self.heap.bytecodeUpvalues(bytecode);
-                break :blk closures.callValue(self, ups[0], ups[1]);
-            }
             const ch = self.registry.get(bytecode.chunk_id) orelse return error.InvalidChunk;
             break :blk runBytecodeChunk(self, ch, bytecode.chunk_id, self.heap.bytecodeUpvalues(bytecode));
+        },
+        .apply1 => blk: {
+            const a = &target.apply1;
+            const f = if (a.func.isThunk()) try forceValueImpl(self, a.func, true) else a.func;
+            break :blk closures.callValue(self, f, a.arg);
+        },
+        .apply2 => blk: {
+            const a = &target.apply2;
+            const f = if (a.func.isThunk()) try forceValueImpl(self, a.func, true) else a.func;
+            break :blk closures.callValue2(self, f, a.arg1, a.arg2);
         },
         .pass_through => forceValueImpl(self, target.pass_through, true),
         // Frameless `someUpvalue.attr`: skip the isolated frame +

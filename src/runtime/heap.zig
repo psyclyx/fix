@@ -1635,6 +1635,15 @@ pub const ObjectHeap = struct {
             .attr_access => self.gcRecordEdge(id, target.attr_access.base),
             .bytecode => for (target.bytecode.upvalues(&self.values)) |v| self.gcRecordEdge(id, v),
             .deferred => for (target.deferred.env(&self.values)) |v| self.gcRecordEdge(id, v),
+            .apply1 => {
+                self.gcRecordEdge(id, target.apply1.func);
+                self.gcRecordEdge(id, target.apply1.arg);
+            },
+            .apply2 => {
+                self.gcRecordEdge(id, target.apply2.func);
+                self.gcRecordEdge(id, target.apply2.arg1);
+                self.gcRecordEdge(id, target.apply2.arg2);
+            },
         }
     }
 
@@ -1679,6 +1688,8 @@ pub const ObjectHeap = struct {
     pub const builtin_closure_code_tag: u64 = 9 << 40;
     pub const partial_app_code_tag: u64 = 10 << 40;
     pub const binding_cell_code_tag: u64 = 11 << 40;
+    pub const apply1_code_tag: u64 = 17 << 40;
+    pub const apply2_code_tag: u64 = 18 << 40;
 
     /// Note a freshly created object's name (public for the VM's binding
     /// cells).
@@ -3174,6 +3185,7 @@ pub const ObjectHeap = struct {
         name: InternId,
         base_val: Value,
     ) !ObjectId {
+        _ = apply_chunk_id;
         if (self.incremental) |inc| {
             const local = self.currentLocal();
             const saved_naming = local.inc_naming;
@@ -3181,9 +3193,9 @@ pub const ObjectHeap = struct {
             var scoped = incremental.Naming.scoped(inc.names[mapped_id], cur_update);
             local.inc_naming = &scoped;
             defer local.inc_naming = saved_naming;
-            return self.addBytecodeThunkKeyed(apply_chunk_id, &.{ func, Value.string(name), base_val }, name);
+            return self.addApply2ThunkKeyed(func, Value.string(name), base_val, name);
         }
-        return self.addBytecodeThunkKeyed(apply_chunk_id, &.{ func, Value.string(name), base_val }, name);
+        return self.addApply2ThunkKeyed(func, Value.string(name), base_val, name);
     }
 
     fn getOrCreateMappedSlot(self: *ObjectHeap, id: ObjectId, name: InternId, base_val: Value) !Value {
@@ -4054,6 +4066,15 @@ pub const ObjectHeap = struct {
 
     pub fn addBytecodeThunk(self: *ObjectHeap, chunk_id: ChunkId, upvalues: []const Value) !ObjectId {
         return self.addBytecodeThunkKeyed(chunk_id, upvalues, 0);
+    }
+
+    pub inline fn addApply1Thunk(self: *ObjectHeap, func: Value, arg: Value) !ObjectId {
+        return self.addNamedThunk(Thunk.initApply1(func, arg), apply1_code_tag, &.{ func, arg }, 0);
+    }
+
+    pub inline fn addApply2ThunkKeyed(self: *ObjectHeap, func: Value, arg1: Value, arg2: Value, name_key: u64) !ObjectId {
+        const code: u64 = if (name_key == 0) apply2_code_tag else incremental.mix(apply2_code_tag, name_key);
+        return self.addNamedThunk(Thunk.initApply2(func, arg1, arg2), code, &.{ func, arg1, arg2 }, 0);
     }
 
     pub fn addBytecodeThunkKeyed(self: *ObjectHeap, chunk_id: ChunkId, upvalues: []const Value, name_key: u64) !ObjectId {
