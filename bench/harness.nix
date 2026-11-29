@@ -608,9 +608,15 @@ in
         echo
       done
 
+      unified_stem="summary"
+      if [[ -n "''${FIX_BENCH_COMMIT:-}" && "$FIX_BENCH_COMMIT" != unknown ]]; then
+        unified_stem="summary-$FIX_BENCH_COMMIT"
+      fi
+      rm -f -- "$out"/summary*.png "$out"/summary*.svg
       python3 ${./render.py} \
         --suite "all selected suites" \
         --unified \
+        --stem "$unified_stem" \
         --output-dir "$out" \
         "''${all_json_files[@]}"
 

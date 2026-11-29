@@ -128,6 +128,7 @@ def parse_args() -> argparse.Namespace:
     parser = argparse.ArgumentParser()
     parser.add_argument("--suite", required=True)
     parser.add_argument("--unified", action="store_true", help="title as the cross-suite summary")
+    parser.add_argument("--stem", default="summary", help="output filename stem (default: summary)")
     parser.add_argument("--output-dir", type=Path, required=True)
     parser.add_argument("json_files", nargs="+", type=Path)
     return parser.parse_args()
@@ -347,7 +348,7 @@ def wins_line(workloads: list[dict], names: list[str]) -> str:
     return f"fastest per workload:  {text}  (of {total})"
 
 
-def render(workloads: list[dict], output_dir: Path, suite: str, theme: dict) -> None:
+def render(workloads: list[dict], output_dir: Path, suite: str, theme: dict, stem_name: str = "summary") -> None:
     names = tool_names(workloads)
     has_split = tier_split_index(names) is not None
 
@@ -427,7 +428,7 @@ def render(workloads: list[dict], output_dir: Path, suite: str, theme: dict) -> 
         color=theme["ink2"],
         fontweight="bold",
     )
-    stem = output_dir / f"summary{theme['suffix']}"
+    stem = output_dir / f"{stem_name}{theme['suffix']}"
     fig.savefig(stem.with_suffix(".svg"), format="svg", transparent=True)
     fig.savefig(stem.with_suffix(".png"), format="png", dpi=200, transparent=True)
     plt.close(fig)
@@ -438,7 +439,7 @@ def main() -> None:
     args.output_dir.mkdir(parents=True, exist_ok=True)
     workloads = [load_result(path) for path in args.json_files]
     for theme in THEMES.values():
-        render(workloads, args.output_dir, args.suite, theme)
+        render(workloads, args.output_dir, args.suite, theme, stem_name=args.stem)
 
 
 if __name__ == "__main__":

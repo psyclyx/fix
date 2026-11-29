@@ -29,7 +29,19 @@ if [[ "$commit" != unknown ]] && ! git -C "$repo" diff --quiet HEAD 2>/dev/null;
   commit="$commit-dirty"
 fi
 export FIX_BENCH_COMMIT="$commit"
-export OUT="${OUT:-$repo/bench/results}"
+default_out=0
+if [[ -z "${OUT:-}" ]]; then
+  default_out=1
+  OUT="$repo/bench/results"
+fi
+export OUT
 
 harness="$(nix-build --no-out-link "$repo/default.nix" -A "$attribute")"
-exec "$harness/bin/fix-bench" "$@"
+"$harness/bin/fix-bench" "$@"
+
+if [[ "$default_out" -eq 1 && "$commit" != unknown ]]; then
+  sed -i \
+    -e "s|srcset=\"bench/results/summary[^\"]*\"|srcset=\"bench/results/summary-$commit-dark.png\"|" \
+    -e "s|src=\"bench/results/summary[^\"]*\"|src=\"bench/results/summary-$commit.png\"|" \
+    "$repo/README.md"
+fi

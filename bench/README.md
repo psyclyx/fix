@@ -43,7 +43,8 @@ With no suite argument, all suites run (`./bench/run torture` etc. narrows).
 The result tree contains `provenance.md` (date, CPU/memory/kernel, run
 settings, tool versions, pinned inputs, and the measured commit — published
 numbers should always cite it), transparent light/dark summary charts
-(`summary.png` / `summary-dark.png`, served by the README via `<picture>`),
+(`summary-<commit>.png` / `summary-<commit>-dark.png`, commit-stamped to bust
+GitHub's image cache and updated in the README automatically by `./bench/run`),
 and per-suite directories of Hyperfine Markdown and JSON. Useful
 environment variables are:
 
