@@ -34,10 +34,11 @@
 
   # One row per evaluator, each in its best default configuration (fix at its
   # automatic worker count, Determinate at --eval-cores 0 = all cores). fix
-  # gets explicit compile-cache lanes so the persistent chunk cache is never
-  # silently flattering: the cold lane's cache directory is wiped before
-  # every timed run, the warm lane's persists (hyperfine's warmup run
-  # populates it). @CACHE_*@ placeholders are substituted at runtime.
+  # exposes all three cache regimes explicitly: incremental (`--incremental`
+  # persistent heap image, isolated via per-workload XDG_CACHE_HOME and seeded
+  # once before timed runs), warm compile cache (populated by Hyperfine's
+  # warmup run), and cold compile cache (wiped before every timed run).
+  # @CACHE_*@ placeholders are substituted at runtime.
   fixTools = json:
     optionals (fix != null) (
       let
@@ -51,15 +52,17 @@
           then " --file"
           else "";
       in [
+        "fix (inc)|fix|${base} --incremental${fileArg}"
         "fix (warm)|fix|${base} --compile-cache-dir @CACHE_WARM@${fileArg}"
         "fix (cold)|fix|${base} --compile-cache-dir @CACHE_COLD@${fileArg}"
       ]
     );
 
-  # iets ships two caches: a tracing cache (full eval-result memoization, which
-  # would short-circuit repeated benchmark runs) and an IR cache (compiled-file
-  # cache, directly comparable to fix's compile cache). Disable the tracing
-  # cache in both lanes and expose the IR cache explicitly as warm vs cold.
+  # iets ships two caches: a tracing cache (full/incremental eval memoization)
+  # and an IR cache (compiled-file cache, comparable to fix's compile cache).
+  # Expose all three regimes to mirror fix: incremental (default tracing cache
+  # enabled, seeded once before timed runs), warm IR cache (`--no-tracing-cache`
+  # with persistent cache dir), and cold IR cache (wiped before every run).
   ietsTools = json:
     optionals (iets != null) (
       let
@@ -67,10 +70,11 @@
           if json
           then " --json"
           else ""
-        } --no-tracing-cache";
+        }";
       in [
-        "iets (warm)|iets|${base} --cache-dir @IETS_CACHE_WARM@"
-        "iets (cold)|iets|${base} --cache-dir @IETS_CACHE_COLD@"
+        "iets (inc)|iets|${base} --cache-dir @IETS_INC_DIR@"
+        "iets (warm)|iets|${base} --no-tracing-cache --cache-dir @IETS_CACHE_WARM@"
+        "iets (cold)|iets|${base} --no-tracing-cache --cache-dir @IETS_CACHE_COLD@"
       ]
     );
 
@@ -168,6 +172,46 @@
     fi
     rm -rf -- "$dir"
   '';
+  # Per-run preparation for `nixos-edit`: wait for any detached incremental
+  # delta writer to finish, mutate networking.hostName to a fresh value,
+  # optionally wipe a cold cache dir, then reclaim memory when enabled.
+  # Use `-` for unused optional paths to avoid empty-arg quoting issues under
+  # hyperfine --shell=none.
+  prepareEdit = pkgs.writeShellScript "fix-bench-prepare-edit" ''
+    set -euo pipefail
+    reclaim="$1"
+    hugetlb_min="$2"
+    edit_file="$3"
+    seq_file="$4"
+    wipe_dir="$5"
+    lock_dir="$6"
+    if [[ "$lock_dir" != "-" && -d "$lock_dir" ]]; then
+      for lock in "$lock_dir"/*.lock; do
+        [[ -e "$lock" ]] || continue
+        ${pkgs.util-linux}/bin/flock -s "$lock" true
+      done
+    fi
+    n=0
+    if [[ -r "$seq_file" ]]; then
+      n="$(<"$seq_file")"
+    fi
+    n=$((n + 1))
+    printf '%d\n' "$n" > "$seq_file"
+    tmp="$edit_file.tmp.$$"
+    ${pkgs.gnused}/bin/sed "s/networking\\.hostName = \"[^\"]*\";/networking.hostName = \"fix-bench-edit-$n\";/" "$edit_file" > "$tmp"
+    if ${pkgs.diffutils}/bin/cmp -s "$edit_file" "$tmp"; then
+      rm -f -- "$tmp"
+      echo "fix-bench: failed to mutate networking.hostName in $edit_file" >&2
+      exit 1
+    fi
+    mv -f -- "$tmp" "$edit_file"
+    if [[ "$wipe_dir" != "-" ]]; then
+      rm -rf -- "$wipe_dir"
+    fi
+    if [[ "$reclaim" == 1 ]]; then
+      sudo ${reclaimMemoryAsRoot} "$hugetlb_min"
+    fi
+  '';
 in
   pkgs.writeShellApplication {
     name = "fix-bench";
@@ -193,19 +237,20 @@ in
         TOOLS=RULE,...      select evaluator rows: group, exact name, or /Bash ERE/;
                             prefix a rule with - to exclude it. If every rule
                             is negative, all tools start included.
-                            Default rows: fix (warm), fix (cold), iets (warm),
-                            iets (cold), nix, lix, detsys — every tool in its
-                            best default configuration; the fix and iets rows
-                            make the compile/IR cache explicit (cold is wiped
-                            before every timed run; iets disables its tracing
-                            cache).
+                            Default rows: fix (inc), iets (inc), fix (warm),
+                            fix (cold), iets (warm), iets (cold), nix, lix,
+                            detsys — every tool in its best default
+                            configuration, with incremental and compile/IR cache
+                            regimes made explicit (inc is seeded once before
+                            timed runs; cold is wiped before every timed run).
                             Groups: fix, iets, detsys
                             Examples: TOOLS=fix,iets,lix
-                                      TOOLS='fix (warm)',detsys
+                                      TOOLS='fix (inc)','fix (warm)',detsys
                                       TOOLS=-lix
         WORKLOADS=a,b,c     include only these workload names
                             (realworld adds all-configs: every config on one
-                            command line)
+                            command line, and nixos-edit: single-line hostName
+                            edit between every run)
         BENCH_NIX_PATH=...  override the pinned benchmark NIX_PATH
       EOF
       }
@@ -260,6 +305,8 @@ in
       cold_cache_dir="$cache_scratch/cold"
       iets_warm_cache_dir="$cache_scratch/iets-warm"
       iets_cold_cache_dir="$cache_scratch/iets-cold"
+      edit_file="$cache_scratch/nixos-edit.nix"
+      edit_seq="$cache_scratch/nixos-edit.seq"
       cold_prepare="${prepareCold} $reclaim_flag $hugetlb_min_available $cold_cache_dir"
       iets_cold_prepare="${prepareCold} $reclaim_flag $hugetlb_min_available $iets_cold_cache_dir"
 
@@ -409,14 +456,20 @@ in
           torture)
             workload_dir=${workloads}/torture
             tools=( ${shellArray tortureTools} )
+            ${lib.optionalString (fix != null) "fix_inc_flags=(--strict --no-progress --incremental)"}
+            ${lib.optionalString (iets != null) "iets_inc_flags=(--impure --strict)"}
             ;;
           realworld)
             workload_dir=${workloads}/realworld
             tools=( ${shellArray realworldTools} )
+            ${lib.optionalString (fix != null) "fix_inc_flags=(--strict --no-progress --incremental)"}
+            ${lib.optionalString (iets != null) "iets_inc_flags=(--impure --strict)"}
             ;;
           json)
             workload_dir=${workloads}/json
             tools=( ${shellArray jsonTools} )
+            ${lib.optionalString (fix != null) "fix_inc_flags=(--json --strict --no-progress --incremental --file)"}
+            ${lib.optionalString (iets != null) "iets_inc_flags=(--impure --strict --json)"}
             ;;
           *)
             echo "unknown benchmark suite: $suite" >&2
@@ -433,9 +486,15 @@ in
         json_files=()
 
         run_workload() {
-          local name="$1"
-          shift
+          local mode="$1"
+          local name="$2"
+          shift 2
           echo "-- $name --"
+          local fix_inc_dir="$cache_scratch/fix-inc/$suite-$name"
+          local iets_inc_dir="$cache_scratch/iets-inc/$suite-$name"
+          rm -rf -- "$fix_inc_dir" "$iets_inc_dir"
+          ${lib.optionalString (fix != null) "local seed_fix_inc=0"}
+          ${lib.optionalString (iets != null) "local seed_iets_inc=0"}
           local args=() prepare_flags=() tool label tool_fields group cmd
           for tool in "''${tools[@]}"; do
             label="''${tool%%|*}"
@@ -450,14 +509,31 @@ in
             cmd="''${tool_fields#*|} $*"
             cmd="''${cmd//@CACHE_WARM@/$warm_cache_dir}"
             cmd="''${cmd//@IETS_CACHE_WARM@/$iets_warm_cache_dir}"
-            if [[ "$cmd" == *@CACHE_COLD@* ]]; then
-              cmd="''${cmd//@CACHE_COLD@/$cold_cache_dir}"
-              prepare_flags+=(--prepare "$cold_prepare")
-            elif [[ "$cmd" == *@IETS_CACHE_COLD@* ]]; then
-              cmd="''${cmd//@IETS_CACHE_COLD@/$iets_cold_cache_dir}"
-              prepare_flags+=(--prepare "$iets_cold_prepare")
+            cmd="''${cmd//@IETS_INC_DIR@/$iets_inc_dir}"
+            ${lib.optionalString (fix != null) ''if [[ "$label" == "fix (inc)" ]]; then seed_fix_inc=1; fi''}
+            ${lib.optionalString (iets != null) ''if [[ "$label" == "iets (inc)" ]]; then seed_iets_inc=1; fi''}
+            if [[ "$mode" == "edit" ]]; then
+              if [[ "$cmd" == *@CACHE_COLD@* ]]; then
+                cmd="''${cmd//@CACHE_COLD@/$cold_cache_dir}"
+                prepare_flags+=(--prepare "${prepareEdit} $reclaim_flag $hugetlb_min_available $edit_file $edit_seq $cold_cache_dir -")
+              elif [[ "$cmd" == *@IETS_CACHE_COLD@* ]]; then
+                cmd="''${cmd//@IETS_CACHE_COLD@/$iets_cold_cache_dir}"
+                prepare_flags+=(--prepare "${prepareEdit} $reclaim_flag $hugetlb_min_available $edit_file $edit_seq $iets_cold_cache_dir -")
+              elif [[ "$label" == "fix (inc)" ]]; then
+                prepare_flags+=(--prepare "${prepareEdit} $reclaim_flag $hugetlb_min_available $edit_file $edit_seq - $fix_inc_dir/fix/images")
+              else
+                prepare_flags+=(--prepare "${prepareEdit} $reclaim_flag $hugetlb_min_available $edit_file $edit_seq - -")
+              fi
             else
-              prepare_flags+=(--prepare "$base_prepare")
+              if [[ "$cmd" == *@CACHE_COLD@* ]]; then
+                cmd="''${cmd//@CACHE_COLD@/$cold_cache_dir}"
+                prepare_flags+=(--prepare "$cold_prepare")
+              elif [[ "$cmd" == *@IETS_CACHE_COLD@* ]]; then
+                cmd="''${cmd//@IETS_CACHE_COLD@/$iets_cold_cache_dir}"
+                prepare_flags+=(--prepare "$iets_cold_prepare")
+              else
+                prepare_flags+=(--prepare "$base_prepare")
+              fi
             fi
             args+=(-n "$label" "$cmd")
           done
@@ -471,11 +547,26 @@ in
             exit 2
           fi
 
-          hyperfine --shell=none --warmup "$warmup" --runs "$runs" \
+          ${lib.optionalString (fix != null) ''
+            if [[ "$seed_fix_inc" -eq 1 ]]; then
+              FIX_INC_SYNC_SAVE=1 XDG_CACHE_HOME="$fix_inc_dir" \
+                ${fix}/bin/fix eval "''${fix_inc_flags[@]}" "$@" >/dev/null
+            fi
+          ''}
+          ${lib.optionalString (iets != null) ''
+            if [[ "$seed_iets_inc" -eq 1 ]]; then
+              ${iets}/bin/iets eval "''${iets_inc_flags[@]}" \
+                --cache-dir "$iets_inc_dir" "$@" >/dev/null
+            fi
+          ''}
+
+          XDG_CACHE_HOME="$fix_inc_dir" \
+            hyperfine --shell=none --warmup "$warmup" --runs "$runs" \
             "''${prepare_flags[@]}" \
             --export-json "$suite_out/$name.json" \
             --export-markdown "$suite_out/$name.md" \
             "''${args[@]}"
+          rm -rf -- "$fix_inc_dir" "$iets_inc_dir"
           json_files+=("$suite_out/$name.json")
           all_json_files+=("$suite_out/$name.json")
           ran=1
@@ -486,14 +577,23 @@ in
           suite_files+=("$f")
           name="$(basename "$f" .nix)"
           workload_selected "$name" || continue
-          run_workload "$name" "$f"
+          run_workload static "$name" "$f"
         done
 
         # The whole suite passed on ONE command line: independent top-level
         # evaluations that a parallel evaluator can overlap. Scalar rows
         # only — the json rows take exactly one --file argument.
         if [[ "$suite" == realworld ]] && workload_selected all-configs; then
-          run_workload all-configs "''${suite_files[@]}"
+          run_workload static all-configs "''${suite_files[@]}"
+        fi
+
+        # Real edit propagation: a mutable copy of nixos-minimal whose
+        # networking.hostName changes to a fresh value before every single run.
+        if [[ "$suite" == realworld ]] && workload_selected nixos-edit; then
+          cp "${workloads}/realworld/nixos-minimal.nix" "$edit_file"
+          chmod u+w "$edit_file"
+          rm -f -- "$edit_seq"
+          run_workload edit nixos-edit "$edit_file"
         fi
 
         if [[ "$ran" -eq 1 ]]; then
