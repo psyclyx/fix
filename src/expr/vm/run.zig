@@ -1088,7 +1088,81 @@ fn attrBindOp(comptime wide: bool) HandlerFn {
             const attrs = try force.forceValue(vm, vm.stack[vm.sp - 1]);
             vm.stack[vm.sp - 1] = attrs;
             if (!attrs.isAttrs()) return trace.typeErrorExpected(vm, "attrs", attrs);
-            const entries = try vm.heap.materializeAttrs(attrs.asObjectId());
+            const attrs_id = attrs.asObjectId();
+            if (allow_extra) {
+                const attrs_obj = vm.heap.get(attrs_id);
+                if (attrs_obj.tag() == .attrs) {
+                    const entries = vm.heap.attrsViewOf(attrs_obj.attrs.attrRange());
+                    if (entries.len() > count * 4) {
+                        // Large flat attrset (e.g. `pkgs` in `callPackage` /
+                        // module calls): both `pairs` and `entries.names` are
+                        // sorted by InternId, so advance `lo` monotonically
+                        // in O(count * log N) instead of scanning all N keys.
+                        var lo: usize = 0;
+                        var pair_i: usize = 0;
+                        while (pair_i < count) : (pair_i += 1) {
+                            const pair_at = pairs_start + pair_i * stride;
+                            const slot = readU16(code, pair_at + name_len);
+                            if (slot == std.math.maxInt(u16)) continue;
+                            const name: InternId = if (wide) readU32(code, pair_at) else @intCast(readU16(code, pair_at));
+                            var hi: usize = entries.len();
+                            var found: ?usize = null;
+                            while (lo < hi) {
+                                const mid = lo + (hi - lo) / 2;
+                                const en = entries.names[mid];
+                                if (en == name) {
+                                    found = mid;
+                                    lo = mid + 1;
+                                    break;
+                                }
+                                if (en < name) lo = mid + 1 else hi = mid;
+                            }
+                            const idx = found orelse return error.MissingAttribute;
+                            const entry_value = entries.values[idx];
+                            if (slot >= frame.local_count) return error.InvalidBytecode;
+                            if (cells) {
+                                const cell_val = vm.stack[frame.frame_base + slot];
+                                if (!cell_val.isThunk()) return error.InvalidBytecode;
+                                const thunk = vm.heap.getThunkAssumeValid(cell_val.asObjectId());
+                                if (vm.incremental != null and vm.heap.rebindCell(cell_val.asObjectId(), entry_value)) {
+                                    // Incremental: previous revision's cell, settled again.
+                                } else if (vm.solo) thunk.publishCellBindingSolo(entry_value) else thunk.publishCellBinding(entry_value);
+                                vm.heap.gcRecordEdge(cell_val.asObjectId(), entry_value);
+                            } else {
+                                stack.setStack(vm, frame.frame_base + slot, entry_value);
+                            }
+                        }
+                        _ = stack.pop(vm);
+                        return dispatch(vm, frame, code, pairs_end, stop_depth);
+                    }
+                } else {
+                    // Lazy `merge_attrs` or `mapped_attrs`: probe only the
+                    // required formals without flattening the argument set.
+                    var pair_i: usize = 0;
+                    while (pair_i < count) : (pair_i += 1) {
+                        const pair_at = pairs_start + pair_i * stride;
+                        const slot = readU16(code, pair_at + name_len);
+                        if (slot == std.math.maxInt(u16)) continue;
+                        const name: InternId = if (wide) readU32(code, pair_at) else @intCast(readU16(code, pair_at));
+                        const entry_value = (try vm.heap.getAttrValueOpt(attrs_id, name)) orelse return error.MissingAttribute;
+                        if (slot >= frame.local_count) return error.InvalidBytecode;
+                        if (cells) {
+                            const cell_val = vm.stack[frame.frame_base + slot];
+                            if (!cell_val.isThunk()) return error.InvalidBytecode;
+                            const thunk = vm.heap.getThunkAssumeValid(cell_val.asObjectId());
+                            if (vm.incremental != null and vm.heap.rebindCell(cell_val.asObjectId(), entry_value)) {
+                                // Incremental: previous revision's cell, settled again.
+                            } else if (vm.solo) thunk.publishCellBindingSolo(entry_value) else thunk.publishCellBinding(entry_value);
+                            vm.heap.gcRecordEdge(cell_val.asObjectId(), entry_value);
+                        } else {
+                            stack.setStack(vm, frame.frame_base + slot, entry_value);
+                        }
+                    }
+                    _ = stack.pop(vm);
+                    return dispatch(vm, frame, code, pairs_end, stop_depth);
+                }
+            }
+            const entries = try vm.heap.materializeAttrs(attrs_id);
 
             var entry_i: usize = 0;
             var pair_i: usize = 0;

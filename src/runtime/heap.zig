@@ -498,10 +498,10 @@ pub const MappedAttrsObject = extern struct {
 /// of entries go undemanded) stay O(1) virtual views.
 pub const map_attrs_lazy_min_size: u32 = 64;
 
-/// Only layer `a // b` when `a` is at least this large — small merges
-/// (literal `{..} // {..}`) stay eager so the common cheap case keeps its
-/// flat single-binary-search lookup and pays no indirection.
-const merge_layer_min_size: u32 = 32;
+/// Only layer `a // b` when at least one side is at least this large (or
+/// already layered/mapped) — small merges (literal `{..} // {..}`) stay eager
+/// so the common cheap case keeps its flat single-binary-search lookup.
+const merge_layer_min_size: u32 = 16;
 
 /// Flatten a layer chain once it gets this deep, so `getAttrValue` walks
 /// at most this many overlays and each flatten merges a bounded chain.
@@ -3274,12 +3274,24 @@ pub const ObjectHeap = struct {
         const r = self.get(right_id);
         if (r.tag() == .attrs and r.attrs.range_len == 0) return left_id;
 
-        const next_depth: u16 = switch (l.tag()) {
-            .attrs => if (l.attrs.range_len < merge_layer_min_size) 0 else 1,
-            .merge_attrs => if (l.merge_attrs.depth + 1 > merge_flatten_depth) 0 else l.merge_attrs.depth + 1,
+        const l_depth: u16 = switch (l.tag()) {
+            .attrs => 0,
+            .merge_attrs => l.merge_attrs.depth,
             .mapped_attrs => 1,
             else => 0,
         };
+        const r_depth: u16 = switch (r.tag()) {
+            .attrs => 0,
+            .merge_attrs => r.merge_attrs.depth,
+            .mapped_attrs => 1,
+            else => 0,
+        };
+        const worth_layering = l.tag() != .attrs or r.tag() != .attrs or
+            l.attrs.range_len >= merge_layer_min_size or r.attrs.range_len >= merge_layer_min_size;
+        const next_depth: u16 = if (worth_layering and @max(l_depth, r_depth) < merge_flatten_depth)
+            @max(l_depth, r_depth) + 1
+        else
+            0;
         if (next_depth == 0) return self.addMergedAttrs(left_id, right_id);
         var name: u64 = 0;
         var sig: u64 = 0;

@@ -470,7 +470,7 @@ pub fn builtinIntersectAttrs(self: *VM, left_arg: Value, right_arg: Value) !Valu
     // and the other is a lazy layered/mapped set (e.g. `pkgs`), probe only the
     // small side's keys without flattening the large side or allocating thunks
     // for unreferenced keys.
-    if (left_obj.tag() == .attrs and left_obj.attrs.range_len <= 64 and right_obj.tag() != .attrs) {
+    if (left_obj.tag() == .attrs and left_obj.attrs.range_len <= 256 and right_obj.tag() != .attrs) {
         const left_view = self.heap.attrsViewOf(left_obj.attrs.attrRange());
         var entries = try std.ArrayListUnmanaged(heap_mod.AttrEntry).initCapacity(self.allocator, left_view.len());
         defer entries.deinit(self.allocator);
@@ -486,7 +486,7 @@ pub fn builtinIntersectAttrs(self: *VM, left_arg: Value, right_arg: Value) !Valu
         }
         return finishIntersectAttrs(self, right_id, entries.items);
     }
-    if (right_obj.tag() == .attrs and right_obj.attrs.range_len <= 64 and left_obj.tag() != .attrs) {
+    if (right_obj.tag() == .attrs and right_obj.attrs.range_len <= 256 and left_obj.tag() != .attrs) {
         const right_view = self.heap.attrsViewOf(right_obj.attrs.attrRange());
         var entries = try std.ArrayListUnmanaged(heap_mod.AttrEntry).initCapacity(self.allocator, right_view.len());
         defer entries.deinit(self.allocator);
@@ -550,6 +550,9 @@ pub fn builtinIntersectAttrs(self: *VM, left_arg: Value, right_arg: Value) !Valu
 fn finishIntersectAttrs(self: *VM, right_id: ObjectId, entries: []const heap_mod.AttrEntry) !Value {
     // Entries are sorted by name and duplicate-free by construction.
     // The emitted entries are the RIGHT ones, so their positions come from right.
+    if (!self.heap.attrHasPositions(right_id)) {
+        return Value.attrs(try self.heap.addAttrsSorted(entries));
+    }
     var positions: std.ArrayListUnmanaged(heap_mod.AttrPosEntry) = .empty;
     defer positions.deinit(self.allocator);
     for (entries) |entry| {
