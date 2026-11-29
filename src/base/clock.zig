@@ -8,14 +8,14 @@ const std = @import("std");
 const builtin = @import("builtin");
 
 pub fn monotonicNs() u64 {
+    if (comptime builtin.link_libc and (builtin.os.tag == .linux or builtin.os.tag.isDarwin())) {
+        var ts: std.c.timespec = undefined;
+        if (std.c.clock_gettime(.MONOTONIC, &ts) != 0) return 0;
+        return clampedNs(ts.sec, ts.nsec);
+    }
     if (comptime builtin.os.tag == .linux) {
         var ts: std.os.linux.timespec = undefined;
         if (std.os.linux.clock_gettime(.MONOTONIC, &ts) != 0) return 0;
-        return clampedNs(ts.sec, ts.nsec);
-    }
-    if (comptime builtin.os.tag.isDarwin()) {
-        var ts: std.c.timespec = undefined;
-        if (std.c.clock_gettime(.MONOTONIC, &ts) != 0) return 0;
         return clampedNs(ts.sec, ts.nsec);
     }
     return 0;
@@ -32,6 +32,11 @@ pub fn monotonicUs() u64 {
 }
 
 pub fn unixTimeSec() i64 {
+    if (comptime builtin.link_libc and builtin.os.tag == .linux) {
+        var ts: std.c.timespec = undefined;
+        if (std.c.clock_gettime(.REALTIME, &ts) != 0) return 0;
+        return ts.sec;
+    }
     if (comptime builtin.os.tag != .linux) return 0;
     var ts: std.os.linux.timespec = undefined;
     if (std.os.linux.clock_gettime(.REALTIME, &ts) != 0) return 0;

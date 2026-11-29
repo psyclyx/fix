@@ -161,17 +161,11 @@ pub fn StableSegments(comptime T: type, comptime params_in: anytype, comptime Vm
         seg_mapped: [segment_count]bool = @splat(false),
         seg_huge_frontier: [segment_count]usize = @splat(0),
         seg_huge_off: [segment_count]bool = @splat(false),
-        /// Ordinary-page counterpart to the hugetlb frontier. When a segment
-        /// is not covered by a still-growing overlay, reservations grow this
-        /// synchronously write-prefaulted prefix in coarse chunks.
-        seg_populate_frontier: [segment_count]usize = @splat(0),
-        seg_populate_off: [segment_count]bool = @splat(false),
 
         const overlay_enabled = params.huge_overlay_min > 0;
         const comptime_linux = builtin.os.tag == .linux;
         /// Overlay grow-ahead granularity (matches `FlatParams.huge_chunk`).
         const segment_huge_chunk_size: usize = 32 << 20;
-        const segment_populate_chunk_size: usize = 32 << 20;
 
         pub const empty: Self = .{};
 
@@ -210,8 +204,6 @@ pub fn StableSegments(comptime T: type, comptime params_in: anytype, comptime Vm
                     allocator.free(ptr[0..segmentCapacity(@intCast(i))]);
                 }
                 atom.store(null, .monotonic);
-                self.seg_populate_frontier[i] = 0;
-                self.seg_populate_off[i] = false;
             }
             self.cursor.store(0, .monotonic);
         }
@@ -286,7 +278,6 @@ pub fn StableSegments(comptime T: type, comptime params_in: anytype, comptime Vm
                 if (comptime params.vma_tag) |tag| Vma.registerRegion(@ptrCast(seg_ptr), total_bytes, tag);
                 self.seg_mapped[info.segment] = true;
                 self.seg_huge_off[info.segment] = true;
-                self.seg_populate_off[info.segment] = true;
                 self.segments[info.segment].store(seg_ptr, .release);
                 return;
             }
@@ -393,7 +384,6 @@ pub fn StableSegments(comptime T: type, comptime params_in: anytype, comptime Vm
             // frontier has been handed to any caller.
             if (comptime overlay_enabled)
                 self.extendSegHugeFrontier(seg, (@as(usize, used) + len) * @sizeOf(T));
-            self.extendSegPopulateFrontier(seg, (@as(usize, used) + len) * @sizeOf(T));
 
             return .{ .segment = seg, .offset = used, .len = len };
         }
@@ -448,7 +438,6 @@ pub fn StableSegments(comptime T: type, comptime params_in: anytype, comptime Vm
                 try self.ensureSegment(allocator, seg);
                 if (comptime overlay_enabled)
                     self.extendSegHugeFrontier(seg, (@as(usize, used) + take) * @sizeOf(T));
-                self.extendSegPopulateFrontier(seg, (@as(usize, used) + take) * @sizeOf(T));
                 used += take;
                 remaining -= take;
             }
@@ -609,15 +598,28 @@ pub fn StableSegments(comptime T: type, comptime params_in: anytype, comptime Vm
             if (comptime paired_enabled) {
                 // One allocation, two planes: T plane first (keeps `slice`
                 // and the overlay-prefix math unchanged), paired plane after.
-                const raw = try allocator.alignedAlloc(u8, .fromByteUnits(@alignOf(T)), @as(usize, cap) * slot_bytes);
+                const bytes = @as(usize, cap) * slot_bytes;
+                const raw = try allocator.alignedAlloc(u8, .fromByteUnits(@alignOf(T)), bytes);
                 const ptr: [*]T = @ptrCast(@alignCast(raw.ptr));
+                adviseHugepage(ptr, bytes);
                 self.segments[segment].store(ptr, .release);
-                nameSegment(ptr, @as(usize, cap) * slot_bytes);
+                nameSegment(ptr, bytes);
             } else {
+                const bytes = @as(usize, cap) * @sizeOf(T);
                 const buf = try allocator.alloc(T, cap);
+                adviseHugepage(buf.ptr, bytes);
                 self.segments[segment].store(buf.ptr, .release);
-                nameSegment(buf.ptr, @as(usize, cap) * @sizeOf(T));
+                nameSegment(buf.ptr, bytes);
             }
+        }
+
+        fn adviseHugepage(ptr: [*]T, bytes: usize) void {
+            if (comptime !comptime_linux) return;
+            if (bytes < hugetlb.huge_page_size) return;
+            const addr = @intFromPtr(ptr);
+            if (addr & (page_size_min - 1) != 0) return;
+            const madv_hugepage: u32 = 14;
+            _ = std.os.linux.madvise(@ptrFromInt(addr), bytes, madv_hugepage);
         }
 
         pub const Paired: type = params.paired_second orelse void;
@@ -742,40 +744,6 @@ pub fn StableSegments(comptime T: type, comptime params_in: anytype, comptime Vm
                 // pages; data below the frontier stays on reserved pages.
                 self.seg_huge_off[segment] = true;
             }
-        }
-
-        /// Ordinary-page analogue of `extendSegHugeFrontier`. Hugetlb already
-        /// prefaults its mapped prefix; this path takes over for allocator-
-        /// backed segments or after an overlay stops growing.
-        fn extendSegPopulateFrontier(self: *Self, segment: u32, need_bytes: usize) void {
-            if (comptime !comptime_linux) return;
-            if (self.seg_populate_off[segment]) return;
-            if (comptime overlay_enabled) {
-                if (self.seg_owned[segment] and !self.seg_huge_off[segment]) return;
-            }
-            const limit = segmentBytes(segment);
-            if (limit < (1 << 20)) {
-                self.seg_populate_off[segment] = true;
-                return;
-            }
-            const ptr = self.segments[segment].load(.monotonic) orelse return;
-            const base = @intFromPtr(ptr);
-            if (base & (page_size_min - 1) != 0) {
-                self.seg_populate_off[segment] = true;
-                return;
-            }
-            const frontier = @max(self.seg_populate_frontier[segment], self.seg_huge_frontier[segment]);
-            if (need_bytes <= frontier) return;
-            const want = @max(need_bytes, frontier +| segment_populate_chunk_size);
-            const target = std.mem.alignForward(usize, @min(want, limit), page_size_min);
-            if (target <= frontier) return;
-            const addr: [*]align(page_size_min) u8 = @ptrFromInt(base + frontier);
-            const madv_populate_write: u32 = 23;
-            if (std.os.linux.errno(std.os.linux.madvise(addr, target - frontier, madv_populate_write)) != .SUCCESS) {
-                self.seg_populate_off[segment] = true;
-                return;
-            }
-            self.seg_populate_frontier[segment] = target;
         }
 
         fn packCursor(seg: u32, used: u32) u64 {

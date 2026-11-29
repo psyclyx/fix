@@ -99,7 +99,7 @@ pub const prewarm_fiber_count: u8 = 1;
 /// Pre-park spin duration in `parkAndAccount`. Warm spinners absorb rapid
 /// microsecond inter-task gaps without futex wait/wake churn; excess helpers
 /// past `maxSpinners` bypass spinning and park cleanly in `parked_mask`.
-const spin_iterations: u32 = 1024;
+const spin_iterations: u32 = 128;
 
 /// Fiber cost/benefit census (piggybacks on `-Dprof-main`; see
 /// `prof.FiberLocal`). Comptime-gated so the default build's structs

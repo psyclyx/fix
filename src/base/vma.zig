@@ -22,6 +22,10 @@ const std = @import("std");
 const builtin = @import("builtin");
 const SpinMutex = @import("sync.zig").SpinMutex;
 
+/// Process-wide latch: once `prctl(PR_SET_VMA_ANON_NAME)` fails with EINVAL or
+/// ENOSYS (kernel built without CONFIG_ANON_VMA_NAME), skip future syscalls.
+var anon_name_disabled: std.atomic.Value(bool) = .init(false);
+
 /// Generic RSS region-tracker, parameterized over the caller's attribution
 /// taxonomy. The mechanism (open-addressed registry, `mincore` residency,
 /// `pr_set_vma_anon_name` smaps naming) is app-agnostic; the tag enum and
@@ -148,11 +152,14 @@ pub fn Vma(
         /// isn't the base of a registered region.
         pub fn retagRegion(ptr: *const anyopaque, tag: Tag) void {
             const addr = @intFromPtr(ptr);
-            mu.lock();
-            defer mu.unlock();
-            const s = find(addr) orelse return;
-            s.tag = tag;
-            nameRegion(ptr, s.len, tagName(tag));
+            const len: usize = blk: {
+                mu.lock();
+                defer mu.unlock();
+                const s = find(addr) orelse return;
+                s.tag = tag;
+                break :blk s.len;
+            };
+            nameRegion(ptr, len, tagName(tag));
         }
 
         pub const Residency = struct {
@@ -230,17 +237,22 @@ pub fn Vma(
         /// load-bearing. `name` must be static (kernel-copied; ≤80 chars).
         pub fn nameRegion(ptr: *const anyopaque, len: usize, name: [:0]const u8) void {
             if (comptime builtin.os.tag != .linux) return;
+            if (anon_name_disabled.load(.monotonic)) return;
             const pr_set_vma = 0x53564d41;
             const pr_set_vma_anon_name = 0;
             const addr = @intFromPtr(ptr);
             if (addr & (std.heap.page_size_min - 1) != 0) return;
-            _ = std.os.linux.prctl(
+            const rc = std.os.linux.prctl(
                 pr_set_vma,
                 pr_set_vma_anon_name,
                 addr,
                 len,
                 @intFromPtr(name.ptr),
             );
+            switch (std.os.linux.errno(rc)) {
+                .INVAL, .NOSYS => anon_name_disabled.store(true, .monotonic),
+                else => {},
+            }
         }
     };
 }

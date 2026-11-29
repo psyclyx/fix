@@ -295,7 +295,7 @@ inline fn taskQueueLen(q: *const TaskQueue) u32 {
 /// gaps without paying futex wait/wake pairs, while excess helpers past the
 /// cap park in `parked_mask` at zero CPU cost.
 inline fn maxSpinners(active_workers: u8) u32 {
-    return @min(@as(u32, 7), @as(u32, active_workers -| 1));
+    return @min(@as(u32, 3), @as(u32, active_workers -| 1));
 }
 
 /// Continuous demand-originated urgent work duration (ns) required before
