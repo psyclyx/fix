@@ -1,12 +1,12 @@
 | Command | Mean Wall Time [ms] | Change | Factor |
 |:---|---:|---:|:---|
 | `fix (inc)` | 4.0 ± 0.3 |  |  |
-| `fix (warm)` | 72.4 ± 1.2 | +1731.4% | (18.3x slower) |
-| `fix (no-gc)` | 72.8 ± 0.8 | +1740.1% | (18.4x slower) |
-| `fix (cold)` | 73.9 ± 1.8 | +1770.0% | (18.7x slower) |
-| `iets (inc)` | 3.7 ± 0.1 | -6.5% |  |
-| `iets (warm)` | 66.0 ± 3.2 | +1568.8% | (16.7x slower) |
-| `iets (cold)` | 64.4 ± 0.8 | +1527.8% | (16.3x slower) |
-| `nix` | 152.8 ± 1.3 | +3764.1% | (38.6x slower) |
-| `lix` | 137.6 ± 3.6 | +3379.3% | (34.8x slower) |
-| `detsys` | 213.9 ± 6.4 | +5308.7% | (54.1x slower) |
+| `fix (warm)` | 72.8 ± 1.1 | +1738.8% | (18.4x slower) |
+| `fix (no-gc)` | 72.2 ± 1.5 | +1722.8% | (18.2x slower) |
+| `fix (cold)` | 73.7 ± 1.7 | +1760.0% | (18.6x slower) |
+| `iets (inc)` | 3.8 ± 0.2 | -3.9% |  |
+| `iets (warm)` | 66.0 ± 2.9 | +1566.4% | (16.7x slower) |
+| `iets (cold)` | 65.0 ± 0.4 | +1541.4% | (16.4x slower) |
+| `nix` | 152.3 ± 1.6 | +3745.4% | (38.5x slower) |
+| `lix` | 135.1 ± 2.2 | +3310.2% | (34.1x slower) |
+| `detsys` | 207.5 ± 4.8 | +5138.5% | (52.4x slower) |
