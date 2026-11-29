@@ -79,8 +79,10 @@ pub fn builtinZipAttrsWith(self: *VM, func_arg: Value, list_arg: Value) !Value {
     if (!list.isList()) return error.TypeError;
 
     const list_id = list.asObjectId();
-    const n = try self.heap.getListLen(list_id);
+    const items = try self.heap.getList(list_id);
+    const n = items.len;
     if (n == 0) return Value.attrs(try self.heap.addAttrs(&.{}));
+    if (!self.speculation.active) vm_force.forceListAccelerate(self, list_id, items);
 
     // O(N) two-pass counting-sort scatter: keeps one flat `(group, value)`
     // buffer instead of one heap-allocated `ArrayList` per distinct attr name.

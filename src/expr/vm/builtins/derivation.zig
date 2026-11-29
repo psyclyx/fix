@@ -80,7 +80,7 @@ pub fn builtinDerivationLazyAttr(self: *VM, attrs_arg: Value, name_arg: Value) !
         const forced = try forcedDerivationValueCached(self, attrs_id);
         const output_value = try self.heap.getAttrValue(forced.asObjectId(), output_id);
         if (!output_value.isAttrs()) return error.InvalidDerivationOutput;
-        return self.heap.getAttrValue(output_value.asObjectId(), try self.intern.intern("outPath"));
+        return self.heap.getAttrValue(output_value.asObjectId(), try self.intern.wellKnown(.out_path));
     }
 
     // Selecting a named output (`drv.out`, `drv.dev`, …) must NOT compute
@@ -154,25 +154,25 @@ fn buildLazyValueForOutput(
     }
 
     try entries.append(self.allocator, .{
-        .name = try self.intern.intern("type"),
-        .value = Value.string(try self.intern.intern("derivation")),
+        .name = try self.intern.wellKnown(.type_),
+        .value = Value.string(try self.intern.wellKnown(.derivation)),
     });
     try entries.append(self.allocator, .{
-        .name = try self.intern.intern("outputName"),
+        .name = try self.intern.wellKnown(.output_name),
         .value = Value.string(selected),
     });
     if (output_names.explicit) {
         try entries.append(self.allocator, .{
-            .name = try self.intern.intern("outputs"),
+            .name = try self.intern.wellKnown(.outputs),
             .value = Value.list(try lazyOutputNamesList(self, output_names.names)),
         });
     }
     try entries.append(self.allocator, .{
-        .name = try self.intern.intern("drvAttrs"),
+        .name = try self.intern.wellKnown(.drv_attrs),
         .value = Value.attrs(try self.heap.addAttrsView(original_attrs)),
     });
 
-    try appendLazyDerivationAttr(self, &entries, attrs_id, "drvPath");
+    try appendLazyDerivationAttrId(self, &entries, attrs_id, try self.intern.wellKnown(.drv_path));
     if (selected_out_path) {
         // Non-default output: `outPath` must resolve to the SELECTED output's
         // path. Route through the internal `\x00`-prefixed thunk name.
@@ -180,19 +180,19 @@ fn buildLazyValueForOutput(
             lazy_output_path_prefix, self.intern.get(selected),
         });
         defer self.allocator.free(mangled);
-        const outpath_id = try self.intern.intern("outPath");
+        const outpath_id = try self.intern.wellKnown(.out_path);
         const args = [_]Value{ Value.attrs(attrs_id), Value.string(try self.intern.intern(mangled)) };
         try entries.append(self.allocator, .{
             .name = outpath_id,
             .value = try makeBuiltinThunk(self, .derivationLazyAttr, &args),
         });
     } else {
-        try appendLazyDerivationAttr(self, &entries, attrs_id, "outPath");
+        try appendLazyDerivationAttrId(self, &entries, attrs_id, try self.intern.wellKnown(.out_path));
     }
     for (output_names.names) |output_name| {
         try appendLazyDerivationAttrId(self, &entries, attrs_id, output_name);
     }
-    try appendLazyDerivationAttr(self, &entries, attrs_id, "all");
+    try appendLazyDerivationAttrId(self, &entries, attrs_id, try self.intern.wellKnown(.all));
 
     return Value.attrs(try self.heap.addAttrs(entries.items));
 }
@@ -202,15 +202,6 @@ fn lazyOutputNamesList(self: *VM, names: []const InternId) !ObjectId {
     defer self.allocator.free(values);
     for (names, values) |name, *value| value.* = Value.string(name);
     return self.heap.addList(values);
-}
-
-fn appendLazyDerivationAttr(
-    self: *VM,
-    entries: *std.ArrayListUnmanaged(heap_mod.AttrEntry),
-    attrs_id: ObjectId,
-    name: []const u8,
-) !void {
-    try appendLazyDerivationAttrId(self, entries, attrs_id, try self.intern.intern(name));
 }
 
 fn appendLazyDerivationAttrId(
@@ -227,7 +218,7 @@ fn appendLazyDerivationAttrId(
 }
 
 fn derivationStructuredAttrs(self: *VM, attrs_id: ObjectId) !bool {
-    const name = try self.intern.intern("__structuredAttrs");
+    const name = try self.intern.wellKnown(.structured_attrs);
     const value = self.heap.getAttrValue(attrs_id, name) catch |err| switch (err) {
         error.MissingAttribute => return false,
         else => return err,
@@ -290,7 +281,7 @@ const DerivationHeader = struct {
 };
 
 fn readDerivationHeader(self: *VM, attrs_id: ObjectId) !DerivationHeader {
-    const name_id = try self.intern.intern("name");
+    const name_id = try self.intern.wellKnown(.name);
     const name_value = try vm_force.forceValue(self, try self.heap.getAttrValue(attrs_id, name_id));
     if (!isPlainString(name_value)) return error.TypeError;
     const drv_name_id = try strings.stringNameId(self, name_value);
@@ -471,8 +462,8 @@ fn normalizeDerivation(self: *VM, attrs_id: ObjectId, drv_name: []const u8, outp
 
     const args = try derivationArgs(self, attrs_id, &inputs, &owned_strings);
     errdefer self.allocator.free(args);
-    const system = try requiredDerivationString(self, attrs_id, "system", &inputs, &owned_strings);
-    const builder = try requiredDerivationString(self, attrs_id, "builder", &inputs, &owned_strings);
+    const system = try requiredDerivationStringId(self, attrs_id, try self.intern.wellKnown(.system), &inputs, &owned_strings);
+    const builder = try requiredDerivationStringId(self, attrs_id, try self.intern.wellKnown(.builder), &inputs, &owned_strings);
     const structured = try derivationStructuredAttrs(self, attrs_id);
     const ignore_nulls = try derivationIgnoreNulls(self, attrs_id);
 
@@ -480,34 +471,23 @@ fn normalizeDerivation(self: *VM, attrs_id: ObjectId, drv_name: []const u8, outp
     errdefer env.deinit(self.allocator);
     const original_attrs = try self.heap.materializeAttrs(attrs_id);
     if (structured) {
-        const json = try structuredAttrsJson(self, attrs_id, output_names.names, output_names.explicit, ignore_nulls, &inputs, &owned_strings);
+        const json = try structuredAttrsJson(self, attrs_id, original_attrs.values, output_names.names, output_names.explicit, ignore_nulls, &inputs, &owned_strings);
         try owned_strings.append(self.allocator, json);
         try env.append(self.allocator, .{ .name = "__json", .value = json });
     } else {
-        // Fan out before the sequential walk: every attr's value will be
-        // forced (either the null-check or `derivationAttrString` reaches
-        // it), and each force is independent. Helpers race the main
-        // walker — by the time main reaches an attr, the helper has
-        // often already resolved it. submitUrgent gives up silently if
-        // the queues are full; main just forces those itself inline.
-        for (original_attrs.values) |entry_value| {
-            if (!entry_value.isThunk()) continue;
-            const ok = self.workers.submitUrgentThunk(entry_value.asObjectId(), self.workerId());
-            if (!ok) break;
-        }
-        const attrs_len = original_attrs.len();
-        var ai: usize = 0;
-        while (ai < attrs_len) : (ai += 1) {
-            const cur_view = try self.heap.materializeAttrs(attrs_id);
-            const entry_name_id = cur_view.names[ai];
-            const entry_value = cur_view.values[ai];
-            // Interned attr name — stable, no dupe (see note above).
-            const attr_name = self.intern.get(entry_name_id);
-            if (std.mem.eql(u8, attr_name, "args")) continue;
-            if (std.mem.eql(u8, attr_name, "__ignoreNulls")) continue;
+        // Coercion-shaped fan-out before the sequential walk: evaluates both
+        // top-level env thunks AND nested derivation lists (buildInputs,
+        // nativeBuildInputs, etc.) in parallel across workers.
+        vm_force.forceAttrsCoerceAccelerate(self, attrs_id, original_attrs.values);
+        const args_id = try self.intern.wellKnown(.args);
+        const ignore_nulls_id = try self.intern.wellKnown(.ignore_nulls);
+        const outputs_id = try self.intern.wellKnown(.outputs);
+        const json_id = try self.intern.wellKnown(.json);
+        for (original_attrs.names, original_attrs.values) |entry_name_id, entry_value| {
+            if (entry_name_id == args_id or entry_name_id == ignore_nulls_id) continue;
             if (ignore_nulls and (try vm_force.forceValue(self, entry_value)).isNull()) continue;
-            if (isDerivationOutputAttr(self, attr_name, output_names.names)) continue;
-            if (std.mem.eql(u8, attr_name, "outputs")) {
+            if (std.mem.indexOfScalar(InternId, output_names.names, entry_name_id) != null) continue;
+            if (entry_name_id == outputs_id) {
                 if (output_names.explicit) {
                     const joined = try joinedOutputNames(self, output_names.names);
                     try owned_strings.append(self.allocator, joined);
@@ -518,11 +498,11 @@ fn normalizeDerivation(self: *VM, attrs_id: ObjectId, drv_name: []const u8, outp
             const text = try derivationAttrString(self, entry_value, &inputs, &owned_strings);
             // A user-provided `__json` is the pre-serialized structured-attrs
             // payload — it must be valid JSON, else the derivation is rejected.
-            if (std.mem.eql(u8, attr_name, "__json") and !(std.json.validate(self.allocator, text) catch false)) {
+            if (entry_name_id == json_id and !(std.json.validate(self.allocator, text) catch false)) {
                 try vm_trace.setErrorMessage(self, "cannot process __json: not valid JSON");
                 return error.InvalidDerivation;
             }
-            try env.append(self.allocator, .{ .name = attr_name, .value = text });
+            try env.append(self.allocator, .{ .name = self.intern.get(entry_name_id), .value = text });
         }
     }
     for (outputs) |output| {
@@ -558,7 +538,7 @@ fn applyFixedOutputAttrs(
     outputs: []derivation.DrvOutput,
     owned_strings: *std.ArrayListUnmanaged([]u8),
 ) !void {
-    const hash_value = self.heap.getAttrValue(attrs_id, try self.intern.intern("outputHash")) catch |err| switch (err) {
+    const hash_value = self.heap.getAttrValue(attrs_id, try self.intern.wellKnown(.output_hash)) catch |err| switch (err) {
         error.MissingAttribute => return,
         else => return err,
     };
@@ -566,7 +546,7 @@ fn applyFixedOutputAttrs(
     const hash_forced = try vm_force.forceValue(self, hash_value);
     if (!isPlainString(hash_forced)) return error.TypeError;
     const mode = blk: {
-        const mode_value = self.heap.getAttrValue(attrs_id, try self.intern.intern("outputHashMode")) catch |err| switch (err) {
+        const mode_value = self.heap.getAttrValue(attrs_id, try self.intern.wellKnown(.output_hash_mode)) catch |err| switch (err) {
             error.MissingAttribute => break :blk "flat",
             else => return err,
         };
@@ -607,7 +587,7 @@ fn applyFixedOutputAttrs(
 }
 
 fn derivationIgnoreNulls(self: *VM, attrs_id: ObjectId) !bool {
-    const value = self.heap.getAttrValue(attrs_id, try self.intern.intern("__ignoreNulls")) catch |err| switch (err) {
+    const value = self.heap.getAttrValue(attrs_id, try self.intern.wellKnown(.ignore_nulls)) catch |err| switch (err) {
         error.MissingAttribute => return false,
         else => return err,
     };
@@ -617,7 +597,7 @@ fn derivationIgnoreNulls(self: *VM, attrs_id: ObjectId) !bool {
 }
 
 fn fixedOutputHashAlgorithm(self: *VM, attrs_id: ObjectId, hash_text: []const u8) ![]const u8 {
-    const algo_value = self.heap.getAttrValue(attrs_id, try self.intern.intern("outputHashAlgo")) catch |err| switch (err) {
+    const algo_value = self.heap.getAttrValue(attrs_id, try self.intern.wellKnown(.output_hash_algo)) catch |err| switch (err) {
         error.MissingAttribute => Value.null_val,
         else => return err,
     };
@@ -638,28 +618,32 @@ fn derivationArgs(
     inputs: *DerivationInputs,
     owned_strings: *std.ArrayListUnmanaged([]u8),
 ) ![]const []const u8 {
-    const args_value = self.heap.getAttrValue(attrs_id, try self.intern.intern("args")) catch |err| switch (err) {
+    const args_value = self.heap.getAttrValue(attrs_id, try self.intern.wellKnown(.args)) catch |err| switch (err) {
         error.MissingAttribute => return self.allocator.alloc([]const u8, 0),
         else => return err,
     };
     const list = try vm_force.forceValue(self, args_value);
     if (!list.isList()) return error.TypeError;
+    const gc_roots = vm_force.rootsBegin(self);
+    defer vm_force.rootsEnd(self, gc_roots);
+    vm_force.rootKeep(self, list);
     const list_id = list.asObjectId();
     const items = try self.heap.getList(list_id);
+    vm_force.forceListCoerceAccelerate(self, list_id, items);
     const args = try self.allocator.alloc([]const u8, items.len);
     errdefer self.allocator.free(args);
-    for (args, 0..) |*arg, i| arg.* = try derivationAttrString(self, try self.heap.getListItem(list_id, i), inputs, owned_strings);
+    for (args, items) |*arg, item| arg.* = try derivationAttrString(self, item, inputs, owned_strings);
     return args;
 }
 
-fn requiredDerivationString(
+fn requiredDerivationStringId(
     self: *VM,
     attrs_id: ObjectId,
-    name: []const u8,
+    name_id: InternId,
     inputs: *DerivationInputs,
     owned_strings: *std.ArrayListUnmanaged([]u8),
 ) ![]const u8 {
-    return derivationAttrString(self, try self.heap.getAttrValue(attrs_id, try self.intern.intern(name)), inputs, owned_strings);
+    return derivationAttrString(self, try self.heap.getAttrValue(attrs_id, name_id), inputs, owned_strings);
 }
 
 fn derivationAttrString(
@@ -689,6 +673,7 @@ fn joinedOutputNames(self: *VM, names: []const InternId) ![]u8 {
 fn structuredAttrsJson(
     self: *VM,
     attrs_id: ObjectId,
+    raw_values: []const Value,
     outputs: []const InternId,
     explicit_outputs: bool,
     ignore_nulls: bool,
@@ -700,21 +685,24 @@ fn structuredAttrsJson(
     var seen: std.ArrayListUnmanaged(SeenJsonObject) = .empty;
     defer seen.deinit(self.allocator);
 
+    vm_force.forceAttrsCoerceAccelerate(self, attrs_id, raw_values);
+    const structured_id = try self.intern.wellKnown(.structured_attrs);
+    const ignore_nulls_id = try self.intern.wellKnown(.ignore_nulls);
+    const args_id = try self.intern.wellKnown(.args);
+    const outputs_id = try self.intern.wellKnown(.outputs);
+
     var first = true;
     try out.append(self.allocator, '{');
     const entries = try sortedAttrEntries(self, Value.attrs(attrs_id));
     defer self.allocator.free(entries);
     for (entries) |entry| {
-        const name = self.intern.get(entry.name);
-        if (std.mem.eql(u8, name, "__structuredAttrs")) continue;
-        if (std.mem.eql(u8, name, "__ignoreNulls")) continue;
-        if (std.mem.eql(u8, name, "args")) continue;
-        if (std.mem.eql(u8, name, "outputs") and !explicit_outputs) continue;
-        if (isDerivationOutputAttr(self, name, outputs)) continue;
+        if (entry.name == structured_id or entry.name == ignore_nulls_id or entry.name == args_id) continue;
+        if (entry.name == outputs_id and !explicit_outputs) continue;
+        if (std.mem.indexOfScalar(InternId, outputs, entry.name) != null) continue;
         if (ignore_nulls and (try vm_force.forceValue(self, entry.value)).isNull()) continue;
         if (!first) try out.append(self.allocator, ',');
         first = false;
-        try appendJsonString(self, &out, self.intern.get(entry.name));
+        try shared.appendJsonString(self.allocator, &out, self.intern.get(entry.name));
         try out.append(self.allocator, ':');
         try appendStructuredJsonValue(self, &out, entry.value, inputs, owned_strings, &seen);
     }
@@ -735,8 +723,14 @@ fn appendStructuredJsonValue(
         .null => try out.appendSlice(self.allocator, "null"),
         .bool_false => try out.appendSlice(self.allocator, "false"),
         .bool_true => try out.appendSlice(self.allocator, "true"),
-        .int => try appendJsonFmt(self, out, "{}", .{forced.asInt()}),
-        .boxed_int => try appendJsonFmt(self, out, "{}", .{try self.heap.getBoxedInt(forced.asObjectId())}),
+        .int => {
+            var ibuf: [24]u8 = undefined;
+            try out.appendSlice(self.allocator, std.fmt.bufPrint(&ibuf, "{}", .{forced.asInt()}) catch unreachable);
+        },
+        .boxed_int => {
+            var ibuf: [24]u8 = undefined;
+            try out.appendSlice(self.allocator, std.fmt.bufPrint(&ibuf, "{}", .{try self.heap.getBoxedInt(forced.asObjectId())}) catch unreachable);
+        },
         .float => {
             var fbuf: [shared.json_float_buffer_size]u8 = undefined;
             try out.appendSlice(self.allocator, shared.jsonFloatText(&fbuf, forced.asFloat()));
@@ -749,12 +743,16 @@ fn appendStructuredJsonValue(
             if (!try shared.enterJsonObject(self, .list, list_id, seen)) return error.RecursiveThunk;
             defer _ = seen.pop();
 
+            const gc_roots = vm_force.rootsBegin(self);
+            defer vm_force.rootsEnd(self, gc_roots);
+            vm_force.rootKeep(self, forced);
+
+            const items = try self.heap.getList(list_id);
+            vm_force.forceListCoerceAccelerate(self, list_id, items);
             try out.append(self.allocator, '[');
-            const n = try self.heap.getListLen(list_id);
-            var index: usize = 0;
-            while (index < n) : (index += 1) {
+            for (items, 0..) |item, index| {
                 if (index != 0) try out.append(self.allocator, ',');
-                try appendStructuredJsonValue(self, out, try self.heap.getListItem(list_id, index), inputs, owned_strings, seen);
+                try appendStructuredJsonValue(self, out, item, inputs, owned_strings, seen);
             }
             try out.append(self.allocator, ']');
         },
@@ -768,12 +766,19 @@ fn appendStructuredJsonValue(
             if (!try shared.enterJsonObject(self, .attrs, attrs_id, seen)) return error.RecursiveThunk;
             defer _ = seen.pop();
 
+            const gc_roots = vm_force.rootsBegin(self);
+            defer vm_force.rootsEnd(self, gc_roots);
+            vm_force.rootKeep(self, forced);
+
+            const view = try self.heap.materializeAttrs(attrs_id);
+            vm_force.forceAttrsCoerceAccelerate(self, attrs_id, view.values);
+
             try out.append(self.allocator, '{');
             const entries = try sortedAttrEntries(self, forced);
             defer self.allocator.free(entries);
             for (entries, 0..) |entry, index| {
                 if (index != 0) try out.append(self.allocator, ',');
-                try appendJsonString(self, out, self.intern.get(entry.name));
+                try shared.appendJsonString(self.allocator, out, self.intern.get(entry.name));
                 try out.append(self.allocator, ':');
                 try appendStructuredJsonValue(self, out, entry.value, inputs, owned_strings, seen);
             }
@@ -793,48 +798,7 @@ fn appendStructuredJsonStringValue(
 ) !void {
     const string_value = try coerceDerivationStringValue(self, value);
     const text = try normalizeDerivationString(self, string_value, inputs, owned_strings);
-    try appendJsonString(self, out, text);
-}
-
-fn appendJsonString(self: *VM, out: *std.ArrayListUnmanaged(u8), text: []const u8) !void {
-    try out.append(self.allocator, '"');
-    const hex = "0123456789abcdef";
-    for (text) |char| switch (char) {
-        '"' => try out.appendSlice(self.allocator, "\\\""),
-        '\\' => try out.appendSlice(self.allocator, "\\\\"),
-        0x08 => try out.appendSlice(self.allocator, "\\b"),
-        0x0c => try out.appendSlice(self.allocator, "\\f"),
-        '\n' => try out.appendSlice(self.allocator, "\\n"),
-        '\r' => try out.appendSlice(self.allocator, "\\r"),
-        '\t' => try out.appendSlice(self.allocator, "\\t"),
-        0x00...0x07, 0x0b, 0x0e...0x1f => {
-            const esc = [_]u8{ '\\', 'u', '0', '0', hex[char >> 4], hex[char & 0x0f] };
-            try out.appendSlice(self.allocator, &esc);
-        },
-        else => try out.append(self.allocator, char),
-    };
-    try out.append(self.allocator, '"');
-}
-
-fn appendJsonFmt(self: *VM, out: *std.ArrayListUnmanaged(u8), comptime fmt: []const u8, args: anytype) !void {
-    const text = try std.fmt.allocPrint(self.allocator, fmt, args);
-    defer self.allocator.free(text);
-    try out.appendSlice(self.allocator, text);
-}
-
-fn isDerivationSyntheticAttr(self: *VM, attr_name: []const u8, outputs: []const InternId) bool {
-    const synthetic = [_][]const u8{ "type", "outputName", "outPath", "drvPath", "drvAttrs", "all" };
-    for (synthetic) |candidate| {
-        if (std.mem.eql(u8, attr_name, candidate)) return true;
-    }
-    return isDerivationOutputAttr(self, attr_name, outputs);
-}
-
-fn isDerivationOutputAttr(self: *VM, attr_name: []const u8, outputs: []const InternId) bool {
-    for (outputs) |output| {
-        if (std.mem.eql(u8, attr_name, self.intern.get(output))) return true;
-    }
-    return false;
+    try shared.appendJsonString(self.allocator, out, text);
 }
 
 const DerivationInputs = struct {

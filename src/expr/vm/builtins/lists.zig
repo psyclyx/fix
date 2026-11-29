@@ -106,18 +106,19 @@ pub fn builtinListToAttrs(self: *VM, arg: Value) !Value {
     if (!value.isList()) return error.TypeError;
 
     const list_id = value.asObjectId();
-    const n = try self.heap.getListLen(list_id);
+    const items = try self.heap.getList(list_id);
+    const n = items.len;
     if (comptime prof.enabled) {
-        const items = try self.heap.getList(list_id);
         if (listIsMappedOrGen(self, items)) {
             prof_census.ctxInc(&prof_math.fusion.cons_listtoattrs_calls, 1);
             prof_census.ctxInc(&prof_math.fusion.cons_listtoattrs_items, items.len);
         }
     }
     if (n == 0) return Value.attrs(try self.heap.addAttrs(&.{}));
+    if (!self.speculation.active) vm_force.forceListAccelerate(self, list_id, items);
 
-    const name_id = try self.intern.intern("name");
-    const value_id = try self.intern.intern("value");
+    const name_id = try self.intern.wellKnown(.name);
+    const value_id = try self.intern.wellKnown(.value);
     var entries: std.ArrayListUnmanaged(heap_mod.AttrEntry) = .empty;
     defer entries.deinit(self.allocator);
     try entries.ensureTotalCapacity(self.allocator, n);

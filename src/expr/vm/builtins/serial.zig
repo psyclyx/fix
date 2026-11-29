@@ -55,6 +55,12 @@ pub fn writeJsonValue(self: *VM, writer: *std.Io.Writer, value: Value) !void {
     try writeJsonValueCollectingContext(self, writer, value, null);
 }
 
+const JsonContext = struct {
+    entries: *std.ArrayListUnmanaged(heap_mod.AttrEntry),
+    gen: u64 = 0,
+    rooted_gen: u64 = 0,
+};
+
 fn writeJsonValueCollectingContext(
     self: *VM,
     writer: *std.Io.Writer,
@@ -64,7 +70,8 @@ fn writeJsonValueCollectingContext(
     var seen: std.ArrayListUnmanaged(SeenJsonObject) = .empty;
     defer seen.deinit(self.allocator);
 
-    try writeJsonValueInner(self, writer, value, &seen, context);
+    var ctx_state: JsonContext = if (context) |entries| .{ .entries = entries } else undefined;
+    try writeJsonValueInner(self, writer, value, &seen, if (context != null) &ctx_state else null);
 }
 
 const SeenJsonObject = shared.SeenJsonObject;
@@ -74,15 +81,24 @@ fn writeJsonValueInner(
     writer: *std.Io.Writer,
     value: Value,
     seen: *std.ArrayListUnmanaged(SeenJsonObject),
-    context: ?*std.ArrayListUnmanaged(heap_mod.AttrEntry),
+    context: ?*JsonContext,
 ) anyerror!void {
     // GC: the `context` accumulator holds freshly-produced context values (heap
     // objects not on the VM stack) that must survive the force below and the
-    // recursive subtree. Re-root the accumulated entries at this force point; a
-    // deeper frame re-roots before its own force, so LIFO truncation is safe.
+    // recursive subtree. Only re-root when GC is armed AND `context.gen` has
+    // advanced past the generation already rooted by a live ancestor frame.
     const gc_roots = vm_force.rootsBegin(self);
     defer vm_force.rootsEnd(self, gc_roots);
-    if (context) |entries| for (entries.items) |held| vm_force.rootKeep(self, held.value);
+    const saved_rooted_gen = if (context) |c| c.rooted_gen else 0;
+    defer if (context) |c| {
+        c.rooted_gen = saved_rooted_gen;
+    };
+    if (context) |c| {
+        if (self.heap.collection.root_active and c.entries.items.len != 0 and c.rooted_gen != c.gen) {
+            for (c.entries.items) |held| vm_force.rootKeep(self, held.value);
+            c.rooted_gen = c.gen;
+        }
+    }
 
     const forced = try vm_force.forceValue(self, value);
     switch (forced.kind()) {
@@ -117,13 +133,13 @@ fn writeJsonStringValue(
     self: *VM,
     writer: *std.Io.Writer,
     value: Value,
-    context: ?*std.ArrayListUnmanaged(heap_mod.AttrEntry),
+    context: ?*JsonContext,
 ) !void {
     const text = try vm_strings.stringBytes(self, value);
     // Nix's toJSON errors on invalid UTF-8 (JSON strings must be valid UTF-8).
     if (!std.unicode.utf8ValidateSlice(text)) return error.TypeError;
-    try std.json.Stringify.encodeJsonString(text, .{}, writer);
-    if (context) |entries| {
+    try shared.writeJsonString(writer, text);
+    if (context) |ctx| {
         // GC: `value` may be a FRESH context string (path/attrs coercion by the
         // caller) reachable only through this Zig local. `appendContextEntry`
         // forces (context merge) and can collect; root `value` so the context
@@ -132,8 +148,11 @@ fn writeJsonStringValue(
         defer vm_force.rootsEnd(self, gc_roots);
         vm_force.rootKeep(self, value);
         const cv_ = try contextEntriesForValue(self, value);
-        for (cv_.names, cv_.values) |entry_name, entry_value| {
-            try appendContextEntry(self, entries, entry_name, entry_value);
+        if (cv_.names.len != 0) {
+            for (cv_.names, cv_.values) |entry_name, entry_value| {
+                try appendContextEntry(self, ctx.entries, entry_name, entry_value);
+            }
+            ctx.gen += 1;
         }
     }
 }
@@ -141,21 +160,16 @@ fn writeJsonStringValue(
 pub fn jsonAttrsStringValue(self: *VM, attrs: Value) !?Value {
     const attrs_id = attrs.asObjectId();
 
-    const to_string_id = try self.intern.intern("__toString");
-    if (self.heap.getAttrValue(attrs_id, to_string_id)) |_| {
+    const to_string_id = try self.intern.wellKnown(.to_string);
+    if (try self.heap.getAttrValueOpt(attrs_id, to_string_id) != null) {
         return try coerceStringContextValue(self, attrs);
-    } else |err| switch (err) {
-        error.MissingAttribute => {},
-        else => return err,
     }
 
-    const out_path_id = try self.intern.intern("outPath");
-    if (self.heap.getAttrValue(attrs_id, out_path_id)) |_| {
+    const out_path_id = try self.intern.wellKnown(.out_path);
+    if (try self.heap.getAttrValueOpt(attrs_id, out_path_id) != null) {
         return try coerceStringContextValue(self, attrs);
-    } else |err| switch (err) {
-        error.MissingAttribute => return null,
-        else => return err,
     }
+    return null;
 }
 
 fn writeJsonList(
@@ -163,7 +177,7 @@ fn writeJsonList(
     writer: *std.Io.Writer,
     id: ObjectId,
     seen: *std.ArrayListUnmanaged(SeenJsonObject),
-    context: ?*std.ArrayListUnmanaged(heap_mod.AttrEntry),
+    context: ?*JsonContext,
 ) !void {
     if (!try shared.enterJsonObject(self, .list, id, seen)) return error.RecursiveThunk;
     defer _ = seen.pop();
@@ -174,12 +188,13 @@ fn writeJsonList(
     defer vm_force.rootsEnd(self, gc_roots);
     vm_force.rootKeep(self, Value.list(id));
 
+    const items = try self.heap.getList(id);
+    vm_force.forceListCoerceAccelerate(self, id, items);
+
     try writer.writeByte('[');
-    const n = try self.heap.getListLen(id);
-    var i: usize = 0;
-    while (i < n) : (i += 1) {
+    for (items, 0..) |item, i| {
         if (i > 0) try writer.writeByte(',');
-        try writeJsonValueInner(self, writer, try self.heap.getListItem(id, i), seen, context);
+        try writeJsonValueInner(self, writer, item, seen, context);
     }
     try writer.writeByte(']');
 }
@@ -189,7 +204,7 @@ fn writeJsonAttrs(
     writer: *std.Io.Writer,
     id: ObjectId,
     seen: *std.ArrayListUnmanaged(SeenJsonObject),
-    context: ?*std.ArrayListUnmanaged(heap_mod.AttrEntry),
+    context: ?*JsonContext,
 ) !void {
     if (!try shared.enterJsonObject(self, .attrs, id, seen)) return error.RecursiveThunk;
     defer _ = seen.pop();
@@ -201,13 +216,18 @@ fn writeJsonAttrs(
     defer vm_force.rootsEnd(self, gc_roots);
     vm_force.rootKeep(self, Value.attrs(id));
 
+    // Start parallel coercion fan-out before sorting keys so idle workers begin
+    // evaluating option/attr subtrees immediately while this thread sorts.
+    const view = try self.heap.materializeAttrs(id);
+    vm_force.forceAttrsCoerceAccelerate(self, id, view.values);
+
     const sorted = try sortedAttrEntries(self, Value.attrs(id));
     defer self.allocator.free(sorted);
 
     try writer.writeByte('{');
     for (sorted, 0..) |entry, i| {
         if (i > 0) try writer.writeByte(',');
-        try std.json.Stringify.encodeJsonString(self.intern.get(entry.name), .{}, writer);
+        try shared.writeJsonString(writer, self.intern.get(entry.name));
         try writer.writeByte(':');
         try writeJsonValueInner(self, writer, entry.value, seen, context);
     }

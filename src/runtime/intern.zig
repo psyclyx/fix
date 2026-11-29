@@ -202,6 +202,75 @@ pub const InternTable = struct {
     /// `intern()` skips the shard mutex — one lock RMW per uncached intern
     /// elided. `get()` was always lock-free. Default off.
     solo: bool = false,
+    /// Lazy-cached InternIds for hot VM/builtin attribute names (`__toString`,
+    /// `outPath`, derivation keys, `name`/`value`). Starts zeroed so empty
+    /// tables and restored images incur no extra interns and stay exact.
+    well_known: WellKnown = .{},
+
+    pub const WellKnownKey = enum {
+        to_string,
+        out_path,
+        drv_path,
+        name,
+        value,
+        type_,
+        derivation,
+        output_name,
+        outputs,
+        drv_attrs,
+        all,
+        args,
+        system,
+        builder,
+        structured_attrs,
+        ignore_nulls,
+        json,
+        output_hash,
+        output_hash_mode,
+        output_hash_algo,
+    };
+
+    const WellKnown = struct {
+        ids: [@typeInfo(WellKnownKey).@"enum".fields.len]std.atomic.Value(InternId) = @splat(.init(0)),
+    };
+
+    inline fn wellKnownText(comptime key: WellKnownKey) []const u8 {
+        return switch (key) {
+            .to_string => "__toString",
+            .out_path => "outPath",
+            .drv_path => "drvPath",
+            .name => "name",
+            .value => "value",
+            .type_ => "type",
+            .derivation => "derivation",
+            .output_name => "outputName",
+            .outputs => "outputs",
+            .drv_attrs => "drvAttrs",
+            .all => "all",
+            .args => "args",
+            .system => "system",
+            .builder => "builder",
+            .structured_attrs => "__structuredAttrs",
+            .ignore_nulls => "__ignoreNulls",
+            .json => "__json",
+            .output_hash => "outputHash",
+            .output_hash_mode => "outputHashMode",
+            .output_hash_algo => "outputHashAlgo",
+        };
+    }
+
+    pub inline fn wellKnown(self: *InternTable, comptime key: WellKnownKey) !InternId {
+        const slot = &self.well_known.ids[@intFromEnum(key)];
+        const cached = slot.load(.monotonic);
+        if (cached != 0) return cached;
+        return self.resolveWellKnown(key);
+    }
+
+    noinline fn resolveWellKnown(self: *InternTable, comptime key: WellKnownKey) !InternId {
+        const id = try self.intern(comptime wellKnownText(key));
+        self.well_known.ids[@intFromEnum(key)].store(id, .monotonic);
+        return id;
+    }
     pub fn init(allocator: std.mem.Allocator) !InternTable {
         var table: InternTable = .{
             .allocator = allocator,

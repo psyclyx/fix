@@ -1241,6 +1241,68 @@ fn runForceThunkTask(f: *WorkerFiber, thunk_id: types.ObjectId) void {
     };
 }
 
+const max_coerce_depth: u8 = 64;
+const max_coerce_fanout_depth: u8 = 4;
+
+fn coerceStep(f: *WorkerFiber, value: Value, depth: u8) void {
+    if (depth >= max_coerce_depth) return;
+    if (f.worker.scheduler.backgroundSuppressed() or f.worker.scheduler.noFanout()) return;
+    var cur = value;
+    if (cur.isThunk()) {
+        const th = f.vm.heap.getThunkAssumeValid(cur.asObjectId());
+        const st = th.future.stateField(.acquire);
+        // Never park on a peer-owned busy thunk: skip straight to unclaimed siblings.
+        if (st == .evaluating or st == .errored) return;
+        cur = vm_force.forceValueSpeculative(&f.vm, cur) catch {
+            f.ctx.clearFailure();
+            f.local_trace.clear();
+            return;
+        };
+        f.ctx.clearFailure();
+        f.local_trace.clear();
+    }
+    coerceWalkValue(f, cur, depth);
+}
+
+fn coerceWalkValue(f: *WorkerFiber, value: Value, depth: u8) void {
+    if (depth >= max_coerce_depth) return;
+    if (f.worker.scheduler.backgroundSuppressed() or f.worker.scheduler.noFanout()) return;
+    switch (value.kind()) {
+        .list => {
+            const roots = vm_force.rootsBegin(&f.vm);
+            defer vm_force.rootsEnd(&f.vm, roots);
+            vm_force.rootKeep(&f.vm, value);
+            const id = value.asObjectId();
+            const items = f.vm.heap.getList(id) catch return;
+            if (depth < max_coerce_fanout_depth) vm_force.fanOutListCoerce(&f.vm, id, items);
+            for (items) |item| {
+                if (f.worker.scheduler.backgroundSuppressed() or f.worker.scheduler.noFanout()) return;
+                coerceStep(f, item, depth + 1);
+            }
+        },
+        .attrs => {
+            const roots = vm_force.rootsBegin(&f.vm);
+            defer vm_force.rootsEnd(&f.vm, roots);
+            vm_force.rootKeep(&f.vm, value);
+            const id = value.asObjectId();
+            const to_string_id = f.vm.intern.wellKnown(.to_string) catch return;
+            if ((f.vm.heap.getAttrValueOpt(id, to_string_id) catch null) != null) return;
+            const out_path_id = f.vm.intern.wellKnown(.out_path) catch return;
+            if (f.vm.heap.getAttrValueOpt(id, out_path_id) catch null) |out_path| {
+                coerceStep(f, out_path, depth + 1);
+                return;
+            }
+            const entries = f.vm.heap.materializeAttrs(id) catch return;
+            if (depth < max_coerce_fanout_depth) vm_force.fanOutAttrsCoerce(&f.vm, id, entries.values);
+            for (entries.values) |entry_val| {
+                if (f.worker.scheduler.backgroundSuppressed() or f.worker.scheduler.noFanout()) return;
+                coerceStep(f, entry_val, depth + 1);
+            }
+        },
+        else => {},
+    }
+}
+
 fn runListRangeTask(f: *WorkerFiber, range: scheduler_mod.ForceListRange) void {
     // Rooting keeps both the list and its non-moving backing range live while
     // element forces reach GC safepoints.
@@ -1250,6 +1312,13 @@ fn runListRangeTask(f: *WorkerFiber, range: scheduler_mod.ForceListRange) void {
     const items = f.vm.heap.getList(range.list_id) catch return;
     const start: usize = range.offset;
     const end = @min(start + @as(usize, range.len), items.len);
+    if (range.coerce) {
+        for (items[start..end]) |item| {
+            if (f.worker.scheduler.backgroundSuppressed() or f.worker.scheduler.noFanout()) break;
+            coerceStep(f, item, 0);
+        }
+        return;
+    }
     for (items[start..end]) |item| {
         if (f.worker.scheduler.backgroundSuppressed() or f.worker.scheduler.noFanout()) break;
         if (item.isThunk()) {
@@ -1267,6 +1336,13 @@ fn runAttrsRangeTask(f: *WorkerFiber, range: scheduler_mod.ForceAttrsRange) void
     const entries = f.vm.heap.materializeAttrs(range.attrs_id) catch return;
     const start: usize = range.offset;
     const end = @min(start + @as(usize, range.len), entries.len());
+    if (range.coerce) {
+        for (entries.values[start..end]) |entry_value| {
+            if (f.worker.scheduler.backgroundSuppressed() or f.worker.scheduler.noFanout()) break;
+            coerceStep(f, entry_value, 0);
+        }
+        return;
+    }
     for (entries.values[start..end]) |entry_value| {
         if (f.worker.scheduler.backgroundSuppressed() or f.worker.scheduler.noFanout()) break;
         if (entry_value.isThunk()) {

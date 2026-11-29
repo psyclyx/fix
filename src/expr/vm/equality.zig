@@ -178,14 +178,14 @@ pub fn derivationAttrsEqual(
     b_id: heap_mod.ObjectId,
     seen: *EqualityPairSet,
 ) !?bool {
-    const type_name = try self.intern.intern("type");
+    const type_name = try self.intern.wellKnown(.type_);
 
     if (!try attrsHaveDerivationType(self, a_id, type_name)) return null;
     if (!try attrsHaveDerivationType(self, b_id, type_name)) return null;
 
-    const out_path_name = try self.intern.intern("outPath");
-    const a_out_path = attrValue(try self.heap.materializeAttrs(a_id), out_path_name) orelse return null;
-    const b_out_path = attrValue(try self.heap.materializeAttrs(b_id), out_path_name) orelse return null;
+    const out_path_name = try self.intern.wellKnown(.out_path);
+    const a_out_path = (try self.heap.getAttrValueOpt(a_id, out_path_name)) orelse return null;
+    const b_out_path = (try self.heap.getAttrValueOpt(b_id, out_path_name)) orelse return null;
 
     return try valuesEqualSeen(self, a_out_path, b_out_path, seen);
 }
@@ -195,7 +195,7 @@ pub fn attrsHaveDerivationType(
     id: heap_mod.ObjectId,
     type_name: InternId,
 ) !bool {
-    const type_value = attrValue(try self.heap.materializeAttrs(id), type_name) orelse return false;
+    const type_value = (try self.heap.getAttrValueOpt(id, type_name)) orelse return false;
     const forced = try force.forceValue(self, type_value);
     if (!isStringComparable(forced)) return false;
     return std.mem.eql(u8, try strings.stringBytes(self, forced), "derivation");

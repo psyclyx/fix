@@ -127,7 +127,7 @@ pub fn coerceAttrsStringContextValue(self: *VM, attrs: Value) !Value {
     const gc_roots = vm_force.rootsBegin(self);
     defer vm_force.rootsEnd(self, gc_roots);
     vm_force.rootKeep(self, attrs); // held across getAttrValue + callValue + coerce
-    const to_string_id = try self.intern.intern("__toString");
+    const to_string_id = try self.intern.wellKnown(.to_string);
     if (self.heap.getAttrValue(attrs.asObjectId(), to_string_id)) |to_string| {
         const result = try vm_closures.callValue(self, try vm_force.forceValue(self, to_string), attrs);
         return coerceStringContextValue(self, result);
@@ -136,7 +136,7 @@ pub fn coerceAttrsStringContextValue(self: *VM, attrs: Value) !Value {
         else => return err,
     }
 
-    const out_path_id = try self.intern.intern("outPath");
+    const out_path_id = try self.intern.wellKnown(.out_path);
     const out_path = self.heap.getAttrValue(attrs.asObjectId(), out_path_id) catch |err| switch (err) {
         error.MissingAttribute => return error.TypeError,
         else => return err,
@@ -515,7 +515,7 @@ pub fn coerceAttrsToStringValue(self: *VM, attrs: Value) !Value {
     const gc_roots = vm_force.rootsBegin(self);
     defer vm_force.rootsEnd(self, gc_roots);
     vm_force.rootKeep(self, attrs); // held across getAttrValue + callValue + coerce
-    const to_string_id = try self.intern.intern("__toString");
+    const to_string_id = try self.intern.wellKnown(.to_string);
     if (self.heap.getAttrValue(attrs.asObjectId(), to_string_id)) |to_string| {
         const result = try vm_closures.callValue(self, try vm_force.forceValue(self, to_string), attrs);
         return coerceToStringValue(self, result);
@@ -524,7 +524,7 @@ pub fn coerceAttrsToStringValue(self: *VM, attrs: Value) !Value {
         else => return err,
     }
 
-    const out_path_id = try self.intern.intern("outPath");
+    const out_path_id = try self.intern.wellKnown(.out_path);
     const out_path = self.heap.getAttrValue(attrs.asObjectId(), out_path_id) catch |err| switch (err) {
         error.MissingAttribute => return error.TypeError,
         else => return err,
@@ -570,15 +570,16 @@ pub fn coerceDerivationListToStringValue(self: *VM, list_id: ObjectId) !Value {
 
     var first = true;
     var trailing_empty_list = false;
-    const list_len = try self.heap.getListLen(list_id);
-    var i: usize = 0;
-    while (i < list_len) : (i += 1) {
-        const item = try self.heap.getListItem(list_id, i);
+    const items = try self.heap.getList(list_id);
+    vm_force.forceListCoerceAccelerate(self, list_id, items);
+    for (items) |item| {
         // GC: the `ctx` accumulator holds merged context values (new attrs) in
         // Zig memory across each later item's forces; re-root them per item.
         const iter_roots = vm_force.rootsBegin(self);
         defer vm_force.rootsEnd(self, iter_roots);
-        for (ctx.items) |e| vm_force.rootKeep(self, e.value);
+        if (self.heap.collection.root_active) {
+            for (ctx.items) |e| vm_force.rootKeep(self, e.value);
+        }
         const forced = try vm_force.forceValue(self, item);
         if (try isEmptyListStringItem(self, forced)) {
             if (!first) trailing_empty_list = true;
@@ -610,7 +611,7 @@ pub fn coerceDerivationAttrsToStringValue(self: *VM, attrs: Value) !Value {
     const gc_roots = vm_force.rootsBegin(self);
     defer vm_force.rootsEnd(self, gc_roots);
     vm_force.rootKeep(self, attrs); // held across getAttrValue + callValue + coerce
-    const to_string_id = try self.intern.intern("__toString");
+    const to_string_id = try self.intern.wellKnown(.to_string);
     if (self.heap.getAttrValue(attrs.asObjectId(), to_string_id)) |to_string| {
         const result = try vm_closures.callValue(self, try vm_force.forceValue(self, to_string), attrs);
         return coerceDerivationStringValue(self, result);
@@ -619,7 +620,7 @@ pub fn coerceDerivationAttrsToStringValue(self: *VM, attrs: Value) !Value {
         else => return err,
     }
 
-    const out_path_id = try self.intern.intern("outPath");
+    const out_path_id = try self.intern.wellKnown(.out_path);
     const out_path = self.heap.getAttrValue(attrs.asObjectId(), out_path_id) catch |err| switch (err) {
         error.MissingAttribute => return error.TypeError,
         else => return err,

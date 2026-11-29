@@ -584,6 +584,82 @@ pub inline fn forceAttrsAccelerate(self: *VM, attrs_id: ObjectId, entries: []con
     fanOutAttrsShallow(self, attrs_id, entries);
 }
 
+const coerce_min_items: usize = 2;
+const coerce_batch_items: u8 = 8;
+
+/// True when a coercion walk (`builtins.toJSON`, `derivationStrict`) can do
+/// real work on `value`: an unresolved thunk, a resolved thunk pointing at a
+/// container/forwarder, or an already-WHNF list/attrset whose children may
+/// still hold thunks. Plain scalars (strings, ints, bools, nulls) are skipped
+/// so scalar lists/attrsets submit zero tasks.
+inline fn coerceWorthy(self: *VM, value: Value) bool {
+    if (value.isList() or value.isAttrs()) return true;
+    if (!value.isThunk()) return false;
+    if (self.incremental != null) return true;
+    const th = self.heap.getThunkAssumeValid(value.asObjectId());
+    const st = th.future.stateField(.acquire);
+    if (st == .unresolved) return true;
+    if (st == .resolved) {
+        const r = th.payload.result;
+        return r.isList() or r.isAttrs() or r.isThunk();
+    }
+    return false;
+}
+
+pub fn fanOutListCoerce(self: *VM, list_id: ObjectId, items: []const Value) void {
+    if (items.len < coerce_min_items) return;
+    const batch_cap: usize = @min(@as(usize, 255), @max(@as(usize, coerce_batch_items), items.len / 512));
+    var offset: u32 = 0;
+    while (offset < items.len) {
+        const remaining = items.len - offset;
+        const this_len: u8 = @intCast(@min(batch_cap, remaining));
+        const batch = items[offset..][0..this_len];
+        const live = for (batch) |item| {
+            if (coerceWorthy(self, item)) break true;
+        } else false;
+        if (!live) {
+            offset += this_len;
+            continue;
+        }
+        if (!self.workers.submitUrgentListCoerce(list_id, offset, this_len, self.workerId())) break;
+        offset += this_len;
+    }
+}
+
+pub fn fanOutAttrsCoerce(self: *VM, attrs_id: ObjectId, entries: []const Value) void {
+    if (entries.len < coerce_min_items) return;
+    const batch_cap: usize = @min(@as(usize, 255), @max(@as(usize, coerce_batch_items), entries.len / 512));
+    var offset: u32 = 0;
+    while (offset < entries.len) {
+        const remaining = entries.len - offset;
+        const this_len: u8 = @intCast(@min(batch_cap, remaining));
+        const batch = entries[offset..][0..this_len];
+        const live = for (batch) |entry_value| {
+            if (coerceWorthy(self, entry_value)) break true;
+        } else false;
+        if (!live) {
+            offset += this_len;
+            continue;
+        }
+        if (!self.workers.submitUrgentAttrsCoerce(attrs_id, offset, this_len, self.workerId())) break;
+        offset += this_len;
+    }
+}
+
+/// Deep coercion-shaped fan-out for `builtins.toJSON` and `derivationStrict`:
+/// helpers force each element and recurse into nested lists and plain
+/// attrsets (coercing derivation attrsets via `outPath` only, never walking
+/// `all`/`out` cycles).
+pub inline fn forceListCoerceAccelerate(self: *VM, list_id: ObjectId, items: []const Value) void {
+    if (self.solo) return;
+    fanOutListCoerce(self, list_id, items);
+}
+
+pub inline fn forceAttrsCoerceAccelerate(self: *VM, attrs_id: ObjectId, entries: []const Value) void {
+    if (self.solo) return;
+    fanOutAttrsCoerce(self, attrs_id, entries);
+}
+
 pub fn enterDeep(self: *VM, kind: SeenDeepKind, id: ObjectId, seen: *SeenDeepSet) !bool {
     const key = (@as(u64, @intFromEnum(kind)) << 32) | @as(u64, id);
     return !(try seen.getOrPut(self.allocator, key)).found_existing;

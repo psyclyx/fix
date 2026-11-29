@@ -28,6 +28,79 @@ pub fn jsonFloatText(buf: []u8, v: f64) []const u8 {
     return grisu2.format(buf, v);
 }
 
+// SIMD scan for JSON string escaping (0x00..0x1F, '"', '\\'). Matches
+// std.json.Stringify.encodeJsonString(., .{}) byte-for-byte while bulk-copying
+// escape-free spans instead of switching byte-by-byte.
+const json_vec_len: comptime_int = std.simd.suggestVectorLength(u8) orelse 0;
+const JsonVec = @Vector(json_vec_len, u8);
+const JsonMask = std.meta.Int(.unsigned, if (json_vec_len == 0) 1 else json_vec_len);
+
+inline fn nextJsonEscape(text: []const u8, start: usize) usize {
+    var i = start;
+    if (comptime json_vec_len > 0) {
+        while (i + json_vec_len <= text.len) {
+            const v: JsonVec = text[i..][0..json_vec_len].*;
+            var m: JsonMask = @bitCast(v < @as(JsonVec, @splat(0x20)));
+            m |= @bitCast(v == @as(JsonVec, @splat('"')));
+            m |= @bitCast(v == @as(JsonVec, @splat('\\')));
+            if (m != 0) return i + @ctz(m);
+            i += json_vec_len;
+        }
+    }
+    while (i < text.len) : (i += 1) {
+        const c = text[i];
+        if (c < 0x20 or c == '"' or c == '\\') return i;
+    }
+    return text.len;
+}
+
+inline fn jsonEscapeSeq(c: u8, hex_buf: *[6]u8) []const u8 {
+    return switch (c) {
+        '"' => "\\\"",
+        '\\' => "\\\\",
+        0x08 => "\\b",
+        0x0c => "\\f",
+        '\n' => "\\n",
+        '\r' => "\\r",
+        '\t' => "\\t",
+        else => blk: {
+            const hex = "0123456789abcdef";
+            hex_buf.* = .{ '\\', 'u', '0', '0', hex[c >> 4], hex[c & 0x0f] };
+            break :blk hex_buf[0..];
+        },
+    };
+}
+
+pub fn writeJsonString(writer: *std.Io.Writer, text: []const u8) !void {
+    try writer.writeByte('"');
+    var start: usize = 0;
+    var hex_buf: [6]u8 = undefined;
+    var i = nextJsonEscape(text, 0);
+    while (i < text.len) : (i = nextJsonEscape(text, i)) {
+        if (i > start) try writer.writeAll(text[start..i]);
+        try writer.writeAll(jsonEscapeSeq(text[i], &hex_buf));
+        start = i + 1;
+        i += 1;
+    }
+    if (start < text.len) try writer.writeAll(text[start..]);
+    try writer.writeByte('"');
+}
+
+pub fn appendJsonString(allocator: std.mem.Allocator, out: *std.ArrayListUnmanaged(u8), text: []const u8) !void {
+    try out.append(allocator, '"');
+    var start: usize = 0;
+    var hex_buf: [6]u8 = undefined;
+    var i = nextJsonEscape(text, 0);
+    while (i < text.len) : (i = nextJsonEscape(text, i)) {
+        if (i > start) try out.appendSlice(allocator, text[start..i]);
+        try out.appendSlice(allocator, jsonEscapeSeq(text[i], &hex_buf));
+        start = i + 1;
+        i += 1;
+    }
+    if (start < text.len) try out.appendSlice(allocator, text[start..]);
+    try out.append(allocator, '"');
+}
+
 /// Cycle-guard for the recursive JSON writers (`toJSON`, structured
 /// derivation env). A stack of (kind, id) pairs; `enterJsonObject` refuses a
 /// re-entry into an object already on the stack so a self-referential

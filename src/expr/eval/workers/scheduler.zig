@@ -170,12 +170,18 @@ pub const ForceListRange = struct {
     list_id: types.ObjectId,
     offset: u32,
     len: u8,
+    /// When true, helpers recursively walk forced elements as JSON /
+    /// derivation coercion does (descending into lists and plain attrsets,
+    /// forcing only `outPath` on derivations, stopping at `__toString`).
+    coerce: bool = false,
 };
 
 pub const ForceAttrsRange = struct {
     attrs_id: types.ObjectId,
     offset: u32,
     len: u8,
+    /// Coercion-mode deep walk (see `ForceListRange.coerce`).
+    coerce: bool = false,
 };
 
 /// Lock-free Chase-Lev work-stealing deque, specialized to `Task`.

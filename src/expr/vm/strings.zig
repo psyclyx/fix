@@ -264,7 +264,7 @@ pub fn attrsStringLikeValue(self: *VM, attrs: Value) !Value {
     const gc_roots = force.rootsBegin(self);
     defer force.rootsEnd(self, gc_roots);
     force.rootKeep(self, attrs); // held across getAttrValue + callValue + recurse
-    const to_string_id = try self.intern.intern("__toString");
+    const to_string_id = try self.intern.wellKnown(.to_string);
     if (self.heap.getAttrValue(attrs.asObjectId(), to_string_id)) |to_string| {
         return stringLikeValue(self, try closures.callValue(self, try force.forceValue(self, to_string), attrs));
     } else |err| switch (err) {
@@ -272,7 +272,7 @@ pub fn attrsStringLikeValue(self: *VM, attrs: Value) !Value {
         else => return err,
     }
 
-    const out_path_id = try self.intern.intern("outPath");
+    const out_path_id = try self.intern.wellKnown(.out_path);
     const out_path = self.heap.getAttrValue(attrs.asObjectId(), out_path_id) catch |err| switch (err) {
         error.MissingAttribute => return trace.coercionError(self, attrs),
         else => return err,
@@ -567,7 +567,7 @@ pub fn coerceLanguageStringValueOpt(self: *VM, value: Value, allow_int: bool) !V
             break :blk try makeUniqueString(self, s);
         } else trace.coercionError(self, forced),
         .attrs => blk: {
-            const to_string_id = try self.intern.intern("__toString");
+            const to_string_id = try self.intern.wellKnown(.to_string);
             if (self.heap.getAttrValue(forced.asObjectId(), to_string_id)) |to_string| {
                 break :blk try coerceLanguageStringValueOpt(self, try closures.callValue(self, try force.forceValue(self, to_string), forced), allow_int);
             } else |err| switch (err) {
@@ -575,7 +575,7 @@ pub fn coerceLanguageStringValueOpt(self: *VM, value: Value, allow_int: bool) !V
                 else => return err,
             }
 
-            const out_path_id = try self.intern.intern("outPath");
+            const out_path_id = try self.intern.wellKnown(.out_path);
             const out_path = self.heap.getAttrValue(forced.asObjectId(), out_path_id) catch |err| switch (err) {
                 error.MissingAttribute => return trace.coercionError(self, forced),
                 else => return err,
