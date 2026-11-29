@@ -74,6 +74,11 @@ pub fn demandPathArg(self: *VM, arg: Value) ![]const u8 {
     try purity.enforceReadPath(self, path);
 
     if (!isStorePath(path, self.realization.store_dir)) return path;
+    const root = storePathRoot(path, self.realization.store_dir);
+    // Only probe the filesystem when this store path could actually be an
+    // unrealized pending fetch, recipe, or IFD derivation output; ordinary
+    // already-present store paths skip the uncached `faccessat2` syscall.
+    if (!value.isContextString() and !self.realization.hasDeferredProducer(path, root)) return path;
     // Deliberately uncached: recording a pre-build false in FileCache would
     // make pathExists contradict the successful realization below.
     if (try self.files.existsUncached(path)) return path;
@@ -93,7 +98,6 @@ pub fn demandPathArg(self: *VM, arg: Value) ![]const u8 {
 
     // Recipes are keyed by the store root, so a subpath materializes its
     // root; deferred hashed fetches were handled above from the full path.
-    const root = storePathRoot(path, self.realization.store_dir);
     if (root.len != path.len and self.realization.hasRecipe(root)) {
         try self.realization.ensureClosure(root);
         return path;

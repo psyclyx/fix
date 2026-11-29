@@ -160,6 +160,7 @@ pub const FileCache = struct {
         exists_known: bool = false,
         exists: bool = false,
         kind: ?FileKind = null,
+        is_dir_following: ?bool = null,
         contents: ?ImmutableBytes = null,
         dir_entries: ?DirListing = null,
     };
@@ -201,6 +202,7 @@ pub const FileCache = struct {
             entry.exists_known = false;
             entry.exists = false;
             entry.kind = null;
+            entry.is_dir_following = null;
             if (entry.contents) |contents| self.retire(.{ .contents = contents });
             entry.contents = null;
             if (entry.dir_entries) |entries| self.retire(.{ .listing = entries });
@@ -252,10 +254,11 @@ pub const FileCache = struct {
         // lstat-based existence (matching Nix): the final path component exists
         // even if it is a broken symlink, and a trailing `/`/`/.` on a
         // non-directory does not exist.
-        _ = std.Io.Dir.cwd().statFile(io, entry.path, .{ .follow_symlinks = false }) catch |err| switch (err) {
+        const stat = std.Io.Dir.cwd().statFile(io, entry.path, .{ .follow_symlinks = false }) catch |err| switch (err) {
             error.FileNotFound, error.NotDir => {
                 entry.exists_known = true;
                 entry.exists = false;
+                entry.is_dir_following = false;
                 return false;
             },
             else => return err,
@@ -263,6 +266,9 @@ pub const FileCache = struct {
 
         entry.exists_known = true;
         entry.exists = true;
+        const kind = fileKindFromStd(stat.kind);
+        entry.kind = kind;
+        if (kind != .symlink) entry.is_dir_following = kind == .directory;
         return true;
     }
 
@@ -276,10 +282,25 @@ pub const FileCache = struct {
     }
 
     fn isDirectoryFollowingImpl(self: *FileCache, path: []const u8) !bool {
-        const io = self.io orelse return error.FileIoUnavailable;
         const entry = try self.entryFor(path);
-        const stat = std.Io.Dir.cwd().statFile(io, entry.path, .{ .follow_symlinks = true }) catch return false;
-        return stat.kind == .directory;
+        entry.mu.lock();
+        defer entry.mu.unlock();
+        if (entry.is_dir_following) |is_dir| return is_dir;
+        if (entry.kind) |kind| {
+            if (kind != .symlink) {
+                const is_dir = kind == .directory;
+                entry.is_dir_following = is_dir;
+                return is_dir;
+            }
+        }
+        const io = self.io orelse return error.FileIoUnavailable;
+        const stat = std.Io.Dir.cwd().statFile(io, entry.path, .{ .follow_symlinks = true }) catch {
+            entry.is_dir_following = false;
+            return false;
+        };
+        const is_dir = stat.kind == .directory;
+        entry.is_dir_following = is_dir;
+        return is_dir;
     }
 
     /// Trap: deliberately UNcached existence probe. Used by import-from-
@@ -323,6 +344,7 @@ pub const FileCache = struct {
 
         entry.exists_known = true;
         entry.exists = true;
+        entry.is_dir_following = false;
         entry.contents = handle;
         // Do NOT stamp `kind`: reading follows symlinks, but `kind` is the
         // lstat kind (a symlink-to-regular must still serialize as a symlink
@@ -352,6 +374,7 @@ pub const FileCache = struct {
         entry.dir_entries = null;
         entry.exists_known = true;
         entry.exists = true;
+        entry.is_dir_following = false;
         // See readFile: writes follow a final symlink; `kind` stays lstat-only.
         entry.mu.unlock();
 
@@ -385,6 +408,7 @@ pub const FileCache = struct {
 
         entry.exists_known = true;
         entry.exists = true;
+        entry.is_dir_following = false;
         entry.contents = handle;
         // See readFile: `kind` stays lstat-only.
         return handle.retain();
@@ -405,6 +429,7 @@ pub const FileCache = struct {
         entry.exists_known = true;
         entry.exists = true;
         entry.kind = .regular;
+        entry.is_dir_following = false;
     }
 
     pub fn fileType(self: *FileCache, path: []const u8) !FileKind {
@@ -424,6 +449,7 @@ pub const FileCache = struct {
             error.FileNotFound => {
                 entry.exists_known = true;
                 entry.exists = false;
+                entry.is_dir_following = false;
                 return err;
             },
             else => return err,
@@ -432,6 +458,7 @@ pub const FileCache = struct {
         entry.exists_known = true;
         entry.exists = true;
         entry.kind = kind;
+        if (kind != .symlink) entry.is_dir_following = kind == .directory;
         return kind;
     }
 
@@ -524,6 +551,7 @@ pub const FileCache = struct {
 
         entry.exists_known = true;
         entry.exists = true;
+        entry.is_dir_following = true;
         // See readFile: openDir follows symlinks; `kind` stays lstat-only.
         entry.dir_entries = .{ .entries = owned_entries, .name_slab = name_slab };
         return owned_entries;

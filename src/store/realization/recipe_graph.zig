@@ -139,6 +139,9 @@ pub const Graph = struct {
     claims: std.StringHashMapUnmanaged(*Claim) = .empty,
     realized_outputs: std.StringHashMapUnmanaged(void) = .empty,
     pending_fetches: std.StringHashMapUnmanaged(PendingFetch) = .empty,
+    /// Latches true once any deferred recipe or pending fetch has been recorded,
+    /// allowing `hasDeferredProducer` to skip acquiring `mu` on read-only evals.
+    has_deferred: std.atomic.Value(bool) = .init(false),
     mu: sync.BlockingMutex = .{},
     test_root_claim_hook: if (builtin.is_test) ?RootClaimHook else void = if (builtin.is_test) null else {},
     test_producer_payload_pointers: if (builtin.is_test) std.StringHashMapUnmanaged(std.ArrayListUnmanaged(usize)) else void = if (builtin.is_test) .empty else {},
@@ -190,6 +193,17 @@ pub const Graph = struct {
         const hash_copy = try self.allocator.dupe(u8, hash_hex);
         errdefer self.allocator.free(hash_copy);
         try self.pending_fetches.put(self.allocator, key, .{ .url = url_copy, .name = name_copy, .recursive = recursive, .hash_hex = hash_copy });
+        self.has_deferred.store(true, .release);
+    }
+
+    pub fn hasDeferredProducer(self: *Graph, path: []const u8, root: []const u8) bool {
+        if (!self.has_deferred.load(.acquire)) return false;
+        self.mu.lock();
+        defer self.mu.unlock();
+        if (self.pending_fetches.contains(root)) return true;
+        if (self.recipes.contains(path)) return true;
+        if (root.len != path.len and self.recipes.contains(root)) return true;
+        return false;
     }
 
     pub fn peekPendingFetch(self: *Graph, store_path: []const u8) !?PendingFetch {
@@ -223,6 +237,7 @@ pub const Graph = struct {
         const key = try self.allocator.dupe(u8, store_path);
         errdefer self.allocator.free(key);
         try self.recipes.put(self.allocator, key, recipe);
+        self.has_deferred.store(true, .release);
     }
 
     pub fn recordOwnedNar(self: *Graph, store_path: []const u8, nar_bytes: []u8) !void {
@@ -240,6 +255,7 @@ pub const Graph = struct {
         const key = try self.allocator.dupe(u8, store_path);
         errdefer self.allocator.free(key);
         try self.recipes.put(self.allocator, key, recipe);
+        self.has_deferred.store(true, .release);
     }
 
     pub fn recordFlat(self: *Graph, store_path: []const u8, handle: FileCache.ImmutableBytes, report_progress: bool) !void {
@@ -258,6 +274,7 @@ pub const Graph = struct {
         const key = try self.allocator.dupe(u8, store_path);
         errdefer self.allocator.free(key);
         try self.recipes.put(self.allocator, key, recipe);
+        self.has_deferred.store(true, .release);
     }
 
     pub fn releaseRecipePayloads(self: *Graph) void {

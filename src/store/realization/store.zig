@@ -779,6 +779,13 @@ pub const RealizationStore = struct {
         return self.graph.recipes.contains(store_path);
     }
 
+    /// True iff `path` or its store `root` has a pending fetch or deferred
+    /// recipe recorded in this store. Lets `demandPathArg` skip uncached
+    /// filesystem probes for ordinary already-present store paths.
+    pub fn hasDeferredProducer(self: *RealizationStore, path: []const u8, root: []const u8) bool {
+        return self.graph.hasDeferredProducer(path, root);
+    }
+
     pub fn releaseRecipePayloads(self: *RealizationStore) void {
         self.graph.releaseRecipePayloads();
     }

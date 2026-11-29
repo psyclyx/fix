@@ -45,24 +45,58 @@ pub const Drv = struct {
             }
         }
 
-        // Resolve the hash-modulo input set ONCE per build. Both
-        // `hashModulo` calls below (masked for output paths, unmasked for
-        // the dependency hash) need the same actual-inputs set; it's a
-        // pure function of `input_drvs` and the resolver, while building it
-        // performs resolver lookups, hash copies, and a merge. Fixed-output
-        // derivations never read it.
-        const actual_inputs: ?[]DrvInput = if (self.isFixedOutput())
-            null
-        else
-            try self.hashModuloInputs(allocator, resolver);
-        defer if (actual_inputs) |inp| freeHashModuloInputs(allocator, inp);
+        if (self.isFixedOutput()) {
+            const output_hash_modulo = try self.hashModuloWithInputs(allocator, null, true);
+            defer output_hash_modulo.deinit(allocator);
+            for (self.outputs) |output| {
+                for (self.env) |*env| {
+                    if (std.mem.eql(u8, env.name, output.name)) {
+                        env.value = output.path;
+                        break;
+                    }
+                }
+            }
+            const text = try self.toATerm(payload_allocator, false, null);
+            errdefer payload_allocator.free(text);
+            const refs = try self.textReferences(allocator);
+            errdefer allocator.free(refs);
+            const drv_name = try paths.drvPathName(allocator, self.name);
+            defer allocator.free(drv_name);
+            const drv_path = try paths.textPath(allocator, resolver.store_dir, drv_name, text, refs);
+            errdefer allocator.free(drv_path);
+            const dependency_hash_modulo = try self.hashModuloWithInputs(allocator, null, false);
+            errdefer dependency_hash_modulo.deinit(allocator);
+            return .{
+                .drv_path = drv_path,
+                .hash_modulo = dependency_hash_modulo,
+                .drv_aterm = text,
+                .drv_text_references = refs,
+            };
+        }
 
-        const output_hash_modulo = try self.hashModuloWithInputs(allocator, actual_inputs, true);
-        defer output_hash_modulo.deinit(allocator);
+        // Resolve the hash-modulo input set ONCE per input-addressed build and
+        // prepare the shared escaped ATerm body ONCE across all three passes
+        // (masked hash-modulo, final `.drv`, unmasked dependency hash-modulo).
+        const actual_inputs = try self.hashModuloInputs(allocator, resolver);
+        defer freeHashModuloInputs(allocator, actual_inputs);
+
+        const prepared = try aterm.Prepared.init(.{
+            .outputs = self.outputs,
+            .input_drvs = self.input_drvs,
+            .input_srcs = self.input_srcs,
+            .system = self.system,
+            .builder = self.builder,
+            .args = self.args,
+            .env = self.env,
+        }, actual_inputs, allocator);
+        defer prepared.deinit();
+
+        const masked_hash = try prepared.hashMaskedHex(allocator, self.outputs);
+        defer allocator.free(masked_hash);
 
         for (self.outputs) |*output| {
             if (output.path.len == 0) {
-                output.path = try paths.inputAddressedOutputPath(allocator, resolver.store_dir, self.name, output.name, output_hash_modulo.drv);
+                output.path = try paths.inputAddressedOutputPath(allocator, resolver.store_dir, self.name, output.name, masked_hash);
             }
         }
         for (self.outputs) |output| {
@@ -74,20 +108,22 @@ pub const Drv = struct {
             }
         }
 
-        const text = try self.toATerm(payload_allocator, false, null);
-        errdefer payload_allocator.free(text);
+        const final = try prepared.buildFinal(allocator, payload_allocator, self.outputs);
+        errdefer payload_allocator.free(final.text);
         const refs = try self.textReferences(allocator);
         errdefer allocator.free(refs);
         const drv_name = try paths.drvPathName(allocator, self.name);
         defer allocator.free(drv_name);
-        const drv_path = try paths.textPath(allocator, resolver.store_dir, drv_name, text, refs);
+        const drv_path = try paths.textPath(allocator, resolver.store_dir, drv_name, final.text, refs);
         errdefer allocator.free(drv_path);
-        const dependency_hash_modulo = try self.hashModuloWithInputs(allocator, actual_inputs, false);
+        const dependency_hash_modulo: HashModulo = .{
+            .drv = try prepared.hashUnmaskedHex(allocator, self.outputs, final.text[final.tail_offset..]),
+        };
         errdefer dependency_hash_modulo.deinit(allocator);
         return .{
             .drv_path = drv_path,
             .hash_modulo = dependency_hash_modulo,
-            .drv_aterm = text,
+            .drv_aterm = final.text,
             .drv_text_references = refs,
         };
     }
