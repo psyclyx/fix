@@ -3003,39 +3003,47 @@ pub const ObjectHeap = struct {
     /// `merge_attrs` chain overlay-first without flattening and materializes
     /// only the requested key on a lazy `mapped_attrs` view.
     pub fn getAttrValueOpt(self: *ObjectHeap, id: ObjectId, name: InternId) anyerror!?Value {
-        const obj = self.get(id);
-        return switch (obj.tag()) {
-            .attrs => binarySearchAttr(self.attrsViewOf(obj.attrs.attrRange()), name),
-            .merge_attrs => {
-                const m = &obj.merge_attrs;
-                const flat = m.loadFlattened(.acquire);
-                if (flat != no_flattened_attrs) {
-                    return binarySearchAttr(self.attrsViewOf(self.get(flat).attrs.attrRange()), name);
-                }
-                if (try self.getAttrValueOpt(m.overlay, name)) |v| return v;
-                return self.getAttrValueOpt(m.base, name);
-            },
-            .mapped_attrs => {
-                const m = &obj.mapped_attrs;
-                const flat = m.loadFlattened(.acquire);
-                if (flat != no_flattened_attrs) {
-                    return binarySearchAttr(self.attrsViewOf(self.get(flat).attrs.attrRange()), name);
-                }
-                // Lock-free read-only fast path for persisted sparse slots:
-                // hits on reloaded incremental keys allocate nothing and dirty
-                // zero CoW image pages.
-                switch (m.loadSlotsState(.acquire)) {
-                    .persisted => |range| if (binarySearchAttr(self.attrsViewOf(range), name)) |v| return v,
-                    .live => |slots| if (slots.persisted.len != 0) {
-                        if (binarySearchAttr(self.attrsViewOf(slots.persisted), name)) |v| return v;
-                    },
-                    .empty => {},
-                }
-                const base_val = (try self.getAttrValueOpt(m.base, name)) orelse return null;
-                return try self.getOrCreateMappedSlot(id, name, base_val);
-            },
-            else => error.InvalidObjectType,
-        };
+        var cur = id;
+        while (true) {
+            const obj = self.get(cur);
+            switch (obj.tag()) {
+                .attrs => return binarySearchAttr(self.attrsViewOf(obj.attrs.attrRange()), name),
+                .merge_attrs => {
+                    const m = &obj.merge_attrs;
+                    const flat = m.loadFlattened(.acquire);
+                    if (flat != no_flattened_attrs) {
+                        return binarySearchAttr(self.attrsViewOf(self.get(flat).attrs.attrRange()), name);
+                    }
+                    const ov_obj = self.get(m.overlay);
+                    if (ov_obj.tag() == .attrs) {
+                        if (binarySearchAttr(self.attrsViewOf(ov_obj.attrs.attrRange()), name)) |v| return v;
+                    } else if (try self.getAttrValueOpt(m.overlay, name)) |v| {
+                        return v;
+                    }
+                    cur = m.base;
+                },
+                .mapped_attrs => {
+                    const m = &obj.mapped_attrs;
+                    const flat = m.loadFlattened(.acquire);
+                    if (flat != no_flattened_attrs) {
+                        return binarySearchAttr(self.attrsViewOf(self.get(flat).attrs.attrRange()), name);
+                    }
+                    // Lock-free read-only fast path for persisted sparse slots:
+                    // hits on reloaded incremental keys allocate nothing and dirty
+                    // zero CoW image pages.
+                    switch (m.loadSlotsState(.acquire)) {
+                        .persisted => |range| if (binarySearchAttr(self.attrsViewOf(range), name)) |v| return v,
+                        .live => |slots| if (slots.persisted.len != 0) {
+                            if (binarySearchAttr(self.attrsViewOf(slots.persisted), name)) |v| return v;
+                        },
+                        .empty => {},
+                    }
+                    const base_val = (try self.getAttrValueOpt(m.base, name)) orelse return null;
+                    return try self.getOrCreateMappedSlot(cur, name, base_val);
+                },
+                else => return error.InvalidObjectType,
+            }
+        }
     }
 
     /// The position entries an `AttrPositions` names — an immutable borrowed
@@ -3072,18 +3080,33 @@ pub const ObjectHeap = struct {
     }
 
     pub fn attrContains(self: *const ObjectHeap, id: ObjectId, name: InternId) bool {
-        const obj = self.get(id);
-        return switch (obj.tag()) {
-            .attrs => binarySearchAttrIndex(self.attrs.sliceSecond(obj.attrs.attrRange()), name) != null,
-            .merge_attrs => self.attrContains(obj.merge_attrs.overlay, name) or self.attrContains(obj.merge_attrs.base, name),
-            .mapped_attrs => blk: {
-                const flat = obj.mapped_attrs.loadFlattened(.acquire);
-                if (flat != no_flattened_attrs)
-                    break :blk binarySearchAttrIndex(self.attrs.sliceSecond(self.get(flat).attrs.attrRange()), name) != null;
-                break :blk self.attrContains(obj.mapped_attrs.base, name);
-            },
-            else => false,
-        };
+        var cur = id;
+        while (true) {
+            const obj = self.get(cur);
+            switch (obj.tag()) {
+                .attrs => return binarySearchAttrIndex(self.attrs.sliceSecond(obj.attrs.attrRange()), name) != null,
+                .merge_attrs => {
+                    const m = &obj.merge_attrs;
+                    const flat = m.loadFlattened(.acquire);
+                    if (flat != no_flattened_attrs)
+                        return binarySearchAttrIndex(self.attrs.sliceSecond(self.get(flat).attrs.attrRange()), name) != null;
+                    const ov_obj = self.get(m.overlay);
+                    if (ov_obj.tag() == .attrs) {
+                        if (binarySearchAttrIndex(self.attrs.sliceSecond(ov_obj.attrs.attrRange()), name) != null) return true;
+                    } else if (self.attrContains(m.overlay, name)) {
+                        return true;
+                    }
+                    cur = m.base;
+                },
+                .mapped_attrs => {
+                    const flat = obj.mapped_attrs.loadFlattened(.acquire);
+                    if (flat != no_flattened_attrs)
+                        return binarySearchAttrIndex(self.attrs.sliceSecond(self.get(flat).attrs.attrRange()), name) != null;
+                    cur = obj.mapped_attrs.base;
+                },
+                else => return false,
+            }
+        }
     }
 
     pub fn isMappedAttrs(self: *const ObjectHeap, id: ObjectId) bool {
@@ -4452,11 +4475,10 @@ inline fn gcAssertNotPoisonName(name: InternId) void {
 }
 
 fn binarySearchAttrIndex(names: []const InternId, name: InternId) ?usize {
-    // Most compulsory lookups are into tiny attrsets. Spell out the same
-    // binary-search decision tree for up to four entries so those searches
-    // avoid loop bookkeeping and midpoint arithmetic. The name plane packs
-    // 16 names per cache line (vs 4 interleaved entries), so the general
-    // loop below touches a quarter of the lines it used to.
+    // Branchless lower-bound binary search (Khuong & Morin, JEA 2017):
+    // deterministic iteration count `ceil(log2(len))` with a single `cmp`+`cmov`
+    // per step eliminates data-dependent branch mispredictions on sorted
+    // `InternId` name planes (16 keys per cache line).
     switch (names.len) {
         0 => return null,
         1 => {
@@ -4467,55 +4489,26 @@ fn binarySearchAttrIndex(names: []const InternId, name: InternId) ?usize {
         2 => {
             const n1 = names[1];
             gcAssertNotPoisonName(n1);
-            if (n1 == name) return 1;
-            if (name > n1) return null;
-            const n0 = names[0];
-            gcAssertNotPoisonName(n0);
-            return if (n0 == name) 0 else null;
-        },
-        3 => {
-            const n1 = names[1];
-            gcAssertNotPoisonName(n1);
-            if (n1 == name) return 1;
-            const index: usize = if (name < n1) 0 else 2;
-            const candidate = names[index];
+            const idx: usize = @intFromBool(n1 <= name);
+            const candidate = names[idx];
             gcAssertNotPoisonName(candidate);
-            return if (candidate == name) index else null;
-        },
-        4 => {
-            const n2 = names[2];
-            gcAssertNotPoisonName(n2);
-            if (n2 == name) return 2;
-            if (name > n2) {
-                const n3 = names[3];
-                gcAssertNotPoisonName(n3);
-                return if (n3 == name) 3 else null;
-            }
-            const n1 = names[1];
-            gcAssertNotPoisonName(n1);
-            if (n1 == name) return 1;
-            if (name > n1) return null;
-            const n0 = names[0];
-            gcAssertNotPoisonName(n0);
-            return if (n0 == name) 0 else null;
+            return if (candidate == name) idx else null;
         },
         else => {},
     }
 
-    var lo: usize = 0;
-    var hi: usize = names.len;
-    while (lo < hi) {
-        const mid = lo + (hi - lo) / 2;
-        const entry_name = names[mid];
+    var base: usize = 0;
+    var len: usize = names.len;
+    while (len > 1) {
+        const half = len >> 1;
+        const entry_name = names[base + half];
         gcAssertNotPoisonName(entry_name);
-        if (entry_name == name) return mid;
-        if (entry_name < name) {
-            lo = mid + 1;
-        } else {
-            hi = mid;
-        }
+        base = if (entry_name <= name) base + half else base;
+        len -= half;
     }
-    return null;
+    const found = names[base];
+    gcAssertNotPoisonName(found);
+    return if (found == name) base else null;
 }
 
 fn attrPosEntryLessThan(_: void, lhs: AttrPosEntry, rhs: AttrPosEntry) bool {
@@ -4540,23 +4533,16 @@ fn attrEntriesContainName(entries: []const AttrEntry, name: InternId) bool {
     return false;
 }
 
-test "binary attr search covers unrolled tiny sets" {
-    const entries = [_]AttrEntry{
-        .{ .name = 2, .value = Value.int(2) },
-        .{ .name = 4, .value = Value.int(4) },
-        .{ .name = 6, .value = Value.int(6) },
-        .{ .name = 8, .value = Value.int(8) },
-        .{ .name = 10, .value = Value.int(10) },
-    };
-    const missing = [_]InternId{ 1, 3, 5, 7, 9, 11 };
-
-    var names_buf: [entries.len]InternId = undefined;
-    for (entries, 0..) |e, i| names_buf[i] = e.name;
-    for (0..entries.len + 1) |len| {
-        for (names_buf[0..len], 0..) |entry_name, index|
-            try std.testing.expectEqual(index, binarySearchAttrIndex(names_buf[0..len], entry_name).?);
-        for (missing) |name|
-            try std.testing.expectEqual(@as(?usize, null), binarySearchAttrIndex(names_buf[0..len], name));
+test "binary attr search covers unrolled tiny sets and larger ranges" {
+    var names_buf: [65]InternId = undefined;
+    for (&names_buf, 0..) |*slot, i| slot.* = @intCast((i + 1) * 2);
+    for (0..names_buf.len + 1) |len| {
+        const slice = names_buf[0..len];
+        for (slice, 0..) |entry_name, index| {
+            try std.testing.expectEqual(index, binarySearchAttrIndex(slice, entry_name).?);
+            try std.testing.expectEqual(@as(?usize, null), binarySearchAttrIndex(slice, entry_name - 1));
+        }
+        try std.testing.expectEqual(@as(?usize, null), binarySearchAttrIndex(slice, @intCast(len * 2 + 1)));
     }
 }
 

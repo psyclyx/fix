@@ -156,8 +156,13 @@ const StringAdapter = struct {
         return self.precomputed_hash;
     }
     pub fn eql(self: StringAdapter, key: []const u8, id: InternId) bool {
-        const stored = self.table.get(id);
-        return stored.len == key.len and std.mem.eql(u8, stored, key);
+        // Every id in a shard map is valid and non-zero; check `entry.len`
+        // before touching the byte segment table so length mismatches never
+        // dereference `data`.
+        const entry = self.table.entries.get(id).*;
+        if (entry.len != key.len) return false;
+        const stored = self.table.data.slice(.{ .segment = entry.segment, .offset = entry.offset, .len = entry.len });
+        return std.mem.eql(u8, stored, key);
     }
 };
 
@@ -519,63 +524,64 @@ pub const InternTable = struct {
 
     pub fn intern(self: *InternTable, s: []const u8) !InternId {
         const h = hashString(s);
+        const cacheable = s.len <= cache_max_len;
 
         // Thread-local direct-mapped cache. Short identifiers get
         // re-interned repeatedly from many call sites (attr names,
         // builtin args, paths); a per-thread cache short-circuits the
-        // shard lock + HashMap probe + segment lookup. Inline copy of
-        // the bytes keeps the comparison branch-local (one cache line
-        // per slot) instead of paying a `data.slice` indirection.
-        if (threadCacheLookup(self.token, h, s)) |id| return id;
+        // shard lock + HashMap probe + segment lookup. Check length inline
+        // before the `noinline` TLS call so long strings skip it outright.
+        if (cacheable) {
+            if (threadCacheLookup(self.token, h, s)) |id| return id;
+        }
         if (self.baseLookup(h, s)) |id| {
-            threadCacheStore(self.token, h, s, id);
+            if (cacheable) threadCacheStore(self.token, h, s, id);
             return id;
         }
 
         const shard = &self.shards[shardIndex(h)];
+        const id = blk: {
+            if (!self.solo) shard.mu.lock();
+            defer if (!self.solo) shard.mu.unlock();
 
-        if (!self.solo) shard.mu.lock();
-        defer if (!self.solo) shard.mu.unlock();
+            const ctx = IdContext{ .table = self };
+            const adapter = StringAdapter{ .table = self, .precomputed_hash = h };
+            const gop = try shard.lookup.getOrPutContextAdapted(self.allocator, s, adapter, ctx);
+            if (gop.found_existing) break :blk gop.key_ptr.*;
+            // The shard lock keeps this vacant slot private until its key is
+            // initialized. If either backing-store allocation fails, remove it so
+            // no uninitialized id remains reachable on a later lookup.
+            errdefer shard.lookup.removeByPtr(gop.key_ptr);
 
-        const ctx = IdContext{ .table = self };
-        const adapter = StringAdapter{ .table = self, .precomputed_hash = h };
-        const gop = try shard.lookup.getOrPutContextAdapted(self.allocator, s, adapter, ctx);
-        if (gop.found_existing) {
-            threadCacheStore(self.token, h, s, gop.key_ptr.*);
-            return gop.key_ptr.*;
-        }
-        // The shard lock keeps this vacant slot private until its key is
-        // initialized. If either backing-store allocation fails, remove it so
-        // no uninitialized id remains reachable on a later lookup.
-        errdefer shard.lookup.removeByPtr(gop.key_ptr);
+            // The two stores commit independently: bytes come from a per-thread
+            // TLAB (the store's write_mu is touched once per 8 KB chunk, not per
+            // string), the entry append takes the entry store's own brief spin.
+            // No cross-store adjacency is needed — if the entry append fails
+            // (OOM path) the reserved bytes simply stay consumed. The old design
+            // serialized EVERY miss from all 64 shards through one global
+            // blocking mutex to make rollback exact; that mutex was the intern
+            // convoy (63% of string-heavy w=8 CPU parked on it).
+            const t = tlabs(self.token);
+            const data_range = try self.data.reserveLocal(self.allocator, t.data, @intCast(s.len));
+            const entry: Entry = .{
+                .segment = data_range.segment,
+                .offset = data_range.offset,
+                .len = data_range.len,
+            };
+            const pending = .{
+                .id = try self.entries.appendLocal(self.allocator, t.entry, entry),
+                .data_range = data_range,
+            };
 
-        // The two stores commit independently: bytes come from a per-thread
-        // TLAB (the store's write_mu is touched once per 8 KB chunk, not per
-        // string), the entry append takes the entry store's own brief spin.
-        // No cross-store adjacency is needed — if the entry append fails
-        // (OOM path) the reserved bytes simply stay consumed. The old design
-        // serialized EVERY miss from all 64 shards through one global
-        // blocking mutex to make rollback exact; that mutex was the intern
-        // convoy (63% of string-heavy w=8 CPU parked on it).
-        const t = tlabs(self.token);
-        const data_range = try self.data.reserveLocal(self.allocator, t.data, @intCast(s.len));
-        const entry: Entry = .{
-            .segment = data_range.segment,
-            .offset = data_range.offset,
-            .len = data_range.len,
+            // Copying and map publication cannot fail. The commit mutex need not
+            // cover the copy: no reader can discover the new id until the lookup
+            // entry is installed below.
+            @memcpy(self.data.sliceMut(pending.data_range), s);
+            gop.key_ptr.* = pending.id;
+            break :blk pending.id;
         };
-        const pending = .{
-            .id = try self.entries.appendLocal(self.allocator, t.entry, entry),
-            .data_range = data_range,
-        };
-
-        // Copying and map publication cannot fail. The commit mutex need not
-        // cover the copy: no reader can discover the new id until the lookup
-        // entry is installed below.
-        @memcpy(self.data.sliceMut(pending.data_range), s);
-        gop.key_ptr.* = pending.id;
-        threadCacheStore(self.token, h, s, pending.id);
-        return pending.id;
+        if (cacheable) threadCacheStore(self.token, h, s, id);
+        return id;
     }
 
     /// Look up `s` WITHOUT inserting: the id if `s` is already interned,
@@ -585,18 +591,23 @@ pub const InternTable = struct {
     /// permanent entry behind, unlike `intern`.
     pub fn probe(self: *InternTable, s: []const u8) ?InternId {
         const h = hashString(s);
-        if (threadCacheLookup(self.token, h, s)) |id| return id;
+        const cacheable = s.len <= cache_max_len;
+        if (cacheable) {
+            if (threadCacheLookup(self.token, h, s)) |id| return id;
+        }
         if (self.baseLookup(h, s)) |id| {
-            threadCacheStore(self.token, h, s, id);
+            if (cacheable) threadCacheStore(self.token, h, s, id);
             return id;
         }
         const shard = &self.shards[shardIndex(h)];
-        if (!self.solo) shard.mu.lock();
-        defer if (!self.solo) shard.mu.unlock();
-        if (shard.lookup.count() == 0) return null;
-        const adapter = StringAdapter{ .table = self, .precomputed_hash = h };
-        const id = shard.lookup.getKeyAdapted(s, adapter) orelse return null;
-        threadCacheStore(self.token, h, s, id);
+        const id = blk: {
+            if (!self.solo) shard.mu.lock();
+            defer if (!self.solo) shard.mu.unlock();
+            if (shard.lookup.count() == 0) return null;
+            const adapter = StringAdapter{ .table = self, .precomputed_hash = h };
+            break :blk shard.lookup.getKeyAdapted(s, adapter) orelse return null;
+        };
+        if (cacheable) threadCacheStore(self.token, h, s, id);
         return id;
     }
 
