@@ -44,7 +44,8 @@ pub fn report(
     // SoA attr planes: 12 B/slot (8 B value + 4 B name), NOT sizeOf(AttrEntry).
     const attr_b = @as(u64, heap_counts.attrs) * heap_mod.attr_slot_bytes;
     const apos_b = @as(u64, heap_counts.attr_positions) * @sizeOf(heap_mod.AttrPosEntry);
-    const stores_b = obj_b + val_b + attr_b + apos_b;
+    const shape_stats = heap.shapes.stats();
+    const stores_b = obj_b + val_b + attr_b + apos_b + shape_stats.bytes;
 
     const is = intern.stats();
     const intern_b = @as(u64, is.entries) * 12 + is.data_bytes; // Entry = 3×u32
@@ -69,6 +70,7 @@ pub fn report(
     p("  value store:    {d:>8.1} MB  ({d} vals)\n", .{ mb(val_b), heap_counts.values });
     p("  attr store:     {d:>8.1} MB  ({d} attrs)\n", .{ mb(attr_b), heap_counts.attrs });
     p("  attr-pos store: {d:>8.1} MB\n", .{mb(apos_b)});
+    p("  shape table:    {d:>8.1} MB  ({d} shapes, {d} names, {d} merge plans)\n", .{ mb(shape_stats.bytes), shape_stats.shapes, shape_stats.names, shape_stats.merge_plans });
     p("  -- stores total:{d:>8.1} MB\n", .{mb(stores_b)});
     const object_reuse = heap.objectReuseStats();
     p("  object reuse (hit / miss / fresh refills): {d} / {d} / {d}\n", .{

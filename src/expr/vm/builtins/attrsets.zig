@@ -11,6 +11,7 @@ const heap_mod = @import("runtime").heap;
 const shared = @import("shared.zig");
 const strings = @import("strings.zig");
 const vm_force = @import("../force.zig");
+const vm_access = @import("../access.zig");
 const vm_closures = @import("../closures.zig");
 const vm_trace = @import("../trace.zig");
 const vm_strings = @import("../strings.zig");
@@ -63,10 +64,7 @@ pub fn builtinCatAttrs(self: *VM, name_arg: Value, list_arg: Value) !Value {
         const attrs = try vm_force.forceValue(self, item);
         if (!attrs.isAttrs()) return error.TypeError;
         const name_id = maybe_name_id orelse continue;
-        const value = self.heap.getAttrValue(attrs.asObjectId(), name_id) catch |err| switch (err) {
-            error.MissingAttribute => continue,
-            else => return err,
-        };
+        const value = (try vm_access.lookupAttrOpt(self, attrs.asObjectId(), name_id)) orelse continue;
         try values.append(self.allocator, value);
     }
 
@@ -171,6 +169,14 @@ pub fn builtinAttrNames(self: *VM, arg: Value) !Value {
     // lazy `mapped_attrs` layers returns the exact sorted names without
     // allocating a single mapped thunk.
     const domain_id = self.heap.unwrapMappedDomain(value.asObjectId());
+    if (self.heap.flatAttrsShapeId(domain_id)) |shape_id| {
+        const lex = try self.heap.shapes.getOrBuildLexOrder(self.heap.allocator, self.intern, shape_id);
+        const shape_names = self.heap.shapes.namesOf(shape_id);
+        const values = try self.allocator.alloc(Value, lex.len);
+        defer self.allocator.free(values);
+        for (lex, values) |idx, *slot| slot.* = Value.string(shape_names[idx]);
+        return Value.list(try self.heap.addList(values));
+    }
     const view = try self.heap.materializeAttrs(domain_id);
     const NameOnly = struct { name: InternId };
     const names = try self.allocator.alloc(NameOnly, view.len());
@@ -185,14 +191,29 @@ pub fn builtinAttrNames(self: *VM, arg: Value) !Value {
 }
 
 pub fn builtinAttrValues(self: *VM, arg: Value) !Value {
-    const entries = try sortedAttrEntries(self, arg);
+    const value = try vm_force.forceValue(self, arg);
+    if (!value.isAttrs()) return error.TypeError;
+
+    const attrs_id = value.asObjectId();
+    const view = try self.heap.materializeAttrs(attrs_id);
+    if (self.heap.flatAttrsShapeId(attrs_id)) |shape_id| {
+        const lex = try self.heap.shapes.getOrBuildLexOrder(self.heap.allocator, self.intern, shape_id);
+        const values = try self.allocator.alloc(Value, lex.len);
+        defer self.allocator.free(values);
+        for (lex, values) |idx, *slot| slot.* = view.values[idx];
+        return Value.list(try self.heap.addList(values));
+    }
+
+    const entries = try self.allocator.alloc(heap_mod.AttrEntry, view.len());
     defer self.allocator.free(entries);
+    for (entries, view.names, view.values) |*e, n, v| e.* = .{ .name = n, .value = v };
+    try self.intern.sortByNameLex(self.allocator, heap_mod.AttrEntry, entries);
 
     const values = try self.allocator.alloc(Value, entries.len);
     defer self.allocator.free(values);
 
-    for (entries, values) |entry, *value| {
-        value.* = entry.value;
+    for (entries, values) |entry, *slot| {
+        slot.* = entry.value;
     }
     return Value.list(try self.heap.addList(values));
 }
@@ -201,9 +222,15 @@ pub fn sortedAttrEntries(self: *VM, arg: Value) ![]heap_mod.AttrEntry {
     const value = try vm_force.forceValue(self, arg);
     if (!value.isAttrs()) return error.TypeError;
 
-    const view = try self.heap.materializeAttrs(value.asObjectId());
+    const attrs_id = value.asObjectId();
+    const view = try self.heap.materializeAttrs(attrs_id);
     const sorted = try self.allocator.alloc(heap_mod.AttrEntry, view.len());
     errdefer self.allocator.free(sorted);
+    if (self.heap.flatAttrsShapeId(attrs_id)) |shape_id| {
+        const lex = try self.heap.shapes.getOrBuildLexOrder(self.heap.allocator, self.intern, shape_id);
+        for (lex, sorted) |idx, *e| e.* = .{ .name = view.names[idx], .value = view.values[idx] };
+        return sorted;
+    }
     for (sorted, view.names, view.values) |*e, n, v| e.* = .{ .name = n, .value = v };
     try self.intern.sortByNameLex(self.allocator, heap_mod.AttrEntry, sorted);
     return sorted;
@@ -217,6 +244,10 @@ pub fn builtinHasAttr(self: *VM, name_arg: Value, attrs_arg: Value) !Value {
         error.MissingAttribute => return Value.boolVal(false),
         else => return err,
     };
+    const obj = self.heap.get(attrs.asObjectId());
+    if (obj.tag() == .shaped_attrs) {
+        return Value.boolVal((try vm_access.lookupAttrOpt(self, attrs.asObjectId(), name_id)) != null);
+    }
     return Value.boolVal(self.heap.attrContains(attrs.asObjectId(), name_id));
 }
 
@@ -224,7 +255,8 @@ pub fn builtinGetAttr(self: *VM, name_arg: Value, attrs_arg: Value) !Value {
     const name = try vm_force.forceValue(self, name_arg);
     const attrs = try vm_force.forceValue(self, attrs_arg);
     if (!attrs.isAttrs()) return error.TypeError;
-    return vm_force.forceValue(self, try self.heap.getAttrValue(attrs.asObjectId(), try vm_strings.selectNameId(self, name)));
+    const raw = (try vm_access.lookupAttrOpt(self, attrs.asObjectId(), try vm_strings.selectNameId(self, name))) orelse return error.MissingAttribute;
+    return vm_force.forceValue(self, raw);
 }
 
 pub fn builtinMapAttrs(self: *VM, fn_arg: Value, attrs_arg: Value) !Value {
@@ -258,6 +290,17 @@ pub fn builtinMapAttrs(self: *VM, fn_arg: Value, attrs_arg: Value) !Value {
         prof_census.ctxInc(&prof_math.shapes.created_mapattrs, 1);
         prof_census.ctxInc(&prof_math.shapes.entries_mapattrs, attr_entries.len());
     }
+    const speculatable = !fn_arg.isThunk() and shared.isSpeculatableUserFunc(self, fn_arg);
+    if (self.heap.flatAttrsShapeId(attrs_id)) |shape_id| {
+        const out_vals = try self.allocator.alloc(Value, attr_entries.len());
+        defer self.allocator.free(out_vals);
+        for (attr_entries.names, attr_entries.values, out_vals) |entry_name, entry_value, *mapped| {
+            const tid = try self.heap.addApply2ThunkKeyed(fn_arg, Value.string(entry_name), entry_value, entry_name);
+            if (speculatable) _ = self.workers.submitSpeculativeThunk(tid, self.workerId());
+            mapped.* = Value.thunk(tid);
+        }
+        return Value.attrs(try self.heap.addShapedAttrs(shape_id, out_vals, .none));
+    }
     const out = try self.allocator.alloc(heap_mod.AttrEntry, attr_entries.len());
     defer self.allocator.free(out);
 
@@ -266,7 +309,6 @@ pub fn builtinMapAttrs(self: *VM, fn_arg: Value, attrs_arg: Value) !Value {
     // `BuiltinClosure` object. When `fn_arg` is still a thunk, `evalThunkTarget`
     // forces it on the forcing fiber (preserving `rec` blackhole safety), and we
     // skip speculative submission until it is known callable.
-    const speculatable = !fn_arg.isThunk() and shared.isSpeculatableUserFunc(self, fn_arg);
     for (attr_entries.names, attr_entries.values, out) |entry_name, entry_value, *mapped| {
         const tid = try self.heap.addApply2ThunkKeyed(fn_arg, Value.string(entry_name), entry_value, entry_name);
         if (speculatable) _ = self.workers.submitSpeculativeThunk(tid, self.workerId());
@@ -453,8 +495,8 @@ pub fn builtinIntersectAttrs(self: *VM, left_arg: Value, right_arg: Value) !Valu
     // and the other is a lazy layered/mapped set (e.g. `pkgs`), probe only the
     // small side's keys without flattening the large side or allocating thunks
     // for unreferenced keys.
-    if (left_obj.tag() == .attrs and left_obj.attrs.range_len <= 256 and right_obj.tag() != .attrs) {
-        const left_view = self.heap.attrsViewOf(left_obj.attrs.attrRange());
+    if (heap_mod.ObjectHeap.isFlatAttrs(left_obj) and heap_mod.ObjectHeap.flatAttrsLen(left_obj) <= 256 and !heap_mod.ObjectHeap.isFlatAttrs(right_obj)) {
+        const left_view = self.heap.flatAttrsView(left_obj);
         var entries = try std.ArrayListUnmanaged(heap_mod.AttrEntry).initCapacity(self.allocator, left_view.len());
         defer entries.deinit(self.allocator);
         if (comptime prof.enabled) {
@@ -467,10 +509,14 @@ pub fn builtinIntersectAttrs(self: *VM, left_arg: Value, right_arg: Value) !Valu
                 entries.appendAssumeCapacity(.{ .name = ln, .value = rv });
             }
         }
-        return finishIntersectAttrs(self, right_id, entries.items);
+        const inherited: ?types.ShapeId = if (left_obj.tag() == .shaped_attrs and entries.items.len == left_view.len())
+            left_obj.shaped_attrs.shape_id
+        else
+            null;
+        return finishIntersectAttrs(self, right_id, entries.items, inherited);
     }
-    if (right_obj.tag() == .attrs and right_obj.attrs.range_len <= 256 and left_obj.tag() != .attrs) {
-        const right_view = self.heap.attrsViewOf(right_obj.attrs.attrRange());
+    if (heap_mod.ObjectHeap.isFlatAttrs(right_obj) and heap_mod.ObjectHeap.flatAttrsLen(right_obj) <= 256 and !heap_mod.ObjectHeap.isFlatAttrs(left_obj)) {
+        const right_view = self.heap.flatAttrsView(right_obj);
         var entries = try std.ArrayListUnmanaged(heap_mod.AttrEntry).initCapacity(self.allocator, right_view.len());
         defer entries.deinit(self.allocator);
         if (comptime prof.enabled) {
@@ -482,7 +528,11 @@ pub fn builtinIntersectAttrs(self: *VM, left_arg: Value, right_arg: Value) !Valu
                 entries.appendAssumeCapacity(.{ .name = rn, .value = rv });
             }
         }
-        return finishIntersectAttrs(self, right_id, entries.items);
+        const inherited: ?types.ShapeId = if (right_obj.tag() == .shaped_attrs and entries.items.len == right_view.len())
+            right_obj.shaped_attrs.shape_id
+        else
+            null;
+        return finishIntersectAttrs(self, right_id, entries.items, inherited);
     }
 
     const left_entries = try self.heap.materializeAttrs(left_id);
@@ -527,13 +577,31 @@ pub fn builtinIntersectAttrs(self: *VM, left_arg: Value, right_arg: Value) !Valu
         }
     }
 
-    return finishIntersectAttrs(self, right_id, entries.items);
+    const inherited: ?types.ShapeId = if (entries.items.len == left_entries.len())
+        self.heap.flatAttrsShapeId(left_id)
+    else if (entries.items.len == right_entries.len())
+        self.heap.flatAttrsShapeId(right_id)
+    else
+        null;
+    return finishIntersectAttrs(self, right_id, entries.items, inherited);
 }
 
-fn finishIntersectAttrs(self: *VM, right_id: ObjectId, entries: []const heap_mod.AttrEntry) !Value {
+fn finishIntersectAttrs(self: *VM, right_id: ObjectId, entries: []const heap_mod.AttrEntry, inherited_shape: ?types.ShapeId) !Value {
     // Entries are sorted by name and duplicate-free by construction.
     // The emitted entries are the RIGHT ones, so their positions come from right.
     if (!self.heap.attrHasPositions(right_id)) {
+        if (inherited_shape) |shape_id| {
+            if (entries.len > 0) {
+                var stack_vals: [64]Value = undefined;
+                const vals = if (entries.len <= stack_vals.len)
+                    stack_vals[0..entries.len]
+                else
+                    try self.allocator.alloc(Value, entries.len);
+                defer if (entries.len > stack_vals.len) self.allocator.free(vals);
+                for (entries, vals) |e, *slot| slot.* = e.value;
+                return Value.attrs(try self.heap.addShapedAttrs(shape_id, vals, .none));
+            }
+        }
         return Value.attrs(try self.heap.addAttrsSorted(entries));
     }
     var positions: std.ArrayListUnmanaged(heap_mod.AttrPosEntry) = .empty;

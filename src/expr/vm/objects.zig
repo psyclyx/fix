@@ -6,6 +6,7 @@ const vm_mod = @import("context.zig");
 const types = @import("runtime").types;
 const Value = @import("runtime").value.Value;
 const heap_mod = @import("runtime").heap;
+const shapes_mod = @import("runtime").shapes;
 
 const force = @import("force.zig");
 const stack = @import("stack.zig");
@@ -40,12 +41,36 @@ pub fn buildAttrs(self: *VM, count: u16) !void {
     try stack.push(self, Value.attrs(id));
 }
 
+inline fn lookupOrBuildMergePlan(self: *VM, left_shape: types.ShapeId, right_shape: types.ShapeId) !?u32 {
+    if (self.heap.shapes.lookupMergePlanFast(left_shape, right_shape)) |plan_id| return plan_id;
+    return self.heap.shapes.getOrBuildMergePlan(self.heap.allocator, left_shape, right_shape);
+}
+
 /// `attrs_new_named*`: entries are compile-time sorted by interned name and
-/// duplicate-free — skip the construction sort. Names come from the chunk
-/// side table, values are the top `count` stack slots.
-pub fn buildAttrsNamedSorted(self: *VM, names: []const u32, count: u16, positions: heap_mod.AttrPositions) !void {
+/// duplicate-free — skip the construction sort and look up the canonical shape
+/// via the shared lock-free write-once site cache (zero per-worker L2 cost).
+pub fn buildAttrsNamedSorted(
+    self: *VM,
+    chunk_id: types.ChunkId,
+    ip: u32,
+    names: []const u32,
+    count: u16,
+    positions: heap_mod.AttrPositions,
+) !void {
     const start = self.sp - count;
-    const id = try self.heap.addAttrsFromValuesSorted(names, self.stack[start..self.sp], positions);
+    const values = self.stack[start..self.sp];
+    const id = if (count == 0)
+        try self.heap.addAttrsFromValuesSorted(names, values, positions)
+    else blk: {
+        const shape_id: types.ShapeId = if (self.heap.shapes.lookupSite(chunk_id, ip)) |hit|
+            hit.shape_id
+        else shape_blk: {
+            const sid = try self.heap.shapes.intern(self.heap.allocator, names);
+            try self.heap.shapes.insertSite(self.heap.allocator, chunk_id, ip, sid, .identity, 0);
+            break :shape_blk sid;
+        };
+        break :blk try self.heap.addShapedAttrs(shape_id, values, positions);
+    };
     if (comptime prof.enabled) {
         prof_census.ctxInc(&prof_math.shapes.created_static_named, 1);
         prof_census.ctxInc(&prof_math.shapes.entries_static_named, count);
@@ -57,16 +82,93 @@ pub fn buildAttrsNamedSorted(self: *VM, names: []const u32, count: u16, position
 /// Unsorted twin of `buildAttrsNamedSorted`, dispatched by the
 /// `attrs_new_named`/`attrs_new_named_pos` ops the persistent chunk cache
 /// rewrites `_srt` sites to when intern-id remapping breaks their baked
-/// name order (see `bytecode/chunk/cache.zig`).
-pub fn buildAttrsNamed(self: *VM, names: []const u32, count: u16, positions: heap_mod.AttrPositions) !void {
+/// name order (see `bytecode/chunk/cache.zig`). Computes and caches the
+/// canonical shape + scatter permutation once per process so warm chunk-cache
+/// runs keep full shape sharing and never re-sort or re-hash repeated sites.
+pub fn buildAttrsNamed(
+    self: *VM,
+    chunk_id: types.ChunkId,
+    ip: u32,
+    names: []const u32,
+    count: u16,
+    positions: heap_mod.AttrPositions,
+) !void {
     const start = self.sp - count;
-    const id = try self.heap.addAttrsFromValues(names, self.stack[start..self.sp], positions);
+    const values = self.stack[start..self.sp];
+    const id = if (count == 0)
+        try self.heap.addAttrsFromValues(names, values, positions)
+    else if (self.heap.shapes.lookupSite(chunk_id, ip)) |hit| switch (hit.kind) {
+        .identity => try self.heap.addShapedAttrs(hit.shape_id, values, positions),
+        .inline_perm => try self.heap.addShapedAttrsInlinePerm(hit.shape_id, values, hit.payload, positions),
+        .external_perm => try self.heap.addShapedAttrsPermuted(hit.shape_id, values, self.heap.shapes.sitePermSlice(hit.payload), positions),
+    } else try buildAttrsNamedCold(self, chunk_id, ip, names, values, positions);
     if (comptime prof.enabled) {
         prof_census.ctxInc(&prof_math.shapes.created_static_named, 1);
         prof_census.ctxInc(&prof_math.shapes.entries_static_named, count);
     }
     self.sp = start;
     try stack.push(self, Value.attrs(id));
+}
+
+noinline fn buildAttrsNamedCold(
+    self: *VM,
+    chunk_id: types.ChunkId,
+    ip: u32,
+    names: []const u32,
+    values: []const Value,
+    positions: heap_mod.AttrPositions,
+) !types.ObjectId {
+    const n = names.len;
+    var stack_perm: [64]u16 = undefined;
+    var stack_names: [64]u32 = undefined;
+    const perm = if (n <= stack_perm.len) stack_perm[0..n] else try self.allocator.alloc(u16, n);
+    defer if (n > stack_perm.len) self.allocator.free(perm);
+    const sorted_names = if (n <= stack_names.len) stack_names[0..n] else try self.allocator.alloc(u32, n);
+    defer if (n > stack_names.len) self.allocator.free(sorted_names);
+
+    for (perm, 0..) |*p, i| p.* = @intCast(i);
+    if (n <= 24) {
+        var a: usize = 1;
+        while (a < n) : (a += 1) {
+            const key_idx = perm[a];
+            const key_name = names[key_idx];
+            var b: usize = a;
+            while (b > 0 and names[perm[b - 1]] > key_name) : (b -= 1) {
+                perm[b] = perm[b - 1];
+            }
+            perm[b] = key_idx;
+        }
+    } else {
+        std.mem.sortUnstable(u16, perm, names, struct {
+            fn lt(ctx: []const u32, a: u16, b: u16) bool {
+                return ctx[a] < ctx[b];
+            }
+        }.lt);
+    }
+
+    var is_identity = true;
+    for (perm, 0..) |src_idx, k| {
+        if (src_idx != k) is_identity = false;
+        sorted_names[k] = names[src_idx];
+        if (k > 0 and sorted_names[k - 1] == sorted_names[k]) {
+            return self.heap.addAttrsFromValues(names, values, positions);
+        }
+    }
+
+    const sid = try self.heap.shapes.intern(self.heap.allocator, sorted_names);
+    if (is_identity) {
+        try self.heap.shapes.insertSite(self.heap.allocator, chunk_id, ip, sid, .identity, 0);
+        return self.heap.addShapedAttrs(sid, values, positions);
+    }
+    if (n <= 8) {
+        const packed_perm = shapes_mod.packInlinePerm(perm);
+        try self.heap.shapes.insertSite(self.heap.allocator, chunk_id, ip, sid, .inline_perm, packed_perm);
+        return self.heap.addShapedAttrsInlinePerm(sid, values, packed_perm, positions);
+    }
+
+    const perm_idx = try self.heap.shapes.addSitePerm(self.heap.allocator, perm);
+    try self.heap.shapes.insertSite(self.heap.allocator, chunk_id, ip, sid, .external_perm, perm_idx);
+    return self.heap.addShapedAttrsPermuted(sid, values, perm, positions);
 }
 
 pub fn buildAttrsSorted(self: *VM, count: u16, positions: []const heap_mod.AttrPosEntry) !void {
@@ -97,8 +199,8 @@ pub fn mergeAttrs(self: *VM, left: Value, right: Value) !Value {
         prof_census.ctxInc(&prof_census.merge_ops.merge_calls, 1);
         const l = self.heap.get(left_id);
         const r = self.heap.get(right_id);
-        const l_empty = l.tag() == .attrs and l.attrs.range_len == 0;
-        const r_empty = r.tag() == .attrs and r.attrs.range_len == 0;
+        const l_empty = heap_mod.ObjectHeap.isFlatAttrs(l) and heap_mod.ObjectHeap.flatAttrsLen(l) == 0;
+        const r_empty = heap_mod.ObjectHeap.isFlatAttrs(r) and heap_mod.ObjectHeap.flatAttrsLen(r) == 0;
         if (left_id == right_id) {
             prof_census.ctxInc(&prof_census.merge_ops.merge_same_id, 1);
             if (!l_empty) prof_census.ctxInc(&prof_census.merge_ops.merge_same_id_nonempty, 1);
@@ -108,6 +210,19 @@ pub fn mergeAttrs(self: *VM, left: Value, right: Value) !Value {
     }
     // Idempotence: `A // A == A` (same entries, values, and positions).
     if (left_id == right_id) return left;
+    // Fast path: two small shaped attrsets use the per-worker L1 MergePlan cache
+    // directly with zero locks, zero `names` copy, and zero key comparisons.
+    const l_obj = self.heap.get(left_id);
+    const r_obj = self.heap.get(right_id);
+    if (l_obj.tag() == .shaped_attrs and r_obj.tag() == .shaped_attrs and
+        l_obj.shaped_attrs.range_len > 0 and r_obj.shaped_attrs.range_len > 0 and
+        l_obj.shaped_attrs.range_len < heap_mod.merge_layer_min_size and
+        r_obj.shaped_attrs.range_len < heap_mod.merge_layer_min_size)
+    {
+        if (try lookupOrBuildMergePlan(self, l_obj.shaped_attrs.shape_id, r_obj.shaped_attrs.shape_id)) |plan_id| {
+            return Value.attrs(try self.heap.addMergedShapedAttrs(left_id, right_id, plan_id));
+        }
+    }
     return Value.attrs(try self.heap.mergeAttrsLayered(left_id, right_id));
 }
 
@@ -121,15 +236,15 @@ pub fn mergeAttrsStrict(self: *VM, left: Value, right: Value) !Value {
         if (left_id == right_id) prof_census.ctxInc(&prof_census.merge_ops.strict_same_id, 1);
         const l = self.heap.get(left_id);
         const r = self.heap.get(right_id);
-        const l_empty = l.tag() == .attrs and l.attrs.range_len == 0;
-        const r_empty = r.tag() == .attrs and r.attrs.range_len == 0;
+        const l_empty = heap_mod.ObjectHeap.isFlatAttrs(l) and heap_mod.ObjectHeap.flatAttrsLen(l) == 0;
+        const r_empty = heap_mod.ObjectHeap.isFlatAttrs(r) and heap_mod.ObjectHeap.flatAttrsLen(r) == 0;
         if (l_empty) {
             prof_census.ctxInc(&prof_census.merge_ops.strict_empty_left, 1);
-            if (!r_empty and r.tag() == .attrs) prof_census.ctxInc(&prof_census.merge_ops.strict_empty_entries_skipped, r.attrs.range_len);
+            if (!r_empty and heap_mod.ObjectHeap.isFlatAttrs(r)) prof_census.ctxInc(&prof_census.merge_ops.strict_empty_entries_skipped, heap_mod.ObjectHeap.flatAttrsLen(r));
         }
         if (r_empty) {
             prof_census.ctxInc(&prof_census.merge_ops.strict_empty_right, 1);
-            if (!l_empty and l.tag() == .attrs) prof_census.ctxInc(&prof_census.merge_ops.strict_empty_entries_skipped, l.attrs.range_len);
+            if (!l_empty and heap_mod.ObjectHeap.isFlatAttrs(l)) prof_census.ctxInc(&prof_census.merge_ops.strict_empty_entries_skipped, heap_mod.ObjectHeap.flatAttrsLen(l));
         }
     }
     return Value.attrs(try mergeAttrLiteralObjects(self, left_id, right_id));
@@ -137,13 +252,74 @@ pub fn mergeAttrsStrict(self: *VM, left: Value, right: Value) !Value {
 
 pub fn mergeAttrLiteralObjects(self: *VM, left_id: types.ObjectId, right_id: types.ObjectId) anyerror!types.ObjectId {
     // Monoid empty identity: `{} //_strict R == R` and `L //_strict {} == L`.
-    // An empty attrset is always a plain `.attrs` with `range_len == 0` and no
-    // positions, so returning the other side directly preserves entries and
-    // `unsafeGetAttrPos` without materializing, reserving, or copying.
     const left_obj = self.heap.get(left_id);
-    if (left_obj.tag() == .attrs and left_obj.attrs.range_len == 0) return right_id;
+    if (heap_mod.ObjectHeap.isFlatAttrs(left_obj) and heap_mod.ObjectHeap.flatAttrsLen(left_obj) == 0) return right_id;
     const right_obj = self.heap.get(right_id);
-    if (right_obj.tag() == .attrs and right_obj.attrs.range_len == 0) return left_id;
+    if (heap_mod.ObjectHeap.isFlatAttrs(right_obj) and heap_mod.ObjectHeap.flatAttrsLen(right_obj) == 0) return left_id;
+
+    // Cached MergePlan fast path for two shaped attrsets: zero `names` copy,
+    // zero key comparisons, and when `!plan.has_collisions`, zero forces/roots!
+    if (left_obj.tag() == .shaped_attrs and right_obj.tag() == .shaped_attrs and
+        @as(u32, left_obj.shaped_attrs.range_len) + @as(u32, right_obj.shaped_attrs.range_len) <= shapes_mod.max_merge_plan_len)
+    {
+        if (try lookupOrBuildMergePlan(self, left_obj.shaped_attrs.shape_id, right_obj.shaped_attrs.shape_id)) |plan_id| {
+            const plan = self.heap.shapes.mergePlan(plan_id);
+            const steps = self.heap.shapes.mergeSteps(plan);
+            if (comptime prof.enabled) {
+                prof_census.ctxInc(&prof_math.shapes.created_strict_merge, 1);
+                prof_census.ctxInc(&prof_math.shapes.entries_strict_merge, left_obj.shaped_attrs.range_len + right_obj.shaped_attrs.range_len);
+                if (self.workerId() == 0) prof_math.recordMergeShapePair(
+                    self.heap.shapes.namesOf(left_obj.shaped_attrs.shape_id),
+                    self.heap.shapes.namesOf(right_obj.shaped_attrs.shape_id),
+                );
+            }
+            if (!plan.has_collisions) {
+                const reserved = try self.heap.reserveValuesForMerge(plan.out_len);
+                errdefer self.heap.abortMergedValues(reserved);
+                const dst = self.heap.valuesMutSlice(reserved);
+                const left_vals = self.heap.valueSlice(left_obj.shaped_attrs.valueRange());
+                const right_vals = self.heap.valueSlice(right_obj.shaped_attrs.valueRange());
+                for (steps, dst) |step, *slot| {
+                    slot.* = if (step.src == .left) left_vals[step.left_idx] else right_vals[step.right_idx];
+                }
+                if (comptime prof.enabled) {
+                    prof_census.ctxInc(&prof_census.merge_ops.strict_key_passthrough, plan.out_len);
+                }
+                const positions = try self.heap.mergeAttrPositionsStrict(left_id, right_id);
+                return self.heap.publishMergedShapedAttrsWithPositions(reserved, plan.out_shape, positions);
+            }
+
+            const gc_roots = force.rootsBegin(self);
+            defer force.rootsEnd(self, gc_roots);
+            force.rootKeep(self, Value.attrs(left_id));
+            force.rootKeep(self, Value.attrs(right_id));
+
+            const reserved = try self.heap.reserveValuesForMerge(plan.out_len);
+            errdefer self.heap.abortMergedValues(reserved);
+            const dst = self.heap.valuesMutSlice(reserved);
+            const left_vals = self.heap.valueSlice(left_obj.shaped_attrs.valueRange());
+            const right_vals = self.heap.valueSlice(right_obj.shaped_attrs.valueRange());
+            var collisions: u64 = 0;
+            for (steps, dst) |step, *slot| {
+                switch (step.src) {
+                    .left => slot.* = left_vals[step.left_idx],
+                    .right => slot.* = right_vals[step.right_idx],
+                    .both => {
+                        collisions += 1;
+                        const merged_val = try mergeAttrLiteralValue(self, left_vals[step.left_idx], right_vals[step.right_idx]);
+                        force.rootKeep(self, merged_val);
+                        slot.* = merged_val;
+                    },
+                }
+            }
+            if (comptime prof.enabled) {
+                prof_census.ctxInc(&prof_census.merge_ops.strict_key_collisions, collisions);
+                prof_census.ctxInc(&prof_census.merge_ops.strict_key_passthrough, plan.out_len - collisions);
+            }
+            const positions = try self.heap.mergeAttrPositionsStrict(left_id, right_id);
+            return self.heap.publishMergedShapedAttrsWithPositions(reserved, plan.out_shape, positions);
+        }
+    }
 
     // Recursive calls receive nested attr ids that are NOT on the operand
     // stack; root the input objects so their `left`/`right` slices survive

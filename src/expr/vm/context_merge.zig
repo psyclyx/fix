@@ -40,8 +40,8 @@ fn isCanonicalOutputsList(self: *VM, list_id: ObjectId) bool {
 /// and no observable forces.
 fn isCanonicalContextAttrs(self: *VM, attrs_id: ObjectId) bool {
     const obj = self.heap.get(attrs_id);
-    if (obj.tag() != .attrs) return false;
-    const view = self.heap.attrsViewOf(obj.attrs.attrRange());
+    if (!heap_mod.ObjectHeap.isFlatAttrs(obj)) return false;
+    const view = self.heap.flatAttrsView(obj);
     const outputs_id = self.intern.probe("outputs");
     for (view.names, view.values) |name, val| {
         if (outputs_id != null and name == outputs_id.?) {

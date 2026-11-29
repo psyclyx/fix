@@ -19,6 +19,7 @@
 const std = @import("std");
 const builtin = @import("builtin");
 const types = @import("types.zig");
+const shapes_mod = @import("shapes.zig");
 
 /// Deterministic use-after-free detector (ReleaseSafe only): when
 /// on, freed object slots are NOT reused and every object read asserts the
@@ -56,6 +57,8 @@ const prof_census_enabled = @import("thunk.zig").created_tsc_enabled;
 pub const ObjectId = types.ObjectId;
 pub const ChunkId = types.ChunkId;
 pub const InternId = types.InternId;
+pub const ShapeId = types.ShapeId;
+pub const ShapeTable = shapes_mod.ShapeTable;
 
 pub const AttrEntry = struct {
     name: InternId,
@@ -392,6 +395,71 @@ pub const AttrsObject = extern struct {
     }
 };
 
+/// Shaped attrset whose canonical ascending `InternId` key names live once in
+/// `ObjectHeap.shapes` (`ShapeTable`), while this object owns only the 8-byte
+/// `Value` payload in `ObjectHeap.values` (saving 4 B/entry and zero `names`
+/// copying per instance). Stores `names_segment` and `names_offset` inline in
+/// the 5 otherwise-unused padding bytes so reads hit `shapes.names` in 1 hop
+/// without touching `ShapeTable.entries`. Fits inside the 32-byte `Object` union.
+pub const ShapedAttrsObject = extern struct {
+    tag: ObjectTag = .shaped_attrs,
+    range_segment: u8,
+    pos_kind: AttrPosKind = .none,
+    names_segment: u8,
+    pos_len: u32 = 0,
+    range_offset: u32,
+    range_len: u32,
+    pos_storage: AttrPositionStorage = .{ .heap = .{ .segment = 0, .offset = 0 } },
+    shape_id: ShapeId,
+    names_offset: u32,
+
+    comptime {
+        std.debug.assert(@sizeOf(ShapedAttrsObject) == 32);
+        std.debug.assert(ValueStore.segment_count <= std.math.maxInt(u8));
+        std.debug.assert(shapes_mod.NameStore.segment_count <= std.math.maxInt(u8));
+    }
+
+    pub inline fn init(
+        range: ValueRange,
+        shape_id: ShapeId,
+        names_segment: u8,
+        names_offset: u32,
+        positions: AttrPositions,
+    ) ShapedAttrsObject {
+        std.debug.assert(range.segment <= std.math.maxInt(u8));
+        return .{
+            .tag = .shaped_attrs,
+            .range_segment = @intCast(range.segment),
+            .pos_kind = positions.kind,
+            .names_segment = names_segment,
+            .pos_len = positions.len,
+            .range_offset = range.offset,
+            .range_len = range.len,
+            .pos_storage = positions.storage,
+            .shape_id = shape_id,
+            .names_offset = names_offset,
+        };
+    }
+
+    pub inline fn valueRange(self: *const ShapedAttrsObject) ValueRange {
+        return .{ .segment = self.range_segment, .offset = self.range_offset, .len = self.range_len };
+    }
+
+    pub inline fn nameRange(self: *const ShapedAttrsObject) shapes_mod.NameStore.Range {
+        return .{ .segment = self.names_segment, .offset = self.names_offset, .len = self.range_len };
+    }
+
+    pub inline fn attrPositions(self: *const ShapedAttrsObject) AttrPositions {
+        return .{ .storage = self.pos_storage, .len = self.pos_len, .kind = self.pos_kind };
+    }
+
+    pub inline fn setPositions(self: *ShapedAttrsObject, positions: AttrPositions) void {
+        self.pos_storage = positions.storage;
+        self.pos_len = positions.len;
+        self.pos_kind = positions.kind;
+    }
+};
+
 /// A lazy, layered `//` (update) result: `base // overlay`, both attrset
 /// objects (either may itself be a `merge_attrs`, forming a chain).
 pub const MergeAttrsObject = extern struct {
@@ -507,7 +575,7 @@ pub const map_attrs_lazy_min_size: u32 = 64;
 /// Only layer `a // b` when at least one side is at least this large (or
 /// already layered/mapped) — small merges (literal `{..} // {..}`) stay eager
 /// so the common cheap case keeps its flat single-binary-search lookup.
-const merge_layer_min_size: u32 = 16;
+pub const merge_layer_min_size: u32 = 16;
 
 /// Flatten a layer chain once it gets this deep, so `getAttrValue` walks
 /// at most this many overlays and each flatten merges a bounded chain.
@@ -524,6 +592,7 @@ pub const Object = extern union {
     },
     list: ListSlot,
     attrs: AttrsObject,
+    shaped_attrs: ShapedAttrsObject,
     merge_attrs: MergeAttrsObject,
     mapped_attrs: MappedAttrsObject,
     closure: ClosureSlot,
@@ -559,6 +628,16 @@ pub const Object = extern union {
         var obj = Object.zero();
         obj.attrs = AttrsObject.init(range, positions);
         return obj;
+    }
+
+    pub inline fn initShapedAttrs(
+        range: ValueRange,
+        shape_id: ShapeId,
+        names_segment: u8,
+        names_offset: u32,
+        positions: AttrPositions,
+    ) Object {
+        return .{ .shaped_attrs = ShapedAttrsObject.init(range, shape_id, names_segment, names_offset, positions) };
     }
 
     pub inline fn initMergeAttrs(base: ObjectId, overlay: ObjectId, depth: u16) Object {
@@ -991,6 +1070,8 @@ pub const ObjectHeap = struct {
     /// wholesale in `ObjectHeap.deinit`.
     mapped_slots_mu: sync.SpinMutex = .{},
     mapped_slots_head: ?*MappedAttrsSlots = null,
+    /// Interned attrset shapes, cached merge plans, and lazy lex orders.
+    shapes: shapes_mod.ShapeTable = undefined,
 
     pub const DeferredFreeRange = extern struct {
         segment: u32,
@@ -1043,10 +1124,12 @@ pub const ObjectHeap = struct {
             .gc_shared_free_range_max = @splat(.init(0)),
             .token = next_heap_token.fetchAdd(1, .monotonic),
             .collection = .{},
+            .shapes = shapes_mod.ShapeTable.init(),
         };
     }
 
     pub fn deinit(self: *ObjectHeap) void {
+        self.shapes.deinit(self.allocator);
         if (self.incremental) |inc| {
             inc.deinit(self.allocator);
             self.allocator.destroy(inc);
@@ -1217,6 +1300,16 @@ pub const ObjectHeap = struct {
     /// process-local pointer. The copy is owned by the attrset like any
     /// dynamically built positions.
     pub fn internalizeAttrPositions(self: *ObjectHeap, attrs: *AttrsObject) !void {
+        const pos = attrs.attrPositions();
+        if (!pos.isBorrowed()) return;
+        const len = pos.len;
+        const src = pos.storage.borrowed[0..len];
+        const range = try self.reserveAttrPositionsLocal(len);
+        @memcpy(self.attr_positions.sliceMut(range), src);
+        attrs.setPositions(AttrPositions.fromRange(range));
+    }
+
+    pub fn internalizeShapedAttrPositions(self: *ObjectHeap, attrs: *ShapedAttrsObject) !void {
         const pos = attrs.attrPositions();
         if (!pos.isBorrowed()) return;
         const len = pos.len;
@@ -1845,15 +1938,15 @@ pub const ObjectHeap = struct {
     /// would force a flatten on the demand path.
     pub fn trySiblingSweep(self: *ObjectHeap, id: ObjectId, min: u32, max: u32) bool {
         const obj = self.get(id);
-        switch (obj.tag()) {
-            .attrs => {
-                if (obj.attrs.range_len < min or obj.attrs.range_len >= max) return false;
-                const word, const mask = sweepFilterBit(id);
-                if (self.sweep_filter[word].load(.monotonic) & mask != 0) return false;
-                return self.sweep_filter[word].fetchOr(mask, .monotonic) & mask == 0;
-            },
+        const len: u32 = switch (obj.tag()) {
+            .attrs => obj.attrs.range_len,
+            .shaped_attrs => obj.shaped_attrs.range_len,
             else => return false,
-        }
+        };
+        if (len < min or len >= max) return false;
+        const word, const mask = sweepFilterBit(id);
+        if (self.sweep_filter[word].load(.monotonic) & mask != 0) return false;
+        return self.sweep_filter[word].fetchOr(mask, .monotonic) & mask == 0;
     }
 
     /// Undo `trySiblingSweep`'s claim when the sweep task could not be
@@ -2365,6 +2458,35 @@ pub const ObjectHeap = struct {
         return .{ .range = try self.reserveAttrsLocal(n) };
     }
 
+    pub fn reserveValuesForMerge(self: *ObjectHeap, n: u32) !ValueRange {
+        return try self.reserveValuesLocal(n);
+    }
+
+    pub fn valuesMutSlice(self: *ObjectHeap, range: ValueRange) []Value {
+        return self.values.sliceMut(range);
+    }
+
+    pub fn abortMergedValues(self: *ObjectHeap, range: ValueRange) void {
+        self.releaseValues(range);
+    }
+
+    pub fn publishMergedShapedAttrsWithPositions(
+        self: *ObjectHeap,
+        range: ValueRange,
+        shape_id: ShapeId,
+        positions: AttrPositions,
+    ) !ObjectId {
+        if (range.len == 0 and positions.len == 0) if (self.empty_attrs_id) |id| {
+            return id;
+        };
+        const object = self.beginObjectSlot() catch |err| {
+            if (positions.heapLen() != 0) self.releaseAttrPositions(positions.heapRange());
+            return err;
+        };
+        const se = self.shapes.entry(shape_id);
+        return self.commitObjectSlot(object, Object.initShapedAttrs(range, shape_id, se.names_segment, se.names_offset, positions));
+    }
+
     pub fn attrsMutSlice(self: *ObjectHeap, pending: PendingAttrs) AttrsViewMut {
         return self.attrsViewMutOf(pending.range);
     }
@@ -2649,6 +2771,7 @@ pub const ObjectHeap = struct {
                         if ((gcHeapId(v) orelse std.math.maxInt(ObjectId)) == dead) break :blk true;
                     break :blk false;
                 },
+                .shaped_attrs => rangeHasId(self.values.slice(obj.shaped_attrs.valueRange()), dead),
                 .thunk => future_mod.stateFieldRaw(obj.thunk.future.loadRaw(.monotonic)) == 2 and // resolved
                     (gcHeapId(.{ .bits = obj.thunk.payload.result.bits }) orelse std.math.maxInt(ObjectId)) == dead,
                 else => false,
@@ -2979,6 +3102,63 @@ pub const ObjectHeap = struct {
         return items[index];
     }
 
+    pub inline fn isFlatAttrs(obj: *const Object) bool {
+        const t = obj.tag();
+        return t == .attrs or t == .shaped_attrs;
+    }
+
+    pub inline fn flatAttrsLen(obj: *const Object) u32 {
+        return switch (obj.tag()) {
+            .attrs => obj.attrs.range_len,
+            .shaped_attrs => obj.shaped_attrs.range_len,
+            else => unreachable,
+        };
+    }
+
+    pub inline fn flatAttrsView(self: *const ObjectHeap, obj: *const Object) AttrsView {
+        return switch (obj.tag()) {
+            .attrs => self.attrsViewOf(obj.attrs.attrRange()),
+            .shaped_attrs => self.shapedAttrsViewOf(&obj.shaped_attrs),
+            else => unreachable,
+        };
+    }
+
+    pub inline fn flatAttrsNames(self: *const ObjectHeap, obj: *const Object) []const InternId {
+        return switch (obj.tag()) {
+            .attrs => self.attrs.sliceSecond(obj.attrs.attrRange()),
+            .shaped_attrs => self.shapes.names.slice(obj.shaped_attrs.nameRange()),
+            else => unreachable,
+        };
+    }
+
+    pub inline fn flatAttrsPositions(obj: *const Object) AttrPositions {
+        return switch (obj.tag()) {
+            .attrs => obj.attrs.attrPositions(),
+            .shaped_attrs => obj.shaped_attrs.attrPositions(),
+            else => .none,
+        };
+    }
+
+    pub inline fn flatAttrsShapeId(self: *const ObjectHeap, id: ObjectId) ?ShapeId {
+        var cur = id;
+        while (true) {
+            const obj = self.get(cur);
+            switch (obj.tag()) {
+                .shaped_attrs => return obj.shaped_attrs.shape_id,
+                .merge_attrs => {
+                    const flat = obj.merge_attrs.loadFlattened(.acquire);
+                    if (flat == no_flattened_attrs) return null;
+                    cur = flat;
+                },
+                .mapped_attrs => {
+                    const flat = obj.mapped_attrs.loadFlattened(.acquire);
+                    cur = if (flat != no_flattened_attrs) flat else obj.mapped_attrs.base;
+                },
+                else => return null,
+            }
+        }
+    }
+
     /// Return a flat, sorted attr slice, materializing a layered `//` merge
     /// when necessary. Materialization allocates and atomically publishes a
     /// memoized heap object; callers that only need one name should use
@@ -2987,14 +3167,22 @@ pub const ObjectHeap = struct {
         const obj = self.get(id);
         return switch (obj.tag()) {
             .attrs => self.attrsViewOf(obj.attrs.attrRange()),
-            .merge_attrs => self.attrsViewOf(self.get(try self.flattenMerge(id)).attrs.attrRange()),
-            .mapped_attrs => self.attrsViewOf(self.get(try self.flattenMappedAttrs(id)).attrs.attrRange()),
+            .shaped_attrs => self.shapedAttrsViewOf(&obj.shaped_attrs),
+            .merge_attrs => self.flatAttrsView(self.get(try self.flattenMerge(id))),
+            .mapped_attrs => self.flatAttrsView(self.get(try self.flattenMappedAttrs(id))),
             else => error.InvalidObjectType,
         };
     }
 
     pub fn attrsViewOf(self: *const ObjectHeap, range: AttrRange) AttrsView {
         return .{ .names = self.attrs.sliceSecond(range), .values = self.attrs.slice(range) };
+    }
+
+    pub inline fn shapedAttrsViewOf(self: *const ObjectHeap, shaped: *const ShapedAttrsObject) AttrsView {
+        return .{
+            .names = self.shapes.names.slice(shaped.nameRange()),
+            .values = self.values.slice(shaped.valueRange()),
+        };
     }
 
     fn attrsViewMutOf(self: *ObjectHeap, range: AttrRange) AttrsViewMut {
@@ -3014,15 +3202,16 @@ pub const ObjectHeap = struct {
             const obj = self.get(cur);
             switch (obj.tag()) {
                 .attrs => return binarySearchAttr(self.attrsViewOf(obj.attrs.attrRange()), name),
+                .shaped_attrs => return binarySearchAttr(self.shapedAttrsViewOf(&obj.shaped_attrs), name),
                 .merge_attrs => {
                     const m = &obj.merge_attrs;
                     const flat = m.loadFlattened(.acquire);
                     if (flat != no_flattened_attrs) {
-                        return binarySearchAttr(self.attrsViewOf(self.get(flat).attrs.attrRange()), name);
+                        return binarySearchAttr(self.flatAttrsView(self.get(flat)), name);
                     }
                     const ov_obj = self.get(m.overlay);
-                    if (ov_obj.tag() == .attrs) {
-                        if (binarySearchAttr(self.attrsViewOf(ov_obj.attrs.attrRange()), name)) |v| return v;
+                    if (isFlatAttrs(ov_obj)) {
+                        if (binarySearchAttr(self.flatAttrsView(ov_obj), name)) |v| return v;
                     } else if (try self.getAttrValueOpt(m.overlay, name)) |v| {
                         return v;
                     }
@@ -3032,7 +3221,7 @@ pub const ObjectHeap = struct {
                     const m = &obj.mapped_attrs;
                     const flat = m.loadFlattened(.acquire);
                     if (flat != no_flattened_attrs) {
-                        return binarySearchAttr(self.attrsViewOf(self.get(flat).attrs.attrRange()), name);
+                        return binarySearchAttr(self.flatAttrsView(self.get(flat)), name);
                     }
                     // Lock-free read-only fast path for persisted sparse slots:
                     // hits on reloaded incremental keys allocate nothing and dirty
@@ -3066,6 +3255,7 @@ pub const ObjectHeap = struct {
         const obj = self.get(id);
         return switch (obj.tag()) {
             .attrs => obj.attrs.pos_len != 0,
+            .shaped_attrs => obj.shaped_attrs.pos_len != 0,
             .merge_attrs => self.attrHasPositions(obj.merge_attrs.overlay) or self.attrHasPositions(obj.merge_attrs.base),
             .mapped_attrs => false,
             else => false,
@@ -3076,6 +3266,7 @@ pub const ObjectHeap = struct {
         const obj = self.get(id);
         return switch (obj.tag()) {
             .attrs => if (obj.attrs.pos_len == 0) null else findAttrPos(self.attrPositionsEntries(obj.attrs.attrPositions()), name),
+            .shaped_attrs => if (obj.shaped_attrs.pos_len == 0) null else findAttrPos(self.attrPositionsEntries(obj.shaped_attrs.attrPositions()), name),
             .merge_attrs => if (self.attrContains(obj.merge_attrs.overlay, name))
                 self.getAttrPos(obj.merge_attrs.overlay, name)
             else
@@ -3091,14 +3282,15 @@ pub const ObjectHeap = struct {
             const obj = self.get(cur);
             switch (obj.tag()) {
                 .attrs => return binarySearchAttrIndex(self.attrs.sliceSecond(obj.attrs.attrRange()), name) != null,
+                .shaped_attrs => return binarySearchAttrIndex(self.shapes.names.slice(obj.shaped_attrs.nameRange()), name) != null,
                 .merge_attrs => {
                     const m = &obj.merge_attrs;
                     const flat = m.loadFlattened(.acquire);
                     if (flat != no_flattened_attrs)
-                        return binarySearchAttrIndex(self.attrs.sliceSecond(self.get(flat).attrs.attrRange()), name) != null;
+                        return binarySearchAttrIndex(self.flatAttrsNames(self.get(flat)), name) != null;
                     const ov_obj = self.get(m.overlay);
-                    if (ov_obj.tag() == .attrs) {
-                        if (binarySearchAttrIndex(self.attrs.sliceSecond(ov_obj.attrs.attrRange()), name) != null) return true;
+                    if (isFlatAttrs(ov_obj)) {
+                        if (binarySearchAttrIndex(self.flatAttrsNames(ov_obj), name) != null) return true;
                     } else if (self.attrContains(m.overlay, name)) {
                         return true;
                     }
@@ -3107,7 +3299,7 @@ pub const ObjectHeap = struct {
                 .mapped_attrs => {
                     const flat = obj.mapped_attrs.loadFlattened(.acquire);
                     if (flat != no_flattened_attrs)
-                        return binarySearchAttrIndex(self.attrs.sliceSecond(self.get(flat).attrs.attrRange()), name) != null;
+                        return binarySearchAttrIndex(self.flatAttrsNames(self.get(flat)), name) != null;
                     cur = obj.mapped_attrs.base;
                 },
                 else => return false,
@@ -3124,14 +3316,15 @@ pub const ObjectHeap = struct {
         const obj = self.get(id);
         return switch (obj.tag()) {
             .attrs => obj.attrs.range_len,
+            .shaped_attrs => obj.shaped_attrs.range_len,
             .merge_attrs => blk: {
                 const flat = obj.merge_attrs.loadFlattened(.acquire);
-                if (flat != no_flattened_attrs) break :blk self.get(flat).attrs.range_len;
+                if (flat != no_flattened_attrs) break :blk flatAttrsLen(self.get(flat));
                 break :blk @max(self.attrDomainMinLen(obj.merge_attrs.base), self.attrDomainMinLen(obj.merge_attrs.overlay));
             },
             .mapped_attrs => blk: {
                 const flat = obj.mapped_attrs.loadFlattened(.acquire);
-                if (flat != no_flattened_attrs) break :blk self.get(flat).attrs.range_len;
+                if (flat != no_flattened_attrs) break :blk flatAttrsLen(self.get(flat));
                 break :blk self.attrDomainMinLen(obj.mapped_attrs.base);
             },
             else => 0,
@@ -3237,7 +3430,7 @@ pub const ObjectHeap = struct {
             defer slots.mu.unlock();
             const flat = self.get(id).mapped_attrs.loadFlattened(.acquire);
             if (flat != no_flattened_attrs) {
-                return binarySearchAttr(self.attrsViewOf(self.get(flat).attrs.attrRange()), name) orelse return error.MissingAttribute;
+                return binarySearchAttr(self.flatAttrsView(self.get(flat)), name) orelse return error.MissingAttribute;
             }
             if (slots.entries.get(name)) |cached| return cached;
         }
@@ -3249,7 +3442,7 @@ pub const ObjectHeap = struct {
         defer slots.mu.unlock();
         const flat = self.get(id).mapped_attrs.loadFlattened(.acquire);
         if (flat != no_flattened_attrs) {
-            return binarySearchAttr(self.attrsViewOf(self.get(flat).attrs.attrRange()), name) orelse return error.MissingAttribute;
+            return binarySearchAttr(self.flatAttrsView(self.get(flat)), name) orelse return error.MissingAttribute;
         }
         const gop = try slots.entries.getOrPut(self.allocator, name);
         if (gop.found_existing) return gop.value_ptr.*;
@@ -3289,9 +3482,16 @@ pub const ObjectHeap = struct {
                 if (slots.entries.get(dst.name)) |prev_val| dst.value = prev_val;
             }
         }
+        const base_shape = self.flatAttrsShapeId(m.base);
         const flat: ObjectId = if (entries.len == 0)
             (self.empty_attrs_id orelse try self.add(Object.initAttrs(.{ .segment = 0, .offset = 0, .len = 0 }, .none)))
-        else blk: {
+        else if (base_shape) |shape_id| blk: {
+            const range = try self.reserveValuesLocal(@intCast(entries.len));
+            const dst_vals = self.values.sliceMut(range);
+            for (entries, dst_vals) |e, *v| v.* = e.value;
+            const se = self.shapes.entry(shape_id);
+            break :blk try self.add(Object.initShapedAttrs(range, shape_id, se.names_segment, se.names_offset, .none));
+        } else blk: {
             const range = try self.reserveAttrsLocal(@intCast(entries.len));
             const dst_view = self.attrsViewMutOf(range);
             for (entries, dst_view.names, dst_view.values) |e, *n, *v| {
@@ -3311,29 +3511,36 @@ pub const ObjectHeap = struct {
     /// small ones and over-deep chains fall back to the eager flat merge.
     pub fn mergeAttrsLayered(self: *ObjectHeap, left_id: ObjectId, right_id: ObjectId) !ObjectId {
         const l = self.get(left_id);
-        if (l.tag() == .attrs and l.attrs.range_len == 0) return right_id;
+        if (isFlatAttrs(l) and flatAttrsLen(l) == 0) return right_id;
         const r = self.get(right_id);
-        if (r.tag() == .attrs and r.attrs.range_len == 0) return left_id;
+        if (isFlatAttrs(r) and flatAttrsLen(r) == 0) return left_id;
 
         const l_depth: u16 = switch (l.tag()) {
-            .attrs => 0,
+            .attrs, .shaped_attrs => 0,
             .merge_attrs => l.merge_attrs.depth,
             .mapped_attrs => 1,
             else => 0,
         };
         const r_depth: u16 = switch (r.tag()) {
-            .attrs => 0,
+            .attrs, .shaped_attrs => 0,
             .merge_attrs => r.merge_attrs.depth,
             .mapped_attrs => 1,
             else => 0,
         };
-        const worth_layering = l.tag() != .attrs or r.tag() != .attrs or
-            l.attrs.range_len >= merge_layer_min_size or r.attrs.range_len >= merge_layer_min_size;
+        const worth_layering = !isFlatAttrs(l) or !isFlatAttrs(r) or
+            flatAttrsLen(l) >= merge_layer_min_size or flatAttrsLen(r) >= merge_layer_min_size;
         const next_depth: u16 = if (worth_layering and @max(l_depth, r_depth) < merge_flatten_depth)
             @max(l_depth, r_depth) + 1
         else
             0;
-        if (next_depth == 0) return self.addMergedAttrs(left_id, right_id);
+        if (next_depth == 0) {
+            if (l.tag() == .shaped_attrs and r.tag() == .shaped_attrs) {
+                if (try self.shapes.getOrBuildMergePlan(self.allocator, l.shaped_attrs.shape_id, r.shaped_attrs.shape_id)) |plan_id| {
+                    return self.addMergedShapedAttrs(left_id, right_id, plan_id);
+                }
+            }
+            return self.addMergedAttrs(left_id, right_id);
+        }
         var name: u64 = 0;
         var sig: u64 = 0;
         if (self.incremental != null) {
@@ -3363,7 +3570,7 @@ pub const ObjectHeap = struct {
     fn collectMergeLeaves(self: *ObjectHeap, id: ObjectId, out: *std.ArrayListUnmanaged(ObjectId)) anyerror!void {
         const obj = self.get(id);
         switch (obj.tag()) {
-            .attrs => try out.append(self.allocator, id),
+            .attrs, .shaped_attrs => try out.append(self.allocator, id),
             .mapped_attrs => try out.append(self.allocator, try self.flattenMappedAttrs(id)),
             .merge_attrs => {
                 const m = &obj.merge_attrs;
@@ -3411,7 +3618,7 @@ pub const ObjectHeap = struct {
 
         var cap: u32 = 0;
         for (leaves, 0..) |leaf, i| {
-            const view = self.attrsViewOf(self.get(leaf).attrs.attrRange());
+            const view = self.flatAttrsView(self.get(leaf));
             name_slices[i] = view.names;
             value_slices[i] = view.values;
             cursors[i] = 0;
@@ -3732,6 +3939,157 @@ pub const ObjectHeap = struct {
         errdefer self.releaseAttrs(range);
         try self.sortAndDedupAttrs(range);
         return self.noteNamed(self.commitObjectSlot(pending, Object.initContextString(text, range)), name, sig);
+    }
+
+    /// Execute a cached `(shape_L, shape_R) -> MergePlan` for right-biased `//`.
+    /// Allocates exact `plan.out_len` slots in `values` with zero `names`
+    /// copying and zero key comparisons.
+    pub fn addMergedShapedAttrs(self: *ObjectHeap, left_id: ObjectId, right_id: ObjectId, plan_id: u32) !ObjectId {
+        var name: u64 = 0;
+        var sig: u64 = 0;
+        if (self.incremental != null) {
+            const extra = (@as(u64, left_id) << 32) | right_id;
+            if (self.reuseNamed(merged_attrs_code_tag, &.{}, extra, .shaped_attrs, &name, &sig)) |old| return old;
+        }
+        const plan = self.shapes.mergePlan(plan_id);
+        const steps = self.shapes.mergeSteps(plan);
+        const left_obj = &self.get(left_id).shaped_attrs;
+        const right_obj = &self.get(right_id).shaped_attrs;
+        const left_vals = self.values.slice(left_obj.valueRange());
+        const right_vals = self.values.slice(right_obj.valueRange());
+
+        if (plan.out_len == 0 and left_obj.pos_len == 0 and right_obj.pos_len == 0) {
+            if (self.empty_attrs_id) |id| return id;
+        }
+
+        const pending = try self.beginObjectSlot();
+        errdefer self.abortObjectSlot(pending);
+
+        const range = try self.reserveValuesLocal(plan.out_len);
+        errdefer self.releaseValues(range);
+        const dst = self.values.sliceMut(range);
+        for (steps, dst) |step, *slot| {
+            slot.* = switch (step.src) {
+                .left => left_vals[step.left_idx],
+                .right, .both => right_vals[step.right_idx],
+            };
+        }
+
+        const positions: AttrPosRange = if (left_obj.pos_len == 0 and right_obj.pos_len == 0)
+            empty_attr_positions
+        else
+            try self.mergeAttrPositions(left_id, right_id, self.shapedAttrsViewOf(right_obj));
+        errdefer if (positions.len != 0) self.releaseAttrPositions(positions);
+
+        const se = self.shapes.entry(plan.out_shape);
+        return self.noteNamed(
+            self.commitObjectSlot(pending, Object.initShapedAttrs(range, plan.out_shape, se.names_segment, se.names_offset, AttrPositions.fromRange(positions))),
+            name,
+            sig,
+        );
+    }
+
+    /// Build a `.shaped_attrs` object whose values are already in canonical
+    /// `shape_id` order (used by `attrs_new_named_srt`, eager `mapAttrs`, and
+    /// `functionArgs`).
+    pub fn addShapedAttrs(
+        self: *ObjectHeap,
+        shape_id: ShapeId,
+        values: []const Value,
+        positions: AttrPositions,
+    ) !ObjectId {
+        if (values.len == 0) if (self.empty_attrs_id) |id| return id;
+        if (self.incremental == null) return self.addShapedAttrsImpl(shape_id, values, positions);
+        var name: u64 = 0;
+        var sig: u64 = 0;
+        const pos_digest: u64 = if (positions.kind == .borrowed) positionsDigest(positions.storage.borrowed[0..positions.len]) else positions.len;
+        const extra = incremental.mix(self.shapes.hashOf(shape_id), pos_digest);
+        if (self.reuseNamed(attrs_code_tag, values, extra, .shaped_attrs, &name, &sig)) |old| return old;
+        return self.noteNamed(try self.addShapedAttrsImpl(shape_id, values, positions), name, sig);
+    }
+
+    fn addShapedAttrsImpl(
+        self: *ObjectHeap,
+        shape_id: ShapeId,
+        values: []const Value,
+        positions: AttrPositions,
+    ) !ObjectId {
+        const se = self.shapes.entry(shape_id);
+        std.debug.assert(se.len == values.len);
+        std.debug.assert(positionsSortedByName(self.attrPositionsEntries(positions)));
+        const pending = try self.beginObjectSlot();
+        errdefer self.abortObjectSlot(pending);
+        const range = try self.reserveValuesLocal(@intCast(values.len));
+        @memcpy(self.values.sliceMut(range), values);
+        return self.commitObjectSlot(pending, Object.initShapedAttrs(range, shape_id, se.names_segment, se.names_offset, positions));
+    }
+
+    /// Build a `.shaped_attrs` object scattering `values` through a 3-bit-packed
+    /// inline permutation (`values.len <= 8`, zero `site_perms` touch).
+    pub fn addShapedAttrsInlinePerm(
+        self: *ObjectHeap,
+        shape_id: ShapeId,
+        values: []const Value,
+        packed_perm: u32,
+        positions: AttrPositions,
+    ) !ObjectId {
+        std.debug.assert(values.len <= 8);
+        if (values.len == 0) if (self.empty_attrs_id) |id| return id;
+        if (self.incremental != null) {
+            var tmp: [8]Value = undefined;
+            var bits = packed_perm;
+            for (0..values.len) |i| {
+                tmp[i] = values[bits & 7];
+                bits >>= 3;
+            }
+            return self.addShapedAttrs(shape_id, tmp[0..values.len], positions);
+        }
+        const se = self.shapes.entry(shape_id);
+        std.debug.assert(se.len == values.len);
+        std.debug.assert(positionsSortedByName(self.attrPositionsEntries(positions)));
+        const pending = try self.beginObjectSlot();
+        errdefer self.abortObjectSlot(pending);
+        const range = try self.reserveValuesLocal(@intCast(values.len));
+        const dst = self.values.sliceMut(range);
+        var bits = packed_perm;
+        for (dst) |*slot| {
+            slot.* = values[bits & 7];
+            bits >>= 3;
+        }
+        return self.commitObjectSlot(pending, Object.initShapedAttrs(range, shape_id, se.names_segment, se.names_offset, positions));
+    }
+
+    /// Build a `.shaped_attrs` object scattering `values` through `perm`
+    /// (`dst[i] = values[perm[i]]`, for warm chunk-cache `attrs_new_named`
+    /// sites whose intern order changed).
+    pub fn addShapedAttrsPermuted(
+        self: *ObjectHeap,
+        shape_id: ShapeId,
+        values: []const Value,
+        perm: []const u16,
+        positions: AttrPositions,
+    ) !ObjectId {
+        std.debug.assert(values.len == perm.len);
+        if (values.len == 0) if (self.empty_attrs_id) |id| return id;
+        if (self.incremental != null) {
+            var stack_tmp: [64]Value = undefined;
+            const tmp = if (values.len <= stack_tmp.len)
+                stack_tmp[0..values.len]
+            else
+                try self.allocator.alloc(Value, values.len);
+            defer if (values.len > stack_tmp.len) self.allocator.free(tmp);
+            for (perm, tmp) |src_idx, *slot| slot.* = values[src_idx];
+            return self.addShapedAttrs(shape_id, tmp, positions);
+        }
+        const se = self.shapes.entry(shape_id);
+        std.debug.assert(se.len == values.len);
+        std.debug.assert(positionsSortedByName(self.attrPositionsEntries(positions)));
+        const pending = try self.beginObjectSlot();
+        errdefer self.abortObjectSlot(pending);
+        const range = try self.reserveValuesLocal(@intCast(values.len));
+        const dst = self.values.sliceMut(range);
+        for (perm, dst) |src_idx, *slot| slot.* = values[src_idx];
+        return self.commitObjectSlot(pending, Object.initShapedAttrs(range, shape_id, se.names_segment, se.names_offset, positions));
     }
 
     pub fn addMergedAttrs(self: *ObjectHeap, left_id: ObjectId, right_id: ObjectId) !ObjectId {
@@ -4483,10 +4841,8 @@ pub const ObjectHeap = struct {
     /// once per dynamic key. Heap ranges retain single-owner semantics and are
     /// materialized below.
     pub fn mergeAttrPositionsStrict(self: *ObjectHeap, left_id: ObjectId, right_id: ObjectId) !AttrPositions {
-        const lobj = self.get(left_id);
-        const left_positions = if (lobj.tag() == .attrs) lobj.attrs.attrPositions() else AttrPositions.none;
-        const robj = self.get(right_id);
-        const right_positions = if (robj.tag() == .attrs) robj.attrs.attrPositions() else AttrPositions.none;
+        const left_positions = flatAttrsPositions(self.get(left_id));
+        const right_positions = flatAttrsPositions(self.get(right_id));
         if (right_positions.len == 0 and left_positions.isBorrowed()) return left_positions;
         if (left_positions.len == 0 and right_positions.isBorrowed()) return right_positions;
 
@@ -4552,8 +4908,8 @@ pub const ObjectHeap = struct {
     }
 
     fn attrPositionsSlice(self: *const ObjectHeap, id: ObjectId) []const AttrPosEntry {
-        const obj = self.get(id);
-        return if (obj.tag() == .attrs) self.attrPositionsEntries(obj.attrs.attrPositions()) else &.{};
+        const pos = flatAttrsPositions(self.get(id));
+        return if (pos.len == 0) &.{} else self.attrPositionsEntries(pos);
     }
 };
 
@@ -4576,7 +4932,7 @@ inline fn gcAssertNotPoisonName(name: InternId) void {
     if (name == gc_poison_name) @panic("gc: read poisoned attr name — dangling attr slice held across a collection");
 }
 
-fn binarySearchAttrIndex(names: []const InternId, name: InternId) ?usize {
+pub fn binarySearchAttrIndex(names: []const InternId, name: InternId) ?usize {
     // Branchless lower-bound binary search (Khuong & Morin, JEA 2017):
     // deterministic iteration count `ceil(log2(len))` with a single `cmp`+`cmov`
     // per step eliminates data-dependent branch mispredictions on sorted

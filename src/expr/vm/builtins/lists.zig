@@ -16,6 +16,7 @@ const shared = @import("shared.zig");
 const strings = @import("strings.zig");
 const attrsets = @import("attrsets.zig");
 const vm_force = @import("../force.zig");
+const vm_access = @import("../access.zig");
 const vm_equality = @import("../equality.zig");
 const vm_closures = @import("../closures.zig");
 const vm_stack = @import("../stack.zig");
@@ -136,7 +137,8 @@ pub fn builtinListToAttrs(self: *VM, arg: Value) !Value {
         if (!item_value.isAttrs()) return error.TypeError;
 
         const item_id = item_value.asObjectId();
-        const name_value = try vm_force.forceValue(self, try self.heap.getAttrValue(item_id, name_id));
+        const raw_name = (try vm_access.lookupAttrOpt(self, item_id, name_id)) orelse return error.MissingAttribute;
+        const name_value = try vm_force.forceValue(self, raw_name);
         if (!isPlainString(name_value)) return error.TypeError;
         // Constructive boundary: the name WILL exist, so heap-resident
         // text interns here.
@@ -146,7 +148,7 @@ pub fn builtinListToAttrs(self: *VM, arg: Value) !Value {
 
         entries.appendAssumeCapacity(.{
             .name = name_intern,
-            .value = try self.heap.getAttrValue(item_id, value_id),
+            .value = (try vm_access.lookupAttrOpt(self, item_id, value_id)) orelse return error.MissingAttribute,
         });
         if (self.heap.attrHasPositions(item_id)) {
             if (self.heap.getAttrPos(item_id, value_id)) |pos| {

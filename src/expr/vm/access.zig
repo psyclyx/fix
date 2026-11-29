@@ -195,6 +195,12 @@ inline fn cachedAttrLookupForced(self: *VM, obj_id: types.ObjectId, name_id: Int
     return forced;
 }
 
+/// Fast non-forcing attr lookup (uses 1-hop `shapedAttrsViewOf` for
+/// `.shaped_attrs` with L2/L3-hot shared `ShapeTable.names`).
+pub inline fn lookupAttrOpt(self: *VM, obj_id: types.ObjectId, name_id: InternId) !?Value {
+    return self.heap.getAttrValueOpt(obj_id, name_id);
+}
+
 /// Per-worker-thread inline cache: (heap_token, obj_id, name_id) → raw
 /// attr value. Hits skip the binary search inside
 /// `heap.getAttrValue`. The cached value is pre-force; callers force
@@ -216,17 +222,17 @@ inline fn cachedAttrLookup(self: *VM, obj_id: types.ObjectId, name_id: InternId)
     if (comptime prof.enabled) {
         if (self.workerId() == 0) {
             prof_census.attr_cache_misses += 1;
-            // Attr-lookup size census: bucket this compulsory binary
-            // search by the set's entry count.
+            // Attr-lookup size census: bucket this compulsory lookup
+            // by the set's entry count.
             const obj = self.heap.get(obj_id);
             switch (obj.tag()) {
-                .attrs => {
-                    const n: u64 = obj.attrs.range_len;
+                .attrs, .shaped_attrs => {
+                    const view = self.heap.flatAttrsView(obj);
+                    const n: u64 = view.names.len;
                     const k: usize = @min(prof_census.allocation_buckets - 1, std.math.log2_int(u64, @max(2, n) - 1));
                     prof_census.al_size[k] += 1;
                     prof_census.al_probes[k] += if (n <= 1) 1 else std.math.log2_int(u64, n) + 1;
                     const prof_math = @import("../probe.zig").prof_math;
-                    const view = self.heap.attrsViewOf(obj.attrs.attrRange());
                     if (self.frames_len > 0) {
                         const fr = self.frames[self.frames_len - 1];
                         prof_math.recordAttrMissShape(fr.chunk_id, @intCast(fr.ip), true, view.names);

@@ -1573,7 +1573,7 @@ pub const Pass = struct {
         const tb = ob.tag();
         return switch (ta) {
             .list => if (tb == .list) self.pushSlices(heap.valueSlice(oa.list.range), heap.valueSlice(ob.list.range)) else false,
-            .attrs, .merge_attrs, .mapped_attrs => self.sameAttrs(a.asObjectId(), b.asObjectId()),
+            .attrs, .shaped_attrs, .merge_attrs, .mapped_attrs => self.sameAttrs(a.asObjectId(), b.asObjectId()),
             .closure => tb == .closure and oa.closure.chunk_id == ob.closure.chunk_id and
                 try self.pushSlices(heap.valueSlice(oa.closure.upvalues), heap.valueSlice(ob.closure.upvalues)),
             .builtin_closure => tb == .builtin_closure and oa.builtin_closure.builtin_id == ob.builtin_closure.builtin_id and
@@ -1671,6 +1671,14 @@ pub const Pass = struct {
                 return self.sameAttrs(ma.base, mb.base);
             }
         }
+        if (oa.tag() == .shaped_attrs and ob.tag() == .shaped_attrs) {
+            if (oa.shaped_attrs.shape_id != ob.shaped_attrs.shape_id) return false;
+            if (!samePositions(heap, a, b)) return false;
+            return self.pushSlices(
+                heap.valueSlice(oa.shaped_attrs.valueRange()),
+                heap.valueSlice(ob.shaped_attrs.valueRange()),
+            );
+        }
         const va = heap.materializeAttrs(a) catch return false;
         const vb = heap.materializeAttrs(b) catch return false;
         if (!std.mem.eql(types.InternId, va.names, vb.names)) return false;
@@ -1712,9 +1720,9 @@ fn samePositions(heap: *ObjectHeap, a: types.ObjectId, b: types.ObjectId) bool {
 }
 
 fn positionsOf(heap: *ObjectHeap, id: types.ObjectId) []const heap_mod.AttrPosEntry {
-    const object = heap.rawObject(id);
-    if (object.tag() != .attrs) return &.{};
-    return heap.attrPositionsEntries(object.attrs.attrPositions());
+    const pos = heap_mod.ObjectHeap.flatAttrsPositions(heap.rawObject(id));
+    if (pos.len == 0) return &.{};
+    return heap.attrPositionsEntries(pos);
 }
 
 test "raiseReaders handles diamond DAGs without false cycles and still detects real cycles" {

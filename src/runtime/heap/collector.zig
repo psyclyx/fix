@@ -602,6 +602,9 @@ fn freeObjectRanges(heap: *ObjectHeap, ranges: *RangeBatch, id: ObjectId) void {
                 for (heap.attrs.sliceMut(ar)) |*v| v.* = poison;
                 for (heap.attrs.sliceSecondMut(ar)) |*n| n.* = heap_mod.gc_poison_name;
             },
+            .shaped_attrs => for (heap.values.sliceMut(obj.shaped_attrs.valueRange())) |*v| {
+                v.* = poison;
+            },
             .builtin_closure => for (heap.values.sliceMut(obj.builtin_closure.args)) |*v| {
                 v.* = poison;
             },
@@ -629,6 +632,15 @@ fn freeObjectRanges(heap: *ObjectHeap, ranges: *RangeBatch, id: ObjectId) void {
             const ar = obj.attrs.attrRange();
             if (ar.len > 0) ranges.add(si_attrs, .{ .segment = ar.segment, .offset = ar.offset, .len = ar.len });
             const pos = obj.attrs.attrPositions();
+            if (pos.heapLen() > 0) {
+                const pr = pos.heapRange();
+                ranges.add(si_attr_pos, .{ .segment = pr.segment, .offset = pr.offset, .len = pr.len });
+            }
+        },
+        .shaped_attrs => {
+            const vr = obj.shaped_attrs.valueRange();
+            if (vr.len > 0) ranges.add(si_values, .{ .segment = vr.segment, .offset = vr.offset, .len = vr.len });
+            const pos = obj.shaped_attrs.attrPositions();
             if (pos.heapLen() > 0) {
                 const pr = pos.heapRange();
                 ranges.add(si_attr_pos, .{ .segment = pr.segment, .offset = pr.offset, .len = pr.len });

@@ -31,6 +31,10 @@ pub fn walkObject(
             try sink.attrRange(heap, object.attrs.attrRange());
             try sink.attrPositions(object.attrs.attrPositions());
         },
+        .shaped_attrs => {
+            try sink.valueRange(heap, object.shaped_attrs.valueRange());
+            try sink.attrPositions(object.shaped_attrs.attrPositions());
+        },
         .merge_attrs => {
             const merge = &object.merge_attrs;
             try sink.object(heap, merge.base);

@@ -11,6 +11,7 @@ const numeric = @import("runtime").numeric;
 const int_mod = @import("runtime").int;
 
 const force = @import("force.zig");
+const access = @import("access.zig");
 const strings = @import("strings.zig");
 
 const VM = vm_mod.VM;
@@ -158,6 +159,23 @@ pub fn attrsEqual(self: *VM, a: Value, b: Value, seen: *EqualityPairSet) anyerro
     const b_id = b.asObjectId();
     if (try derivationAttrsEqual(self, a_id, b_id, seen)) |equal| return equal;
 
+    // O(1) shape check for two shaped non-derivation attrsets: distinct
+    // canonical shapes cannot have equal key sets; identical shapes skip
+    // per-element name comparison.
+    const a_obj = self.heap.get(a_id);
+    const b_obj = self.heap.get(b_id);
+    if (a_obj.tag() == .shaped_attrs and b_obj.tag() == .shaped_attrs) {
+        if (a_obj.shaped_attrs.shape_id != b_obj.shaped_attrs.shape_id) return false;
+        const n = a_obj.shaped_attrs.range_len;
+        var i: usize = 0;
+        while (i < n) : (i += 1) {
+            const a_vals = self.heap.valueSlice(self.heap.get(a_id).shaped_attrs.valueRange());
+            const b_vals = self.heap.valueSlice(self.heap.get(b_id).shaped_attrs.valueRange());
+            if (!try valuesEqualSeen(self, a_vals[i], b_vals[i], seen)) return false;
+        }
+        return true;
+    }
+
     const a_len = (try self.heap.materializeAttrs(a_id)).len();
     const b_len = (try self.heap.materializeAttrs(b_id)).len();
     if (a_len != b_len) return false;
@@ -184,8 +202,8 @@ pub fn derivationAttrsEqual(
     if (!try attrsHaveDerivationType(self, b_id, type_name)) return null;
 
     const out_path_name = try self.intern.wellKnown(.out_path);
-    const a_out_path = (try self.heap.getAttrValueOpt(a_id, out_path_name)) orelse return null;
-    const b_out_path = (try self.heap.getAttrValueOpt(b_id, out_path_name)) orelse return null;
+    const a_out_path = (try access.lookupAttrOpt(self, a_id, out_path_name)) orelse return null;
+    const b_out_path = (try access.lookupAttrOpt(self, b_id, out_path_name)) orelse return null;
 
     return try valuesEqualSeen(self, a_out_path, b_out_path, seen);
 }
@@ -195,7 +213,7 @@ pub fn attrsHaveDerivationType(
     id: heap_mod.ObjectId,
     type_name: InternId,
 ) !bool {
-    const type_value = (try self.heap.getAttrValueOpt(id, type_name)) orelse return false;
+    const type_value = (try access.lookupAttrOpt(self, id, type_name)) orelse return false;
     const forced = try force.forceValue(self, type_value);
     if (!isStringComparable(forced)) return false;
     return std.mem.eql(u8, try strings.stringBytes(self, forced), "derivation");

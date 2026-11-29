@@ -57,6 +57,10 @@ pub const ConstIdx = u16;
 pub const ObjectId = u32;
 pub const no_object_id: ObjectId = std.math.maxInt(ObjectId);
 
+/// An index into the heap's interned attrset shape table (`ShapeTable`).
+pub const ShapeId = u32;
+pub const no_shape_id: ShapeId = std.math.maxInt(ShapeId);
+
 /// Tag stored in byte 0 of every 32-byte heap `Object` slot (immutable after
 /// publication). `.list == 0` so zero-filled free slots decode as inert empty
 /// lists in heap images.
@@ -73,4 +77,5 @@ pub const ObjectTag = enum(u8) {
     heap_string = 9,
     heap_string_inline = 10,
     mapped_attrs = 11,
+    shaped_attrs = 12,
 };

@@ -8,6 +8,7 @@
 
 pub const types = @import("types.zig");
 pub const value = @import("value.zig");
+pub const shapes = @import("shapes.zig");
 pub const heap = @import("heap.zig");
 pub const heap_edges = @import("heap/edges.zig");
 pub const heap_collector = @import("heap/collector.zig");
@@ -35,6 +36,7 @@ pub const BuiltinId = builtins.BuiltinId;
 test {
     _ = types;
     _ = value;
+    _ = shapes;
     _ = heap;
     _ = heap_edges;
     _ = heap_collector;

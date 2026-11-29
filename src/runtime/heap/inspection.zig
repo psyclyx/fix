@@ -254,6 +254,11 @@ pub fn objectInfo(heap: anytype, snapshot: *const ObjectSnapshot, id: ObjectId) 
             .positions = obj.attrs.pos_len,
             .sibling_swept = heap.siblingSweepMarked(id),
         } },
+        .shaped_attrs => .{ .attrs = .{
+            .len = obj.shaped_attrs.range_len,
+            .positions = obj.shaped_attrs.pos_len,
+            .sibling_swept = heap.siblingSweepMarked(id),
+        } },
         .merge_attrs => .{ .merge_attrs = .{
             .base = obj.merge_attrs.base,
             .overlay = obj.merge_attrs.overlay,
@@ -312,7 +317,7 @@ pub fn stats(heap: anytype) Stats {
         const obj = heap.objects.get(id);
         const variant: usize = switch (obj.tag()) {
             .list => 0,
-            .attrs => 1,
+            .attrs, .shaped_attrs => 1,
             .closure => 2,
             .builtin_closure => 3,
             .thunk => blk: {
@@ -489,6 +494,7 @@ pub fn siblingCensus(heap: anytype) void {
         const obj = heap.objects.get(id);
         const entries = switch (obj.tag()) {
             .attrs => heap.attrs.slice(obj.attrs.attrRange()),
+            .shaped_attrs => heap.values.slice(obj.shaped_attrs.valueRange()),
             .merge_attrs => {
                 merge_attrs_count += 1;
                 continue :scan;

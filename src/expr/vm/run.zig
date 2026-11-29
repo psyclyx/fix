@@ -583,7 +583,7 @@ fn opBuildAttrsNamedSorted(vm: *VM, frame: *Frame, code: []const u8, ip: usize, 
     const names_start = readU32(code, ip + 2);
     const names = frame.chunk_ptr.attr_names;
     if (names_start + count > names.len) return error.InvalidBytecode;
-    try objects.buildAttrsNamedSorted(vm, names[names_start .. names_start + count], count, .none);
+    try objects.buildAttrsNamedSorted(vm, frame.chunk_id, @intCast(ip), names[names_start .. names_start + count], count, .none);
     return dispatch(vm, frame, code, ip + 6, stop_depth);
 }
 
@@ -593,7 +593,7 @@ fn opBuildAttrsNamed(vm: *VM, frame: *Frame, code: []const u8, ip: usize, stop_d
     const names_start = readU32(code, ip + 2);
     const names = frame.chunk_ptr.attr_names;
     if (names_start + count > names.len) return error.InvalidBytecode;
-    try objects.buildAttrsNamed(vm, names[names_start .. names_start + count], count, .none);
+    try objects.buildAttrsNamed(vm, frame.chunk_id, @intCast(ip), names[names_start .. names_start + count], count, .none);
     return dispatch(vm, frame, code, ip + 6, stop_depth);
 }
 
@@ -608,7 +608,7 @@ fn opBuildAttrsNamedPosSorted(vm: *VM, frame: *Frame, code: []const u8, ip: usiz
     if (names_start + count > names.len or pos_start + pos_count > table.len) return error.InvalidBytecode;
     // The registry outlives the heap, so literal attrsets can borrow this
     // immutable table slice without teaching runtime objects about chunks.
-    try objects.buildAttrsNamedSorted(vm, names[names_start .. names_start + count], count, .borrowed(table[pos_start .. pos_start + pos_count]));
+    try objects.buildAttrsNamedSorted(vm, frame.chunk_id, @intCast(ip), names[names_start .. names_start + count], count, .borrowed(table[pos_start .. pos_start + pos_count]));
     return dispatch(vm, frame, code, ip + 12, stop_depth);
 }
 
@@ -621,7 +621,7 @@ fn opBuildAttrsNamedPos(vm: *VM, frame: *Frame, code: []const u8, ip: usize, sto
     const names = frame.chunk_ptr.attr_names;
     const table = frame.chunk_ptr.attr_pos;
     if (names_start + count > names.len or pos_start + pos_count > table.len) return error.InvalidBytecode;
-    try objects.buildAttrsNamed(vm, names[names_start .. names_start + count], count, .borrowed(table[pos_start .. pos_start + pos_count]));
+    try objects.buildAttrsNamed(vm, frame.chunk_id, @intCast(ip), names[names_start .. names_start + count], count, .borrowed(table[pos_start .. pos_start + pos_count]));
     return dispatch(vm, frame, code, ip + 12, stop_depth);
 }
 
@@ -725,7 +725,7 @@ fn internOp(comptime operation: InternOp, comptime wide: bool) HandlerFn {
                 .has_attr_strict => {
                     const attrs = try force.forceValue(vm, vm.stack[vm.sp - 1]);
                     if (!attrs.isAttrs()) return trace.typeErrorExpected(vm, "attrs", attrs);
-                    vm.stack[vm.sp - 1] = Value.boolVal((try vm.heap.getAttrValueOpt(attrs.asObjectId(), name_id)) != null);
+                    vm.stack[vm.sp - 1] = Value.boolVal((try access.lookupAttrOpt(vm, attrs.asObjectId(), name_id)) != null);
                     return dispatch(vm, frame, code, ip + operand_len, stop_depth);
                 },
                 .lookup_with => {
@@ -1014,10 +1014,8 @@ fn opGetAttrDynamicOr(vm: *VM, frame: *Frame, code: []const u8, ip: usize, stop_
                 error.MissingAttribute => break :blk try force.forceValue(vm, default_val),
                 else => return err,
             };
-            break :blk vm.heap.getAttrValue(attrs.asObjectId(), name_id) catch |err| switch (err) {
-                error.MissingAttribute => try force.forceValue(vm, default_val),
-                else => return err,
-            };
+            break :blk (try access.lookupAttrOpt(vm, attrs.asObjectId(), name_id)) orelse
+                try force.forceValue(vm, default_val);
         };
         result = try force.forceValue(vm, result);
     }
@@ -1091,8 +1089,8 @@ fn attrBindOp(comptime wide: bool) HandlerFn {
             const attrs_id = attrs.asObjectId();
             if (allow_extra) {
                 const attrs_obj = vm.heap.get(attrs_id);
-                if (attrs_obj.tag() == .attrs) {
-                    const entries = vm.heap.attrsViewOf(attrs_obj.attrs.attrRange());
+                if (heap_mod.ObjectHeap.isFlatAttrs(attrs_obj)) {
+                    const entries = vm.heap.flatAttrsView(attrs_obj);
                     if (entries.len() > count * 4) {
                         // Large flat attrset (e.g. `pkgs` in `callPackage` /
                         // module calls): both `pairs` and `entries.names` are
@@ -1223,10 +1221,7 @@ fn argOrLitOp(comptime wide: bool) HandlerFn {
             const attrs = try force.forceValue(vm, vm.stack[vm.sp - 2]);
             var result: Value = default_val;
             if (attrs.isAttrs()) {
-                result = vm.heap.getAttrValue(attrs.asObjectId(), name_id) catch |err| switch (err) {
-                    error.MissingAttribute => default_val,
-                    else => return err,
-                };
+                result = (try access.lookupAttrOpt(vm, attrs.asObjectId(), name_id)) orelse default_val;
             }
             vm.sp -= 2;
             try stack.push(vm, result);

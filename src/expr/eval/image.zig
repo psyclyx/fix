@@ -38,6 +38,7 @@ const incremental_mod = @import("incremental.zig");
 const image_delta = @import("image_delta.zig");
 
 const heap_mod = runtime.heap;
+const shapes_mod = runtime.shapes;
 const ObjectHeap = heap_mod.ObjectHeap;
 const Object = heap_mod.Object;
 const Value = runtime.value.Value;
@@ -54,7 +55,7 @@ const page_size: usize = std.heap.page_size_min;
 const magic: [4]u8 = "FIXI".*;
 const footer_magic: [4]u8 = "END!".*;
 pub const checksum_seed: u64 = 0x1a6e_c4ec;
-const format_version: u32 = 16;
+const format_version: u32 = 17;
 
 pub const BaseSegLayout = struct {
     present: bool = false,
@@ -74,6 +75,10 @@ pub const BaseLayout = struct {
     objects_mapped_bytes: usize = 0,
     range_counts: [heap_mod.range_stores.len]u32 = @splat(0),
     range_segs: [heap_mod.range_stores.len][32]BaseSegLayout = @splat(@splat(.{})),
+    shape_entries_count: u32 = 0,
+    shape_entries_segs: [32]BaseSegLayout = @splat(.{}),
+    shape_names_count: u32 = 0,
+    shape_names_segs: [32]BaseSegLayout = @splat(.{}),
     inc_count: u32 = 0,
     inc_mapped_bytes: [6]usize = @splat(0),
     edges_seg: u32 = 0,
@@ -763,6 +768,7 @@ fn normalizeForSave(engine: *Engine) !void {
                     }
                 },
                 .attrs => try heap.internalizeAttrPositions(&object.attrs),
+                .shaped_attrs => try heap.internalizeShapedAttrPositions(&object.shaped_attrs),
                 .mapped_attrs => {
                     if (!try heap.internalizeMappedSlots(&object.mapped_attrs)) {
                         _ = try heap.flattenMappedAttrs(id);
@@ -1286,6 +1292,9 @@ fn writeHeap(
     var allocated = heap.collection.alloc_since_gc.load(.monotonic);
     for (heap.worker_locals) |*local| allocated += local.gc_alloc_pending;
     try meta.u64_(allocated);
+
+    try writeStableSegmentsPlain(sw, meta, shapes_mod.EntryStore, &heap.shapes.entries, heap.shapes.entries.count());
+    try writeStableSegmentsPlain(sw, meta, shapes_mod.NameStore, &heap.shapes.names, heap.shapes.names.count());
 }
 
 /// Write a synthesized dense array `[0, n)` coalescing consecutive non-zero
@@ -1987,6 +1996,39 @@ fn readHeap(in: *MetaIn, heap: *ObjectHeap, fd: std.posix.fd_t, mapped: []u8, ba
     heap.empty_attrs_id = if (empty_attrs == std.math.maxInt(u32)) null else empty_attrs;
     heap.collection.bootstrap_end = try in.u32_();
     heap.collection.alloc_since_gc.store(try in.u64_(), .monotonic);
+
+    try readPlainSegments(in, heap.allocator, shapes_mod.EntryStore, &heap.shapes.entries, fd, mapped, &base.shape_entries_count, &base.shape_entries_segs);
+    try readPlainSegments(in, heap.allocator, shapes_mod.NameStore, &heap.shapes.names, fd, mapped, &base.shape_names_count, &base.shape_names_segs);
+    heap.shapes.noteImageLoaded();
+}
+
+fn readPlainSegments(
+    in: *MetaIn,
+    allocator: std.mem.Allocator,
+    comptime Store: type,
+    store: *Store,
+    fd: std.posix.fd_t,
+    mapped: []u8,
+    out_count: *u32,
+    out_segs: *[32]BaseSegLayout,
+) !void {
+    if (store.count() != 0) return error.ImageMismatch;
+    const count = try in.u32_();
+    var segs_buf: [Store.segment_count]Store.SegmentMapInfo = undefined;
+    const segs = try readSegmentInfos(in, Store, &segs_buf);
+    for (segs) |info| {
+        try store.mapSegmentFromFile(allocator, fd, mapped, info);
+        const is_mapped = Store.canMapSegment(info.segment);
+        out_segs[info.segment] = .{
+            .present = true,
+            .mapped = is_mapped,
+            .len_slots = info.len_slots,
+            .p1_mapped_bytes = if (is_mapped and info.len_slots > 0) std.mem.alignForward(usize, @as(usize, info.len_slots) * @sizeOf(Store.Elem), page_size) else 0,
+            .p2_mapped_bytes = 0,
+        };
+    }
+    store.setLoadedCount(count);
+    out_count.* = count;
 }
 
 fn readIncremental(in: *MetaIn, heap: *ObjectHeap, fd: std.posix.fd_t, mapped: []u8, base: *BaseLayout) !void {

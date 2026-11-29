@@ -21,6 +21,7 @@ const shared = @import("shared.zig");
 const strings = @import("strings.zig");
 const string_context = @import("string_context.zig");
 const vm_force = @import("../force.zig");
+const vm_access = @import("../access.zig");
 const vm_strings = @import("../strings.zig");
 const equality = @import("../equality.zig");
 
@@ -161,12 +162,12 @@ pub fn jsonAttrsStringValue(self: *VM, attrs: Value) !?Value {
     const attrs_id = attrs.asObjectId();
 
     const to_string_id = try self.intern.wellKnown(.to_string);
-    if (try self.heap.getAttrValueOpt(attrs_id, to_string_id) != null) {
+    if (try vm_access.lookupAttrOpt(self, attrs_id, to_string_id) != null) {
         return try coerceStringContextValue(self, attrs);
     }
 
     const out_path_id = try self.intern.wellKnown(.out_path);
-    if (try self.heap.getAttrValueOpt(attrs_id, out_path_id) != null) {
+    if (try vm_access.lookupAttrOpt(self, attrs_id, out_path_id) != null) {
         return try coerceStringContextValue(self, attrs);
     }
     return null;
@@ -220,6 +221,19 @@ fn writeJsonAttrs(
     // evaluating option/attr subtrees immediately while this thread sorts.
     const view = try self.heap.materializeAttrs(id);
     vm_force.forceAttrsCoerceAccelerate(self, id, view.values);
+
+    if (self.heap.flatAttrsShapeId(id)) |shape_id| {
+        const lex = try self.heap.shapes.getOrBuildLexOrder(self.heap.allocator, self.intern, shape_id);
+        try writer.writeByte('{');
+        for (lex, 0..) |idx, i| {
+            if (i > 0) try writer.writeByte(',');
+            try shared.writeJsonString(writer, self.intern.get(view.names[idx]));
+            try writer.writeByte(':');
+            try writeJsonValueInner(self, writer, view.values[idx], seen, context);
+        }
+        try writer.writeByte('}');
+        return;
+    }
 
     const sorted = try sortedAttrEntries(self, Value.attrs(id));
     defer self.allocator.free(sorted);

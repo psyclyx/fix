@@ -29,6 +29,7 @@ const deferred_compile = @import("../compiler.zig").deferred;
 const image = @import("image.zig");
 
 const heap_mod = runtime.heap;
+const shapes_mod = runtime.shapes;
 const ObjectHeap = heap_mod.ObjectHeap;
 const Object = heap_mod.Object;
 const Value = runtime.value.Value;
@@ -43,7 +44,7 @@ const inc_rt = runtime.incremental;
 const page_size: usize = std.heap.page_size_min;
 const delta_magic: [4]u8 = "FIXD".*;
 const delta_footer_magic: [4]u8 = "DEND".*;
-const delta_format_version: u32 = 2;
+const delta_format_version: u32 = 3;
 
 /// Compact into a fresh base image if the consolidated delta exceeds 64 MiB.
 const delta_compact_bytes: usize = 64 << 20;
@@ -390,6 +391,7 @@ fn normalizeOneObject(allocator: std.mem.Allocator, heap: *ObjectHeap, inc: *inc
             }
         },
         .attrs => try heap.internalizeAttrPositions(&object.attrs),
+        .shaped_attrs => try heap.internalizeShapedAttrPositions(&object.shaped_attrs),
         .mapped_attrs => if (!try heap.internalizeMappedSlots(&object.mapped_attrs)) return false,
         else => {},
     }
@@ -828,6 +830,92 @@ fn writeHeapDelta(
     var allocated = heap.collection.alloc_since_gc.load(.monotonic);
     for (heap.worker_locals) |*local| allocated += local.gc_alloc_pending;
     try out.u64_(allocated);
+
+    try writePlainStoreDelta(out, shapes_mod.EntryStore, &heap.shapes.entries, base.shape_entries_count, &base.shape_entries_segs, scanner, dirty_scratch);
+    try writePlainStoreDelta(out, shapes_mod.NameStore, &heap.shapes.names, base.shape_names_count, &base.shape_names_segs, scanner, dirty_scratch);
+}
+
+fn writePlainStoreDelta(
+    out: *image.MetaOut,
+    comptime Store: type,
+    store: *Store,
+    base_count: u32,
+    base_segs: *const [32]image.BaseSegLayout,
+    scanner: *pagemap.Scanner,
+    dirty_scratch: *std.ArrayListUnmanaged(pagemap.PageRange),
+) !void {
+    const cur_count = store.count();
+    if (cur_count < base_count) return error.ImageCorrupt;
+    try out.u32_(cur_count);
+
+    var seg_count: u32 = 0;
+    if (cur_count > base_count) {
+        var start: u32 = 0;
+        var seg: u32 = 0;
+        while (start < cur_count) : (seg += 1) {
+            const len = @min(Store.segmentCap(seg), cur_count - start);
+            if (start + len > base_count and store.segmentBacked(seg)) seg_count += 1;
+            start += len;
+        }
+    }
+    try out.u32_(seg_count);
+    if (seg_count == 0) return;
+
+    var start: u32 = 0;
+    var seg: u32 = 0;
+    while (start < cur_count) : (seg += 1) {
+        const len = @min(Store.segmentCap(seg), cur_count - start);
+        if (start + len > base_count and store.segmentBacked(seg)) {
+            try out.u32_(seg);
+            try out.u32_(len);
+            const bseg = base_segs[seg];
+            if (bseg.present and bseg.mapped) {
+                try out.u8_(0);
+                const p1_total = @as(usize, len) * @sizeOf(Store.Elem);
+                const p1_span = @max(bseg.p1_mapped_bytes, p1_total);
+                const p1_bytes = store.mappedPlane1BytesMut(seg, p1_span);
+                try writeMappedDiff(out, scanner, dirty_scratch, p1_bytes, bseg.p1_mapped_bytes, p1_total);
+            } else {
+                try out.u8_(1);
+                const range: Store.Range = .{ .segment = seg, .offset = 0, .len = len };
+                try out.bytes(std.mem.sliceAsBytes(store.slice(range)));
+            }
+        }
+        start += len;
+    }
+}
+
+fn applyPlainStoreDelta(
+    in: *image.MetaIn,
+    allocator: std.mem.Allocator,
+    comptime Store: type,
+    store: *Store,
+    base_segs: *const [32]image.BaseSegLayout,
+) !void {
+    const cur_count = try in.u32_();
+    const seg_count = try in.u32_();
+    var k: u32 = 0;
+    while (k < seg_count) : (k += 1) {
+        const seg = try in.u32_();
+        const len = try in.u32_();
+        const mode = try in.u8_();
+        if (seg >= Store.segment_count or len > Store.segmentCap(seg)) return error.ImageCorrupt;
+        if (mode == 0) {
+            const bseg = base_segs[seg];
+            if (!bseg.present or !bseg.mapped) return error.ImageCorrupt;
+            const p1_total = @as(usize, len) * @sizeOf(Store.Elem);
+            const p1_span = @max(bseg.p1_mapped_bytes, p1_total);
+            try applyMappedDiff(in, store.mappedPlane1BytesMut(seg, p1_span), bseg.p1_mapped_bytes, p1_total);
+        } else if (mode == 1) {
+            if (!store.segmentBacked(seg)) try store.ensureSegmentForDelta(allocator, seg);
+            const range: Store.Range = .{ .segment = seg, .offset = 0, .len = len };
+            const p1_raw = try in.bytes();
+            const p1_dst = std.mem.sliceAsBytes(store.sliceMut(range));
+            if (p1_raw.len != p1_dst.len) return error.ImageCorrupt;
+            @memcpy(p1_dst, p1_raw);
+        } else return error.ImageCorrupt;
+    }
+    store.setLoadedCount(cur_count);
 }
 
 fn applyHeapDelta(in: *image.MetaIn, heap: *ObjectHeap, base: *const image.BaseLayout) !void {
@@ -901,6 +989,10 @@ fn applyHeapDelta(in: *image.MetaIn, heap: *ObjectHeap, base: *const image.BaseL
     heap.empty_attrs_id = if (empty_attrs == std.math.maxInt(u32)) null else empty_attrs;
     heap.collection.bootstrap_end = try in.u32_();
     heap.collection.alloc_since_gc.store(try in.u64_(), .monotonic);
+
+    try applyPlainStoreDelta(in, heap.allocator, shapes_mod.EntryStore, &heap.shapes.entries, &base.shape_entries_segs);
+    try applyPlainStoreDelta(in, heap.allocator, shapes_mod.NameStore, &heap.shapes.names, &base.shape_names_segs);
+    heap.shapes.noteImageLoaded();
 }
 
 fn sliceAsAlignedBytesMut(comptime T: type, s: []T, byte_len: usize) []align(page_size) u8 {

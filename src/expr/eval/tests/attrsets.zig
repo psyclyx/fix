@@ -1,6 +1,7 @@
 const std = @import("std");
 const std_testing = std.testing;
 const renderForTest = @import("../test_helpers.zig").renderForTest;
+const renderPathForTest = @import("../test_helpers.zig").renderPathForTest;
 
 test "hasAttr and getAttr reject non-attrs and non-string names" {
     try std_testing.expectError(error.TypeError, renderForTest("builtins.hasAttr \"a\" 1"));
@@ -76,4 +77,49 @@ test "removeAttrs and intersectAttrs on empty attrsets" {
     const intersected = try renderForTest("builtins.intersectAttrs { } { a = 1; }");
     defer std_testing.allocator.free(intersected);
     try std_testing.expectEqualStrings("{ }", intersected);
+}
+
+test "shaped attrsets preserve Shape IC positive/negative hits, MergePlans, lex order, equality, and positions" {
+    // Exercise repeated shaped literals, Shape IC hits & negative hits (`?`, `or`, `hasAttr`),
+    // cached MergePlans for both `//` and strict nested-literal merges, cached lex order (`toJSON`,
+    // `attrNames`, `attrValues`), `mapAttrs` + `intersectAttrs` shape inheritance, and `==`.
+    const expr =
+        \\let
+        \\  mk = i: { z = i; a = i * 2; m = { k = i; }; };
+        \\  xs = builtins.genList mk 20;
+        \\  merged = builtins.map (r: (r // { a = r.a + 1; b = 7; })) xs;
+        \\  strictMerged = builtins.map (i: { a = i; sub.x = i; sub.${"y"} = i + 1; }) (builtins.genList (i: i) 8);
+        \\  f = { z, a, ... }: z + a;
+        \\  fa = builtins.functionArgs f;
+        \\  inter = builtins.intersectAttrs fa (builtins.head xs);
+        \\  mapped = builtins.mapAttrs (_: v: v) (builtins.head xs);
+        \\in builtins.toJSON {
+        \\  ic_pos = builtins.foldl' (acc: r: acc + r.a + r.z) 0 xs;
+        \\  ic_neg = builtins.all (r: !(r ? missing) && (r.missing or 99) == 99 && !(builtins.hasAttr "nope" r)) xs;
+        \\  merge_sum = builtins.foldl' (acc: r: acc + r.a + r.b + r.z) 0 merged;
+        \\  strict_sum = builtins.foldl' (acc: r: acc + r.sub.x + r.sub.y) 0 strictMerged;
+        \\  eq_same = (mk 3) == (mk 3);
+        \\  eq_diff_val = (mk 3) == (mk 4);
+        \\  eq_diff_shape = (mk 3) == { z = 3; a = 6; };
+        \\  names_lex = builtins.attrNames (builtins.head merged);
+        \\  vals_lex = builtins.attrValues { z = 3; a = 1; m = 2; };
+        \\  json = builtins.toJSON { z = 3; a = 1; m = { d = 4; c = 2; }; };
+        \\  inter_ok = inter == { a = 0; z = 0; };
+        \\  mapped_ok = mapped == (builtins.head xs);
+        \\  pos_ok = (builtins.unsafeGetAttrPos "a" (builtins.head strictMerged)).line != 0;
+        \\}
+    ;
+    const out = try renderPathForTest(expr, "/test/shaped.nix");
+    defer std_testing.allocator.free(out);
+    try std_testing.expectEqualStrings(
+        "\"{\\\"eq_diff_shape\\\":false,\\\"eq_diff_val\\\":false,\\\"eq_same\\\":true,\\\"ic_neg\\\":true,\\\"ic_pos\\\":570,\\\"inter_ok\\\":true,\\\"json\\\":\\\"{\\\\\\\"a\\\\\\\":1,\\\\\\\"m\\\\\\\":{\\\\\\\"c\\\\\\\":2,\\\\\\\"d\\\\\\\":4},\\\\\\\"z\\\\\\\":3}\\\",\\\"mapped_ok\\\":true,\\\"merge_sum\\\":730,\\\"names_lex\\\":[\\\"a\\\",\\\"b\\\",\\\"m\\\",\\\"z\\\"],\\\"pos_ok\\\":true,\\\"strict_sum\\\":64,\\\"vals_lex\\\":[1,2,3]}\"",
+        out,
+    );
+}
+
+test "shaped strict merge still reports duplicate attribute error on colliding non-attrs" {
+    try std_testing.expectError(
+        error.DuplicateAttribute,
+        renderForTest("{ a = 1; ${\"a\"} = 2; }"),
+    );
 }
