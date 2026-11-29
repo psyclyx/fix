@@ -263,40 +263,49 @@ with `fix repl --no-tui` when an alternate-screen interface is undesirable.
 
 ## Performance
 
-The chart and tables are point-in-time measurements from pinned inputs, not a
+The charts and tables are point-in-time measurements from pinned inputs, not a
 claim that `fix` wins every workload. They compare wall-clock evaluation time
-across synthetic stress tests, real NixOS and Home Manager configurations, and
-JSON-producing workloads. Within each panel, incremental rows sit above the
-dashed rule and rank against each other, while fresh-evaluation rows sit below
-the rule and rank against each other (`1st` is fastest in each tier); all bars
-share the same linear scale from zero. The harness defaults to five recorded
-runs.
+and peak resident memory (RSS) across synthetic stress tests, real NixOS and
+Home Manager configurations, and JSON-producing workloads. Within each panel,
+incremental rows sit above the dashed rule and rank against each other, while
+fresh-evaluation rows sit below the rule and rank against each other (`1st` is
+best in each tier); all bars share the same linear scale from zero. The harness
+defaults to five recorded runs.
 
-Every evaluator runs in its best default configuration, with incremental and
-compile/IR caches exposed explicitly rather than baked invisibly into one
-number. `fix (inc)` is `fix eval --incremental` resuming from its persistent
-Adapton heap image, and `iets (inc)` is [iets](https://github.com/numtide/iets)
-with its default tracing cache enabled (both seeded once before timed runs).
-`fix (warm)` and `fix (cold)` are fix at its automatic worker count with the
-persistent compile cache warm (populated by a warmup run) or cold (the cache
-directory is wiped before every timed run). `iets (warm)` and `iets (cold)` are
-`iets` with its tracing cache disabled (`--no-tracing-cache`) and its
-compiled-file IR cache warm or cold. `nix` and `lix` are the pinned CppNix and
-Lix; `detsys` is [Determinate Nix](https://github.com/DeterminateSystems/nix-src)
-with `--eval-cores 0` (all cores). The realworld suite adds two lanes:
-`all-configs` (every configuration passed on a single command line, where a
-parallel evaluator can overlap independent evaluations; `iets` is omitted
-because `iets eval` accepts one file per invocation) and `nixos-edit` (a
-single-line `networking.hostName` edit before every run, measuring real edit
-propagation alongside no-change re-evaluation). Every harness run
-(`./bench/run`) writes a `provenance.md` next to the results recording the
-date, hardware, run settings, tool versions, pins, and measured commit —
-reproduce and compare against your own hardware rather than trusting these
-numbers.
+Every evaluator runs in its best default configuration, with incremental,
+GC-off, and compile/IR caches exposed explicitly rather than baked invisibly
+into one number. `fix (inc)` is `fix eval --incremental` resuming from its
+persistent Adapton heap image, and `iets (inc)` is
+[iets](https://github.com/numtide/iets) with its default tracing cache enabled
+(both seeded once before timed runs). `fix (warm)`, `fix (no-gc)`, and
+`fix (cold)` are fix at its automatic worker count with the persistent compile
+cache warm (populated by a warmup run), warm with collection disabled
+(`--gc-budget 0`; default `fix` lazily arms GC at 1 GiB of heap, so only
+multi-config evaluations cross it), or cold (the cache directory is wiped
+before every timed run). `iets (warm)` and `iets (cold)` are `iets` with its
+tracing cache disabled (`--no-tracing-cache`) and its compiled-file IR cache
+warm or cold. `nix` and `lix` are the pinned CppNix and Lix; `detsys` is
+[Determinate Nix](https://github.com/DeterminateSystems/nix-src) with
+`--eval-cores 0` (all cores). The realworld suite adds two lanes: `all-configs`
+(every configuration passed on a single command line, where a parallel
+evaluator can overlap independent evaluations; `iets` is omitted because
+`iets eval` accepts one file per invocation) and `nixos-edit` (a single-line
+`networking.hostName` edit before every run, measuring real edit propagation
+alongside no-change re-evaluation). Every harness run (`./bench/run`) writes a
+`provenance.md` next to the results recording the date, hardware, run settings,
+tool versions, pins, and measured commit — reproduce and compare against your
+own hardware rather than trusting these numbers.
 
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="bench/results/summary-cd993d77-dark.png">
   <img alt="fix evaluator benchmark summary" src="bench/results/summary-cd993d77.png">
+</picture>
+
+### Peak memory (RSS)
+
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="bench/results/memory-cd993d77-dark.png">
+  <img alt="fix evaluator peak RSS summary" src="bench/results/memory-cd993d77.png">
 </picture>
 
 The data behind the chart lives in [`bench/results/`](bench/results/):

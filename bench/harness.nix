@@ -54,6 +54,7 @@
       in [
         "fix (inc)|fix|${base} --incremental${fileArg}"
         "fix (warm)|fix|${base} --compile-cache-dir @CACHE_WARM@${fileArg}"
+        "fix (no-gc)|fix|${base} --gc-budget 0 --compile-cache-dir @CACHE_WARM@${fileArg}"
         "fix (cold)|fix|${base} --compile-cache-dir @CACHE_COLD@${fileArg}"
       ]
     );
@@ -238,11 +239,12 @@ in
                             prefix a rule with - to exclude it. If every rule
                             is negative, all tools start included.
                             Default rows: fix (inc), iets (inc), fix (warm),
-                            fix (cold), iets (warm), iets (cold), nix, lix,
-                            detsys — every tool in its best default
-                            configuration, with incremental and compile/IR cache
-                            regimes made explicit (inc is seeded once before
-                            timed runs; cold is wiped before every timed run).
+                            fix (no-gc), fix (cold), iets (warm), iets (cold),
+                            nix, lix, detsys — every tool in its best default
+                            configuration, with incremental, GC-off
+                            (`--gc-budget 0`), and compile/IR cache regimes made
+                            explicit (inc is seeded once before timed runs; cold
+                            is wiped before every timed run).
                             Groups: fix, iets, detsys
                             Examples: TOOLS=fix,iets,lix
                                       TOOLS='fix (inc)','fix (warm)',detsys
@@ -609,21 +611,24 @@ in
       done
 
       unified_stem="summary"
+      memory_stem="memory"
       if [[ -n "''${FIX_BENCH_COMMIT:-}" && "$FIX_BENCH_COMMIT" != unknown ]]; then
         unified_stem="summary-$FIX_BENCH_COMMIT"
+        memory_stem="memory-$FIX_BENCH_COMMIT"
       fi
-      rm -f -- "$out"/summary*.png "$out"/summary*.svg
+      rm -f -- "$out"/summary*.png "$out"/summary*.svg "$out"/memory*.png "$out"/memory*.svg
       python3 ${./render.py} \
         --suite "all selected suites" \
         --unified \
         --stem "$unified_stem" \
+        --memory-stem "$memory_stem" \
         --output-dir "$out" \
         "''${all_json_files[@]}"
 
       echo "benchmark results: $out"
       echo "unified charts:"
-      find "$out" -mindepth 1 -maxdepth 1 -name 'summary*' -print | sort
+      find "$out" -mindepth 1 -maxdepth 1 \( -name 'summary*' -o -name 'memory*' \) -print | sort
       echo "suite charts:"
-      find "$out" -mindepth 2 -maxdepth 2 -name 'summary*' -print | sort
+      find "$out" -mindepth 2 -maxdepth 2 \( -name 'summary*' -o -name 'memory*' \) -print | sort
     '';
   }

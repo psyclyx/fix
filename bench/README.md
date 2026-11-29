@@ -7,14 +7,15 @@ The benchmark harness has three independent suites:
 - `json`: wide result trees evaluated and serialized as JSON.
 
 Each suite compares one row per evaluator, each in its best default
-configuration, with incremental and compile-cache regimes exposed explicitly:
-`fix (inc)` (`--incremental` persistent heap image, seeded once before timed
-runs), `iets (inc)` ([`iets`](https://github.com/numtide/iets) with its default
-tracing cache enabled, seeded once before timed runs), `fix (warm)` /
-`fix (cold)` (automatic worker count, with the persistent compile cache warm or
-wiped before every timed run), `iets (warm)` / `iets (cold)` (`--no-tracing-cache`,
-with its compiled-file IR cache warm or wiped before every timed run), `nix`,
-`lix`, and `detsys` (`--eval-cores 0`). The realworld suite adds two extra
+configuration, with incremental, GC-off, and compile-cache regimes exposed
+explicitly: `fix (inc)` (`--incremental` persistent heap image, seeded once
+before timed runs), `iets (inc)` ([`iets`](https://github.com/numtide/iets)
+with its default tracing cache enabled, seeded once before timed runs),
+`fix (warm)` / `fix (no-gc)` / `fix (cold)` (automatic worker count, with the
+persistent compile cache warm, warm + `--gc-budget 0`, or wiped before every
+timed run), `iets (warm)` / `iets (cold)` (`--no-tracing-cache`, with its
+compiled-file IR cache warm or wiped before every timed run), `nix`, `lix`, and
+`detsys` (`--eval-cores 0`). The realworld suite adds two extra
 lanes: `all-configs` — every configuration on one command line, where a
 parallel evaluator can overlap independent evaluations (`iets` is omitted from
 `all-configs` because `iets eval` accepts one file per invocation) — and
@@ -42,8 +43,9 @@ $ ./bench/run
 With no suite argument, all suites run (`./bench/run torture` etc. narrows).
 The result tree contains `provenance.md` (date, CPU/memory/kernel, run
 settings, tool versions, pinned inputs, and the measured commit — published
-numbers should always cite it), transparent light/dark summary charts
-(`summary-<commit>.png` / `summary-<commit>-dark.png`, commit-stamped to bust
+numbers should always cite it), transparent light/dark wall-time and peak-RSS
+summary charts (`summary-<commit>.png` / `summary-<commit>-dark.png` and
+`memory-<commit>.png` / `memory-<commit>-dark.png`, commit-stamped to bust
 GitHub's image cache and updated in the README automatically by `./bench/run`),
 and per-suite directories of Hyperfine Markdown and JSON. Useful
 environment variables are:
@@ -58,7 +60,7 @@ environment variables are:
   hugetlb pages required before each run when a pool is configured. It defaults
   to 1024 (2 GiB); set it to 0 to disable the capacity check. Other programs may
   use the pool as long as this much capacity remains available.
-- With no `TOOLS` selector, all nine rows run. `TOOLS` selects rows by group
+- With no `TOOLS` selector, all ten rows run. `TOOLS` selects rows by group
   (`fix`, `iets`, `detsys`), exact name (`TOOLS='fix (inc)','fix (warm)',iets`),
   or `/ERE/` regex; a leading `-` excludes (`TOOLS=-lix`). `./bench/run`
   recognizes fix-only selector lists and builds the lightweight `benchFix`

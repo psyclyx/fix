@@ -43,5 +43,7 @@ if [[ "$default_out" -eq 1 && "$commit" != unknown ]]; then
   sed -i \
     -e "s|srcset=\"bench/results/summary[^\"]*\"|srcset=\"bench/results/summary-$commit-dark.png\"|" \
     -e "s|src=\"bench/results/summary[^\"]*\"|src=\"bench/results/summary-$commit.png\"|" \
+    -e "s|srcset=\"bench/results/memory[^\"]*\"|srcset=\"bench/results/memory-$commit-dark.png\"|" \
+    -e "s|src=\"bench/results/memory[^\"]*\"|src=\"bench/results/memory-$commit.png\"|" \
     "$repo/README.md"
 fi
