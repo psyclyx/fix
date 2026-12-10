@@ -13,6 +13,7 @@ const source_paths = @import("store").realization.source_path;
 
 const closures = @import("closures.zig");
 const force = @import("force.zig");
+const purity = @import("builtins/purity.zig");
 const builtin_strings = @import("builtins/strings.zig");
 const context_merge = @import("context_merge.zig");
 const trace = @import("trace.zig");
@@ -790,6 +791,7 @@ pub fn sourcePathStringValue(self: *VM, path_id: InternId) !Value {
         };
         return Value.contextString(try self.heap.addContextStringEntries(path_id, &entries));
     }
+    try purity.enforceReadPath(self, path);
     if (!try self.files.pathExists(path)) return error.FileNotFound;
     const store_path = try source_paths.storePathForSourceValue(self.allocator, self.realization, self.files, path);
     defer self.allocator.free(store_path);
@@ -805,6 +807,7 @@ pub fn appendStringContext(self: *VM, context: *std.ArrayListUnmanaged(heap_mod.
         .string, .heap_string => {},
         .path => {
             const path = self.intern.get(value.asInternId());
+            try purity.enforceReadPath(self, path);
             if (!try self.files.pathExists(path)) return error.FileNotFound;
             try context_merge.appendContextEntry(self, context, value.asInternId(), try pathContextValue(self));
         },

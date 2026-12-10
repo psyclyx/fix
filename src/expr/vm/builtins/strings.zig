@@ -15,6 +15,7 @@ const numeric = @import("runtime").numeric;
 const source_paths = @import("store").realization.source_path;
 const string_context = @import("string_context.zig");
 const deforestation = @import("deforestation.zig");
+const purity = @import("purity.zig");
 const vm_force = @import("../force.zig");
 const vm_strings = @import("../strings.zig");
 const vm_closures = @import("../closures.zig");
@@ -190,6 +191,7 @@ pub fn coerceWithoutCopy(self: *VM, arg: Value) anyerror!Value {
 pub fn sourcePathStringValue(self: *VM, path_id: InternId) !Value {
     const path = self.intern.get(path_id);
     if (!std.fs.path.isAbsolute(path)) return string_context.contextStringWithPath(self, path_id);
+    try purity.enforceReadPath(self, path);
     if (!try self.files.pathExists(path)) return error.FileNotFound;
     const store_path = try source_paths.storePathForSourceValue(self.allocator, self.realization, self.files, path);
     defer self.allocator.free(store_path);
