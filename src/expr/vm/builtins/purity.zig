@@ -32,9 +32,13 @@ fn under(path: []const u8, root: []const u8) bool {
 /// `import`/…) to the store, the flake's own source tree(s), and the synthetic
 /// corepkgs sources (`import <nix/fetchurl.nix>` is pure — there is no on-disk
 /// file to confine).
+///
+/// The fetch cache is allowed too: without store writes a fetched tree's
+/// `outPath` is its cache path, standing in for the store path Nix would use.
 pub fn enforceReadPath(self: *VM, path: []const u8) !void {
     if (!self.policy.pure_eval) return;
     if (under(path, self.realization.store_dir)) return;
+    if (self.fetchers.cache_root) |root| if (under(path, root)) return;
     if (corepkgs.source(path) != null) return;
     for (self.policy.allowed_path_roots) |root| if (under(path, root)) return;
     return restrict(self, "access to absolute path '{s}' is forbidden in pure evaluation mode (use --impure to allow)", .{path});

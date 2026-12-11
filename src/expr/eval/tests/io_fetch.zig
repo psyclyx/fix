@@ -1119,9 +1119,23 @@ test "pure evaluation sandboxes env, out-of-tree reads, search paths, and unlock
     try std.testing.expectEqualStrings("INSIDE", ev.intern.get(in_val.asInternId()));
     try std.testing.expectError(error.RestrictedInPureEval, ev.evaluate("builtins.readFile \"/etc/hostname\""));
 
-    // currentSystem / currentTime are unavailable in pure eval.
-    try std.testing.expectError(error.RestrictedInPureEval, ev.evaluate("builtins.currentSystem"));
-    try std.testing.expectError(error.RestrictedInPureEval, ev.evaluate("builtins.currentTime"));
+    // The fetch cache is readable: plain-eval fetched trees live there.
+    try tmp.dir.createDirPath(std.testing.io, "fetch-cache");
+    try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "fetch-cache/f.txt", .data = "CACHED" });
+    const cache_root = try std.fs.path.join(std.testing.allocator, &.{ dir, "fetch-cache" });
+    defer std.testing.allocator.free(cache_root);
+    try ev.setPureEval(true, &.{});
+    try ev.sources.fetchers.setCacheRoot(cache_root);
+    const cached_src = try std.fmt.allocPrint(std.testing.allocator, "builtins.readFile \"{s}/f.txt\"", .{cache_root});
+    defer std.testing.allocator.free(cached_src);
+    const cached_val = try ev.evaluate(cached_src);
+    try std.testing.expectEqualStrings("CACHED", ev.intern.get(cached_val.asInternId()));
+    try ev.setPureEval(true, &.{dir});
+
+    // currentSystem / currentTime are absent in pure eval, as in Nix.
+    try std.testing.expect(!(try ev.evaluate("builtins ? currentSystem || builtins ? currentTime")).asBool());
+    try std.testing.expectError(error.MissingAttribute, ev.evaluate("builtins.currentSystem"));
+    try std.testing.expectError(error.MissingAttribute, ev.evaluate("builtins.currentTime"));
 
     // Search-path lookups and unlocked fetches are forbidden — but the
     // synthetic corepkgs `<nix/fetchurl.nix>` stays importable (it resolves to
