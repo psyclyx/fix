@@ -6,6 +6,7 @@ const Value = @import("runtime").value.Value;
 const FileCache = @import("store").FileCache;
 const RealizationStore = @import("store").RealizationStore;
 const path_ops = @import("runtime").paths;
+const derivation = @import("store").derivation;
 const helpers = @import("../test_helpers.zig");
 const renderForTest = helpers.renderForTest;
 const renderWithFetchTree = helpers.renderWithFetchTree;
@@ -793,6 +794,60 @@ test "getFlake resolves inputs from flake.lock (transitive + follows + diamond)"
     const lmd_src = try std.fmt.allocPrint(std.testing.allocator, "(builtins.getFlake \"path:{s}\").inputs.c.lastModifiedDate", .{dir_r});
     defer std.testing.allocator.free(lmd_src);
     try std.testing.expectEqualStrings("20220415052000", ev.intern.get((try ev.evaluate(lmd_src)).asInternId()));
+}
+
+test "plain eval uses a locked input already in the store instead of fetching" {
+    // The locked git url is unreachable; resolving the input must come from the
+    // narHash-named store path, without store writes (`fix eval`).
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.createDirPath(std.testing.io, "root");
+    try tmp.dir.createDirPath(std.testing.io, "store");
+
+    const cwd = try std.process.currentPathAlloc(std.testing.io, std.testing.allocator);
+    defer std.testing.allocator.free(cwd);
+    const base = try std.fs.path.resolve(std.testing.allocator, &.{ cwd, ".zig-cache", "tmp", &tmp.sub_path });
+    defer std.testing.allocator.free(base);
+    const store_dir = try std.fs.path.join(std.testing.allocator, &.{ base, "store" });
+    defer std.testing.allocator.free(store_dir);
+    const root_dir = try std.fs.path.join(std.testing.allocator, &.{ base, "root" });
+    defer std.testing.allocator.free(root_dir);
+
+    const nar_hash = "sha256-SLZVt2DtRKmyrjPJcvnjX857WL7uzq3M2P2+nOSuA+g=";
+    const hex = try derivation.hashToBase16(std.testing.allocator, "sha256", nar_hash);
+    defer std.testing.allocator.free(hex);
+    const input_path = try derivation.sourcePath(std.testing.allocator, store_dir, "source", hex);
+    defer std.testing.allocator.free(input_path);
+    const input_rel = try std.fs.path.join(std.testing.allocator, &.{ "store", std.fs.path.basename(input_path) });
+    defer std.testing.allocator.free(input_rel);
+    try tmp.dir.createDirPath(std.testing.io, input_rel);
+    const input_file = try std.fs.path.join(std.testing.allocator, &.{ input_rel, "v.txt" });
+    defer std.testing.allocator.free(input_file);
+    try tmp.dir.writeFile(std.testing.io, .{ .sub_path = input_file, .data = "FROM-STORE" });
+
+    try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "root/flake.nix", .data =
+        \\{ inputs.w = { url = "git+file:///nonexistent/w"; flake = false; };
+        \\  outputs = i: { v = builtins.readFile "${i.w}/v.txt"; }; }
+    });
+    const lock = try std.fmt.allocPrint(std.testing.allocator,
+        \\{{ "nodes": {{
+        \\  "root": {{ "inputs": {{ "w": "w" }} }},
+        \\  "w": {{ "flake": false, "locked": {{ "type": "git", "url": "file:///nonexistent/w", "narHash": "{s}", "rev": "6b9e77a289bf1270bc129dedbfe779c8007a0fb1", "revCount": 5, "lastModified": 1795470787 }}, "original": {{ "type": "git", "url": "file:///nonexistent/w" }} }}
+        \\}}, "root": "root", "version": 7 }}
+    , .{nar_hash});
+    defer std.testing.allocator.free(lock);
+    try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "root/flake.lock", .data = lock });
+
+    var ev = try Engine.init(std.testing.allocator, .{ .worker_count = 0 });
+    defer ev.deinit();
+    ev.setFileIo(std.testing.io);
+    ev.store.realization.store_dir = store_dir;
+    ev.policy.flakes_enabled = true;
+    try ev.setPureEval(true, &.{root_dir});
+
+    const src = try std.fmt.allocPrint(std.testing.allocator, "(builtins.getFlake \"path:{s}\").v", .{root_dir});
+    defer std.testing.allocator.free(src);
+    try std.testing.expectEqualStrings("FROM-STORE", ev.intern.get((try ev.evaluate(src)).asInternId()));
 }
 
 test "getFlake resolves inputs from flake.nix when there is no lock" {
