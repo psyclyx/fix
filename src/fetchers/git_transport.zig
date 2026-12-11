@@ -30,6 +30,8 @@ pub const Result = struct {
     rev_count: i64,
     last_modified: i64,
     last_modified_date: [14]u8,
+    /// The snapshot is a worktree whose tracked content differs from `rev`.
+    dirty: bool = false,
 };
 
 /// Every fault this file reports through `materialize` or `snapshotLocal`,
@@ -90,12 +92,102 @@ pub fn snapshotLocal(
     const commit_info = try readCommitInfo(allocator, &repo, commit_oid, &diag);
 
     try std.Io.Dir.cwd().createDirPath(io, destination);
+    var dirty = false;
     if (rev != null) {
         try exportCommit(allocator, io, &repo, commit_info.tree, repository_path, destination, submodules, &diag);
     } else {
         try copyTrackedWorktree(allocator, io, &repo, repository_path, destination, submodules);
+        dirty = !(try snapshotTreeOid(allocator, io, &repo, destination)).eql(commit_info.tree);
     }
-    return resultFromCommit(allocator, &repo, commit_oid, commit_info.committer_when, shallow, &diag);
+    var result = try resultFromCommit(allocator, &repo, commit_oid, commit_info.committer_when, shallow, &diag);
+    result.dirty = dirty;
+    return result;
+}
+
+const TreeItem = struct { path: []const u8, mode: ziggit.FileMode, oid: ziggit.Oid };
+
+/// The git tree id of a `copyTrackedWorktree` snapshot: index paths, with
+/// content and mode read back from `snapshot_root`. Paths missing from the
+/// snapshot (deleted in the worktree) are left out; gitlinks keep their
+/// index oid.
+fn snapshotTreeOid(allocator: std.mem.Allocator, io: std.Io, repo: *ziggit.Repository, snapshot_root: []const u8) !ziggit.Oid {
+    var items: std.ArrayListUnmanaged(TreeItem) = .empty;
+    defer items.deinit(allocator);
+    var index_opt: ?ziggit.WorktreeIndex = ziggit.WorktreeIndex.open(allocator, io, repo.layout.git_dir, repo.format) catch |err| switch (err) {
+        error.IndexNotFound => null,
+        else => return mapError(err),
+    };
+    defer if (index_opt) |*index| index.deinit();
+    if (index_opt) |index| for (index.entries) |entry| {
+        if (entry.stage != .merged) continue;
+        if (entry.mode == .gitlink) {
+            try items.append(allocator, .{ .path = entry.path, .mode = .gitlink, .oid = entry.oid });
+            continue;
+        }
+        const path = try std.fs.path.join(allocator, &.{ snapshot_root, entry.path });
+        defer allocator.free(path);
+        const stat = std.Io.Dir.cwd().statFile(io, path, .{ .follow_symlinks = false }) catch continue;
+        var hasher = ziggit.Hasher.init(repo.format);
+        var header_buf: [32]u8 = undefined;
+        const mode: ziggit.FileMode = switch (stat.kind) {
+            .sym_link => blk: {
+                var target_buffer: [std.fs.max_path_bytes]u8 = undefined;
+                const length = std.Io.Dir.readLinkAbsolute(io, path, &target_buffer) catch return error.FetchGitFailed;
+                hasher.update(std.fmt.bufPrint(&header_buf, "blob {d}\x00", .{length}) catch unreachable);
+                hasher.update(target_buffer[0..length]);
+                break :blk .symlink;
+            },
+            .file => blk: {
+                var file = std.Io.Dir.cwd().openFile(io, path, .{}) catch return error.FetchGitFailed;
+                defer file.close(io);
+                hasher.update(std.fmt.bufPrint(&header_buf, "blob {d}\x00", .{stat.size}) catch unreachable);
+                var read_buffer: [8192]u8 = undefined;
+                var reader = file.reader(io, &read_buffer);
+                while (true) {
+                    const chunk = reader.interface.peekGreedy(1) catch |err| switch (err) {
+                        error.EndOfStream => break,
+                        else => return error.FetchGitFailed,
+                    };
+                    hasher.update(chunk);
+                    reader.interface.toss(chunk.len);
+                }
+                const executable = @TypeOf(stat.permissions).has_executable_bit and stat.permissions.toMode() & 0o100 != 0;
+                break :blk if (executable) .blob_executable else .blob;
+            },
+            else => continue,
+        };
+        try items.append(allocator, .{ .path = entry.path, .mode = mode, .oid = hasher.final() });
+    };
+    return treeOid(allocator, repo.format, items.items, 0);
+}
+
+/// Hash the tree of `items` (all sharing the first `prefix_len` path bytes).
+/// Index order is git tree order, so each directory is a contiguous run.
+fn treeOid(allocator: std.mem.Allocator, format: ziggit.Format, items: []const TreeItem, prefix_len: usize) !ziggit.Oid {
+    var body: std.ArrayListUnmanaged(u8) = .empty;
+    defer body.deinit(allocator);
+    var i: usize = 0;
+    while (i < items.len) {
+        const rest = items[i].path[prefix_len..];
+        if (std.mem.indexOfScalar(u8, rest, '/')) |slash| {
+            const dir = rest[0 .. slash + 1];
+            var j = i + 1;
+            while (j < items.len and std.mem.startsWith(u8, items[j].path[prefix_len..], dir)) j += 1;
+            const sub = try treeOid(allocator, format, items[i..j], prefix_len + dir.len);
+            try body.print(allocator, "40000 {s}\x00", .{dir[0..slash]});
+            try body.appendSlice(allocator, sub.slice());
+            i = j;
+        } else {
+            try body.print(allocator, "{o} {s}\x00", .{ @intFromEnum(items[i].mode), rest });
+            try body.appendSlice(allocator, items[i].oid.slice());
+            i += 1;
+        }
+    }
+    var hasher = ziggit.Hasher.init(format);
+    var header_buf: [32]u8 = undefined;
+    hasher.update(std.fmt.bufPrint(&header_buf, "tree {d}\x00", .{body.items.len}) catch unreachable);
+    hasher.update(body.items);
+    return hasher.final();
 }
 
 /// Clone or refresh a worktree, resolve the requested commit, then cleanly
@@ -337,7 +429,7 @@ fn copyTrackedWorktree(
                 try std.Io.Dir.cwd().createDirPath(io, parent);
                 var target_buffer: [std.fs.max_path_bytes]u8 = undefined;
                 const length = try std.Io.Dir.readLinkAbsolute(io, source, &target_buffer);
-                try std.Io.Dir.symLinkAbsolute(io, target_buffer[0..length], destination, .{});
+                try std.Io.Dir.cwd().symLink(io, target_buffer[0..length], destination, .{});
             },
             .file => try std.Io.Dir.copyFileAbsolute(source, destination, io, .{ .make_path = true }),
             else => {},
@@ -421,7 +513,7 @@ fn exportTree(
                 try std.Io.Dir.cwd().createDirPath(io, parent);
                 const link_target = repo.odb.readAlloc(allocator, entry.oid, max_symlink_target_len, diag) catch |err| return mapError(err);
                 defer allocator.free(link_target);
-                try std.Io.Dir.symLinkAbsolute(io, link_target, destination, .{});
+                try std.Io.Dir.cwd().symLink(io, link_target, destination, .{});
             },
             .gitlink => {
                 try std.Io.Dir.cwd().createDirPath(io, destination);
@@ -1067,4 +1159,45 @@ test "an unpinned snapshot keeps dirty tracked edits and excludes untracked file
     try testing.expectError(error.FileNotFound, dir.statFile(testing.io, "untracked", .{}));
     // Repository metadata is never part of a snapshot.
     try testing.expectError(error.FileNotFound, dir.statFile(testing.io, ".git", .{}));
+}
+
+test "an unpinned snapshot reports dirty only for tracked changes" {
+    const testing = std.testing;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.createDirPath(testing.io, "source/a");
+    try tmp.dir.writeFile(testing.io, .{ .sub_path = "source/a/deep", .data = "deep" });
+    try tmp.dir.writeFile(testing.io, .{ .sub_path = "source/top", .data = "top" });
+    {
+        var file = try tmp.dir.createFile(testing.io, "source/run", .{ .permissions = .executable_file });
+        file.close(testing.io);
+    }
+    try tmp.dir.symLink(testing.io, "top", "source/link", .{});
+    const source = try tmp.dir.realPathFileAlloc(testing.io, "source", testing.allocator);
+    defer testing.allocator.free(source);
+    const root = try tmp.dir.realPathFileAlloc(testing.io, ".", testing.allocator);
+    defer testing.allocator.free(root);
+    try createTestCommit(testing.allocator, testing.io, source, "one");
+
+    const cases = [_]struct { name: []const u8, dirty: bool }{
+        .{ .name = "clean", .dirty = false },
+        .{ .name = "untracked", .dirty = false },
+        .{ .name = "edited", .dirty = true },
+        .{ .name = "deleted", .dirty = true },
+    };
+    for (cases) |case| {
+        if (std.mem.eql(u8, case.name, "untracked")) try tmp.dir.writeFile(testing.io, .{ .sub_path = "source/new", .data = "x" });
+        if (std.mem.eql(u8, case.name, "edited")) try tmp.dir.writeFile(testing.io, .{ .sub_path = "source/a/deep", .data = "changed" });
+        if (std.mem.eql(u8, case.name, "deleted")) {
+            try tmp.dir.writeFile(testing.io, .{ .sub_path = "source/a/deep", .data = "deep" });
+            try tmp.dir.deleteFile(testing.io, "source/top");
+        }
+        const dest = try std.fs.path.join(testing.allocator, &.{ root, case.name });
+        defer testing.allocator.free(dest);
+        const result = try snapshotLocal(testing.allocator, testing.io, source, dest, null, false, false);
+        testing.expectEqual(case.dirty, result.dirty) catch |err| {
+            std.debug.print("case {s}\n", .{case.name});
+            return err;
+        };
+    }
 }

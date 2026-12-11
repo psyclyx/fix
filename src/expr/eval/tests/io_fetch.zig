@@ -6,6 +6,7 @@ const Value = @import("runtime").value.Value;
 const FileCache = @import("store").FileCache;
 const RealizationStore = @import("store").RealizationStore;
 const path_ops = @import("runtime").paths;
+const derivation = @import("store").derivation;
 const helpers = @import("../test_helpers.zig");
 const renderForTest = helpers.renderForTest;
 const renderWithFetchTree = helpers.renderWithFetchTree;
@@ -302,7 +303,9 @@ test "fetchGit and fetchTree follow Nix's shallow defaults for revCount" {
         .{ .args = "builtins.fetchTree {{ type = \"git\"; url = \"{s}\"; shallow = false; }}", .has_rev_count = true },
     };
     inline for (cases) |case| {
-        const source = try std.fmt.allocPrint(std.testing.allocator, "builtins.hasAttr \"revCount\" (" ++ case.args ++ ")", .{cwd});
+        // A dirty checkout (local edits) has no revCount under fetchTree, as in Nix.
+        const has_source = std.fmt.comptimePrint("let t = {s}; in if t ? dirtyRev then {s} else t ? revCount", .{ case.args, if (case.has_rev_count) "true" else "false" });
+        const source = try std.fmt.allocPrint(std.testing.allocator, has_source, .{cwd});
         defer std.testing.allocator.free(source);
         const has = try ev.evaluate(source);
         try std.testing.expectEqual(case.has_rev_count, has.asBool());
@@ -541,7 +544,7 @@ test "evaluate fetchTree builtin through fetch cache" {
     defer std.testing.allocator.free(path_source);
     const file_source = try std.fmt.allocPrint(std.testing.allocator, "builtins.readFile (builtins.fetchTree {{ type = \"file\"; url = \"file://{s}\"; }}).outPath", .{file_path});
     defer std.testing.allocator.free(file_source);
-    const git_source = try std.fmt.allocPrint(std.testing.allocator, "builtins.stringLength (builtins.fetchTree {{ type = \"git\"; url = \"{s}\"; }}).shortRev", .{cwd});
+    const git_source = try std.fmt.allocPrint(std.testing.allocator, "let t = builtins.fetchTree {{ type = \"git\"; url = \"{s}\"; }}; in builtins.stringLength (t.shortRev or builtins.substring 0 7 t.dirtyShortRev)", .{cwd});
     defer std.testing.allocator.free(git_source);
 
     var ev = try Engine.init(std.testing.allocator, .{ .worker_count = 0 });
@@ -793,6 +796,67 @@ test "getFlake resolves inputs from flake.lock (transitive + follows + diamond)"
     const lmd_src = try std.fmt.allocPrint(std.testing.allocator, "(builtins.getFlake \"path:{s}\").inputs.c.lastModifiedDate", .{dir_r});
     defer std.testing.allocator.free(lmd_src);
     try std.testing.expectEqualStrings("20220415052000", ev.intern.get((try ev.evaluate(lmd_src)).asInternId()));
+}
+
+test "plain eval uses a locked input already in the store instead of fetching" {
+    // The locked git url is unreachable; resolving the input must come from the
+    // narHash-named store path, without store writes (`fix eval`).
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.createDirPath(std.testing.io, "root");
+    try tmp.dir.createDirPath(std.testing.io, "store");
+
+    const cwd = try std.process.currentPathAlloc(std.testing.io, std.testing.allocator);
+    defer std.testing.allocator.free(cwd);
+    const base = try std.fs.path.resolve(std.testing.allocator, &.{ cwd, ".zig-cache", "tmp", &tmp.sub_path });
+    defer std.testing.allocator.free(base);
+    const store_dir = try std.fs.path.join(std.testing.allocator, &.{ base, "store" });
+    defer std.testing.allocator.free(store_dir);
+    const root_dir = try std.fs.path.join(std.testing.allocator, &.{ base, "root" });
+    defer std.testing.allocator.free(root_dir);
+
+    const nar_hash = "sha256-SLZVt2DtRKmyrjPJcvnjX857WL7uzq3M2P2+nOSuA+g=";
+    const hex = try derivation.hashToBase16(std.testing.allocator, "sha256", nar_hash);
+    defer std.testing.allocator.free(hex);
+    const input_path = try derivation.sourcePath(std.testing.allocator, store_dir, "source", hex);
+    defer std.testing.allocator.free(input_path);
+    const input_rel = try std.fs.path.join(std.testing.allocator, &.{ "store", std.fs.path.basename(input_path) });
+    defer std.testing.allocator.free(input_rel);
+    try tmp.dir.createDirPath(std.testing.io, input_rel);
+    const input_file = try std.fs.path.join(std.testing.allocator, &.{ input_rel, "v.txt" });
+    defer std.testing.allocator.free(input_file);
+    try tmp.dir.writeFile(std.testing.io, .{ .sub_path = input_file, .data = "FROM-STORE" });
+
+    try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "root/flake.nix", .data =
+        \\{ inputs.w = { url = "git+file:///nonexistent/w"; flake = false; };
+        \\  inputs.t = { url = "https://nonexistent.invalid/t.tar.gz"; flake = false; };
+        \\  outputs = i: { v = builtins.readFile "${i.w}/v.txt"; t = "${i.t.shortRev}-${toString i.t.revCount}"; }; }
+    });
+    const lock = try std.fmt.allocPrint(std.testing.allocator,
+        \\{{ "nodes": {{
+        \\  "root": {{ "inputs": {{ "w": "w", "t": "t" }} }},
+        \\  "t": {{ "flake": false, "locked": {{ "type": "tarball", "url": "https://nonexistent.invalid/t.tar.gz", "narHash": "{s}", "rev": "04967369f959c95053d8a64d7b979bbdcc65e677", "revCount": 3, "lastModified": 1795470787 }}, "original": {{ "type": "tarball", "url": "https://nonexistent.invalid/t.tar.gz" }} }},
+        \\  "w": {{ "flake": false, "locked": {{ "type": "git", "url": "file:///nonexistent/w", "narHash": "{s}", "rev": "6b9e77a289bf1270bc129dedbfe779c8007a0fb1", "revCount": 5, "lastModified": 1795470787 }}, "original": {{ "type": "git", "url": "file:///nonexistent/w" }} }}
+        \\}}, "root": "root", "version": 7 }}
+    , .{ nar_hash, nar_hash });
+    defer std.testing.allocator.free(lock);
+    try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "root/flake.lock", .data = lock });
+
+    var ev = try Engine.init(std.testing.allocator, .{ .worker_count = 0 });
+    defer ev.deinit();
+    ev.setFileIo(std.testing.io);
+    ev.store.realization.store_dir = store_dir;
+    ev.policy.flakes_enabled = true;
+    try ev.setPureEval(true, &.{root_dir});
+
+    const src = try std.fmt.allocPrint(std.testing.allocator, "(builtins.getFlake \"path:{s}\").v", .{root_dir});
+    defer std.testing.allocator.free(src);
+    try std.testing.expectEqualStrings("FROM-STORE", ev.intern.get((try ev.evaluate(src)).asInternId()));
+
+    // Tarballs report the lock's rev pins, as Nix does.
+    const t_src = try std.fmt.allocPrint(std.testing.allocator, "(builtins.getFlake \"path:{s}\").t", .{root_dir});
+    defer std.testing.allocator.free(t_src);
+    try std.testing.expectEqualStrings("0496736-3", ev.intern.get((try ev.evaluate(t_src)).asInternId()));
 }
 
 test "getFlake resolves inputs from flake.nix when there is no lock" {
@@ -1118,15 +1182,34 @@ test "pure evaluation sandboxes env, out-of-tree reads, search paths, and unlock
     const in_val = try ev.evaluate(in_src);
     try std.testing.expectEqualStrings("INSIDE", ev.intern.get(in_val.asInternId()));
     try std.testing.expectError(error.RestrictedInPureEval, ev.evaluate("builtins.readFile \"/etc/hostname\""));
+    // pathExists reports an unreadable path as absent instead, as in Nix.
+    try std.testing.expect(!(try ev.evaluate("builtins.pathExists \"/etc/hostname\"")).asBool());
 
-    // currentSystem / currentTime are unavailable in pure eval.
-    try std.testing.expectError(error.RestrictedInPureEval, ev.evaluate("builtins.currentSystem"));
-    try std.testing.expectError(error.RestrictedInPureEval, ev.evaluate("builtins.currentTime"));
+    // The fetch cache is readable: plain-eval fetched trees live there.
+    try tmp.dir.createDirPath(std.testing.io, "fetch-cache");
+    try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "fetch-cache/f.txt", .data = "CACHED" });
+    const cache_root = try std.fs.path.join(std.testing.allocator, &.{ dir, "fetch-cache" });
+    defer std.testing.allocator.free(cache_root);
+    try ev.setPureEval(true, &.{});
+    try ev.sources.fetchers.setCacheRoot(cache_root);
+    const cached_src = try std.fmt.allocPrint(std.testing.allocator, "builtins.readFile \"{s}/f.txt\"", .{cache_root});
+    defer std.testing.allocator.free(cached_src);
+    const cached_val = try ev.evaluate(cached_src);
+    try std.testing.expectEqualStrings("CACHED", ev.intern.get(cached_val.asInternId()));
+    try ev.setPureEval(true, &.{dir});
 
-    // Search-path lookups and unlocked fetches are forbidden — but the
-    // synthetic corepkgs `<nix/fetchurl.nix>` stays importable (it resolves to
-    // embedded source, not a search-path entry or an on-disk read).
-    try std.testing.expectError(error.RestrictedInPureEval, ev.evaluate("builtins.findFile builtins.nixPath \"nixpkgs\""));
+    // currentSystem / currentTime are absent in pure eval, as in Nix.
+    try std.testing.expect(!(try ev.evaluate("builtins ? currentSystem || builtins ? currentTime")).asBool());
+    try std.testing.expectError(error.MissingAttribute, ev.evaluate("builtins.currentSystem"));
+    try std.testing.expectError(error.MissingAttribute, ev.evaluate("builtins.currentTime"));
+
+    // The search path is empty, so `<...>` is a catchable not-found throw, and
+    // unlocked fetches are forbidden — but the synthetic corepkgs
+    // `<nix/fetchurl.nix>` stays importable (it resolves to embedded source,
+    // not a search-path entry or an on-disk read).
+    try std.testing.expectEqual(@as(i64, 0), (try ev.evaluate("builtins.length builtins.nixPath")).asInt());
+    try std.testing.expectError(error.NixThrow, ev.evaluate("builtins.findFile [ { prefix = \"\"; path = \"/\"; } ] \"etc\""));
+    try std.testing.expect(!(try ev.evaluate("(builtins.tryEval <nixpkgs-overlays>).success")).asBool());
     const fetchurl_fn = try ev.evaluate("builtins.isFunction (import <nix/fetchurl.nix>)");
     try std.testing.expect(fetchurl_fn.asBool());
     try std.testing.expectError(

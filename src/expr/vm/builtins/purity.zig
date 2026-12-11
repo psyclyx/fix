@@ -32,19 +32,22 @@ fn under(path: []const u8, root: []const u8) bool {
 /// `import`/…) to the store, the flake's own source tree(s), and the synthetic
 /// corepkgs sources (`import <nix/fetchurl.nix>` is pure — there is no on-disk
 /// file to confine).
+///
+/// The fetch cache is allowed too: without store writes a fetched tree's
+/// `outPath` is its cache path, standing in for the store path Nix would use.
 pub fn enforceReadPath(self: *VM, path: []const u8) !void {
-    if (!self.policy.pure_eval) return;
-    if (under(path, self.realization.store_dir)) return;
-    if (corepkgs.source(path) != null) return;
-    for (self.policy.allowed_path_roots) |root| if (under(path, root)) return;
+    if (readPathAllowed(self, path)) return;
     return restrict(self, "access to absolute path '{s}' is forbidden in pure evaluation mode (use --impure to allow)", .{path});
 }
 
-/// In pure eval, `<name>` / NIX_PATH search-path lookups are forbidden (a flake
-/// must not depend on channels or `$NIX_PATH`).
-pub fn enforceNoSearchPath(self: *VM) !void {
-    if (!self.policy.pure_eval) return;
-    return restrict(self, "'<...>' path / NIX_PATH lookups are not allowed in pure evaluation mode (use --impure to allow)", .{});
+/// Whether `enforceReadPath` would allow `path`.
+pub fn readPathAllowed(self: *const VM, path: []const u8) bool {
+    if (!self.policy.pure_eval) return true;
+    if (under(path, self.realization.store_dir)) return true;
+    if (self.fetchers.cache_root) |root| if (under(path, root)) return true;
+    if (corepkgs.source(path) != null) return true;
+    for (self.policy.allowed_path_roots) |root| if (under(path, root)) return true;
+    return false;
 }
 
 /// True when `attrs` carries a field that content-locks a fetch.

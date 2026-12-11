@@ -142,6 +142,9 @@ pub const SearchDfa = struct {
     num_states: u16,
     num_classes: u16,
     idle_state: u16,
+    /// A byte-consuming step can land back on `idle_state` (e.g. `T?y` after
+    /// `T`), so `ScanResult.earliest_start` may be past the real start.
+    idle_reentry: bool,
 
     pub const ScanResult = struct {
         /// Earliest position where the DFA left `idle_state` before accepting.
@@ -256,6 +259,7 @@ pub fn buildSearch(
     if (isEmptyState(idle_bits)) return null;
 
     const idle_state = (try builder.internState(idle_bits)) orelse return null;
+    builder.idle_state = idle_state;
     if (!try builder.runSubsetConstruction()) return null;
 
     const num_states: u16 = @intCast(builder.state_flags.items.len);
@@ -265,6 +269,7 @@ pub fn buildSearch(
         .num_states = num_states,
         .num_classes = compiled.num_classes,
         .idle_state = idle_state,
+        .idle_reentry = builder.idle_reentry,
     };
 }
 
@@ -530,6 +535,8 @@ const Builder = struct {
     work_stack: std.ArrayListUnmanaged(u16) = .empty,
     tmp_key: []u64,
     tmp_seed: std.ArrayListUnmanaged(u16) = .empty,
+    idle_state: ?u16 = null,
+    idle_reentry: bool = false,
 
     fn init(scratch: std.mem.Allocator, compiled: *const nfa.CompiledNfa, unanchored: bool) !Builder {
         const total_bits = @as(usize, compiled.num_byte_states) + 2;
@@ -702,6 +709,7 @@ const Builder = struct {
 
                 const next_key = try self.computeClosure(self.tmp_seed.items, false, self.unanchored);
                 const next_id = (try self.internState(next_key)) orelse return false;
+                if (self.tmp_seed.items.len > 0 and next_id == self.idle_state) self.idle_reentry = true;
                 self.trans.items[state_id * num_classes + cls] = next_id;
             }
         }
