@@ -153,6 +153,7 @@ pub const Pattern = struct {
 
             if (self.search_dfa) |*sd| {
                 if (sd.scan(&self.compiled, text, search_pos)) |hit| {
+                    if (sd.idle_reentry) return pike_vm.findSpan(allocator, &self.compiled, text, search_pos);
                     // Common case: the leftmost match starts at `hit.earliest_start`.
                     if (fd.longestMatchAt(&self.compiled, text, hit.earliest_start)) |end| {
                         return .{ .start = hit.earliest_start, .end = end };
@@ -745,4 +746,21 @@ test "concurrency: shared PatternCache supports parallel matchFull and find acro
         t.* = try std.Thread.spawn(.{}, Worker.run, .{ &cache, &patterns, tid });
     }
     for (threads) |t| t.join();
+}
+
+test "unanchored find starts at an optional leading atom" {
+    const cases = [_]struct { pat: []const u8, text: []const u8, start: usize, end: usize }{
+        .{ .pat = "T?y", .text = "aTy", .start = 1, .end = 3 },
+        .{ .pat = "T?y", .text = "Ty", .start = 0, .end = 2 },
+        .{ .pat = "T*y", .text = "aTy", .start = 1, .end = 3 },
+        .{ .pat = "([[:upper:]]?[[:lower:]]+|[[:digit:]]+)", .text = "contentType", .start = 0, .end = 7 },
+    };
+    for (cases) |c| {
+        var p = try Pattern.compile(std.testing.allocator, c.pat);
+        defer p.deinit();
+        const m = (try p.find(std.testing.allocator, c.text, 0)).?;
+        defer m.deinit(std.testing.allocator);
+        try std.testing.expectEqual(c.start, m.start);
+        try std.testing.expectEqual(c.end, m.end);
+    }
 }
