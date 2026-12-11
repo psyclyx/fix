@@ -303,7 +303,9 @@ test "fetchGit and fetchTree follow Nix's shallow defaults for revCount" {
         .{ .args = "builtins.fetchTree {{ type = \"git\"; url = \"{s}\"; shallow = false; }}", .has_rev_count = true },
     };
     inline for (cases) |case| {
-        const source = try std.fmt.allocPrint(std.testing.allocator, "builtins.hasAttr \"revCount\" (" ++ case.args ++ ")", .{cwd});
+        // A dirty checkout (local edits) has no revCount under fetchTree, as in Nix.
+        const has_source = std.fmt.comptimePrint("let t = {s}; in if t ? dirtyRev then {s} else t ? revCount", .{ case.args, if (case.has_rev_count) "true" else "false" });
+        const source = try std.fmt.allocPrint(std.testing.allocator, has_source, .{cwd});
         defer std.testing.allocator.free(source);
         const has = try ev.evaluate(source);
         try std.testing.expectEqual(case.has_rev_count, has.asBool());
@@ -542,7 +544,7 @@ test "evaluate fetchTree builtin through fetch cache" {
     defer std.testing.allocator.free(path_source);
     const file_source = try std.fmt.allocPrint(std.testing.allocator, "builtins.readFile (builtins.fetchTree {{ type = \"file\"; url = \"file://{s}\"; }}).outPath", .{file_path});
     defer std.testing.allocator.free(file_source);
-    const git_source = try std.fmt.allocPrint(std.testing.allocator, "builtins.stringLength (builtins.fetchTree {{ type = \"git\"; url = \"{s}\"; }}).shortRev", .{cwd});
+    const git_source = try std.fmt.allocPrint(std.testing.allocator, "let t = builtins.fetchTree {{ type = \"git\"; url = \"{s}\"; }}; in builtins.stringLength (t.shortRev or builtins.substring 0 7 t.dirtyShortRev)", .{cwd});
     defer std.testing.allocator.free(git_source);
 
     var ev = try Engine.init(std.testing.allocator, .{ .worker_count = 0 });
@@ -827,14 +829,16 @@ test "plain eval uses a locked input already in the store instead of fetching" {
 
     try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "root/flake.nix", .data =
         \\{ inputs.w = { url = "git+file:///nonexistent/w"; flake = false; };
-        \\  outputs = i: { v = builtins.readFile "${i.w}/v.txt"; }; }
+        \\  inputs.t = { url = "https://nonexistent.invalid/t.tar.gz"; flake = false; };
+        \\  outputs = i: { v = builtins.readFile "${i.w}/v.txt"; t = "${i.t.shortRev}-${toString i.t.revCount}"; }; }
     });
     const lock = try std.fmt.allocPrint(std.testing.allocator,
         \\{{ "nodes": {{
-        \\  "root": {{ "inputs": {{ "w": "w" }} }},
+        \\  "root": {{ "inputs": {{ "w": "w", "t": "t" }} }},
+        \\  "t": {{ "flake": false, "locked": {{ "type": "tarball", "url": "https://nonexistent.invalid/t.tar.gz", "narHash": "{s}", "rev": "04967369f959c95053d8a64d7b979bbdcc65e677", "revCount": 3, "lastModified": 1795470787 }}, "original": {{ "type": "tarball", "url": "https://nonexistent.invalid/t.tar.gz" }} }},
         \\  "w": {{ "flake": false, "locked": {{ "type": "git", "url": "file:///nonexistent/w", "narHash": "{s}", "rev": "6b9e77a289bf1270bc129dedbfe779c8007a0fb1", "revCount": 5, "lastModified": 1795470787 }}, "original": {{ "type": "git", "url": "file:///nonexistent/w" }} }}
         \\}}, "root": "root", "version": 7 }}
-    , .{nar_hash});
+    , .{ nar_hash, nar_hash });
     defer std.testing.allocator.free(lock);
     try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "root/flake.lock", .data = lock });
 
@@ -848,6 +852,11 @@ test "plain eval uses a locked input already in the store instead of fetching" {
     const src = try std.fmt.allocPrint(std.testing.allocator, "(builtins.getFlake \"path:{s}\").v", .{root_dir});
     defer std.testing.allocator.free(src);
     try std.testing.expectEqualStrings("FROM-STORE", ev.intern.get((try ev.evaluate(src)).asInternId()));
+
+    // Tarballs report the lock's rev pins, as Nix does.
+    const t_src = try std.fmt.allocPrint(std.testing.allocator, "(builtins.getFlake \"path:{s}\").t", .{root_dir});
+    defer std.testing.allocator.free(t_src);
+    try std.testing.expectEqualStrings("0496736-3", ev.intern.get((try ev.evaluate(t_src)).asInternId()));
 }
 
 test "getFlake resolves inputs from flake.nix when there is no lock" {

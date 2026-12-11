@@ -148,7 +148,9 @@ fn fetchTreeImpl(self: *VM, arg: Value, fetch_tree_defaults: bool) !Value {
         defer result.deinit(self.fetchers.allocator);
         const out = try ingestFetchedTree(self, result.path, spec.name, "", null);
         defer out.deinit(self.allocator);
-        return pathTreeValue(self, out.out_path, out.nar_hash, (try optionalIntAttr(self, attrs_id, "lastModified")) orelse 0);
+        const rev = try optionalStringAttr(self, attrs_id, "rev");
+        defer if (rev) |r| self.allocator.free(r);
+        return fetch.tarballTreeValue(self, out.out_path, out.nar_hash, (try optionalIntAttr(self, attrs_id, "lastModified")) orelse 0, rev, try optionalIntAttr(self, attrs_id, "revCount"));
     }
 
     if (std.mem.eql(u8, type_value, "git")) {
@@ -156,7 +158,7 @@ fn fetchTreeImpl(self: *VM, arg: Value, fetch_tree_defaults: bool) !Value {
         defer spec.deinit(self.allocator);
         const result = try offloadFetch(self, .git, spec.borrowed());
         defer result.deinit(self.fetchers.allocator);
-        return gitResultValue(self, spec.name, spec.url, result, spec.shallow);
+        return gitResultValue(self, spec.name, spec.url, result, spec.shallow, false);
     }
 
     if (std.mem.eql(u8, type_value, "github") or std.mem.eql(u8, type_value, "gitlab") or std.mem.eql(u8, type_value, "sourcehut")) {
@@ -1183,6 +1185,11 @@ fn flakeInputFromStore(self: *VM, attrs: Value) !?Value {
         const locked_modified = (try optionalIntAttr(self, id, "lastModified")) orelse return null;
         const submodules = (try optionalBoolAttr(self, id, "submodules")) orelse false;
         return try gitTreeValue(self, store_path, nar_hash, rev, rev_count, locked_modified, submodules);
+    }
+    if (is_tarball) {
+        const rev = try optionalStringAttr(self, id, "rev");
+        defer if (rev) |r| self.allocator.free(r);
+        return try fetch.tarballTreeValue(self, store_path, nar_hash, last_modified, rev, try optionalIntAttr(self, id, "revCount"));
     }
     return try pathTreeValue(self, store_path, nar_hash, last_modified);
 }
