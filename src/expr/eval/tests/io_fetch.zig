@@ -1173,6 +1173,8 @@ test "pure evaluation sandboxes env, out-of-tree reads, search paths, and unlock
     const in_val = try ev.evaluate(in_src);
     try std.testing.expectEqualStrings("INSIDE", ev.intern.get(in_val.asInternId()));
     try std.testing.expectError(error.RestrictedInPureEval, ev.evaluate("builtins.readFile \"/etc/hostname\""));
+    // pathExists reports an unreadable path as absent instead, as in Nix.
+    try std.testing.expect(!(try ev.evaluate("builtins.pathExists \"/etc/hostname\"")).asBool());
 
     // The fetch cache is readable: plain-eval fetched trees live there.
     try tmp.dir.createDirPath(std.testing.io, "fetch-cache");
@@ -1192,10 +1194,13 @@ test "pure evaluation sandboxes env, out-of-tree reads, search paths, and unlock
     try std.testing.expectError(error.MissingAttribute, ev.evaluate("builtins.currentSystem"));
     try std.testing.expectError(error.MissingAttribute, ev.evaluate("builtins.currentTime"));
 
-    // Search-path lookups and unlocked fetches are forbidden — but the
-    // synthetic corepkgs `<nix/fetchurl.nix>` stays importable (it resolves to
-    // embedded source, not a search-path entry or an on-disk read).
-    try std.testing.expectError(error.RestrictedInPureEval, ev.evaluate("builtins.findFile builtins.nixPath \"nixpkgs\""));
+    // The search path is empty, so `<...>` is a catchable not-found throw, and
+    // unlocked fetches are forbidden — but the synthetic corepkgs
+    // `<nix/fetchurl.nix>` stays importable (it resolves to embedded source,
+    // not a search-path entry or an on-disk read).
+    try std.testing.expectEqual(@as(i64, 0), (try ev.evaluate("builtins.length builtins.nixPath")).asInt());
+    try std.testing.expectError(error.NixThrow, ev.evaluate("builtins.findFile [ { prefix = \"\"; path = \"/\"; } ] \"etc\""));
+    try std.testing.expect(!(try ev.evaluate("(builtins.tryEval <nixpkgs-overlays>).success")).asBool());
     const fetchurl_fn = try ev.evaluate("builtins.isFunction (import <nix/fetchurl.nix>)");
     try std.testing.expect(fetchurl_fn.asBool());
     try std.testing.expectError(

@@ -606,7 +606,7 @@ pub fn buildAttrSet(intern: *InternTable, heap: *ObjectHeap, nix_path: []const N
     });
     entries.appendAssumeCapacity(.{
         .name = try intern.intern("nixPath"),
-        .value = try buildNixPathValue(intern, heap, nix_path),
+        .value = try buildNixPathValue(intern, heap, if (pure_eval) &.{} else nix_path),
     });
     // Self-reference: `builtins.builtins` points back at the attrset we're
     // about to add. Reserve an object slot up front, embed its id in the
