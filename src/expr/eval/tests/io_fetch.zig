@@ -593,6 +593,28 @@ test "parseFlakeRef rejects malformed refs" {
     try std.testing.expectError(error.InvalidFlakeRef, renderWithFlakes("builtins.parseFlakeRef \"\""));
 }
 
+test "parseFlakeRef and flakeRefToString preserve boolean and integer query params" {
+    const parsed = try renderWithFlakes(
+        \\builtins.toJSON (builtins.parseFlakeRef "git+file:///tmp/repo?dir=nix&shallow=1&submodules=0&lastModified=123&revCount=4")
+    );
+    defer std.testing.allocator.free(parsed);
+    try std.testing.expectEqualStrings(
+        "\"{\\\"dir\\\":\\\"nix\\\",\\\"lastModified\\\":123,\\\"revCount\\\":4,\\\"shallow\\\":true,\\\"submodules\\\":false,\\\"type\\\":\\\"git\\\",\\\"url\\\":\\\"file:///tmp/repo\\\"}\"",
+        parsed,
+    );
+
+    const rendered = try renderWithFlakes(
+        \\builtins.flakeRefToString (builtins.parseFlakeRef "git+file:///tmp/repo?dir=nix&shallow=1&submodules=0&lastModified=123&revCount=4")
+    );
+    defer std.testing.allocator.free(rendered);
+    try std.testing.expectEqualStrings("\"git+file:///tmp/repo?dir=nix&shallow=1\"", rendered);
+
+    try std.testing.expectError(
+        error.InvalidFlakeRef,
+        renderWithFlakes("builtins.parseFlakeRef \"git+file:///tmp/repo?lastModified=abc\""),
+    );
+}
+
 test "flakeRefToString serializes each ref type and its query params" {
     const cases = [_]struct { expr: []const u8, want: []const u8 }{
         .{ .expr = "{ type = \"path\"; path = \"/tmp/source\"; }", .want = "\"path:/tmp/source\"" },
