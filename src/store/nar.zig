@@ -84,7 +84,7 @@ fn resolveRootSymlink(allocator: std.mem.Allocator, files: *FileCache, path: []c
             return fallback;
         };
         if (cur_kind != .symlink) return current;
-        const target = try files.readLink(current);
+        const target = try files.readLink(allocator, current);
         defer allocator.free(target);
         const dir = std.fs.path.dirname(current) orelse "/";
         const next = try std.fs.path.resolve(allocator, &.{ dir, target });
@@ -177,7 +177,7 @@ fn writeNode(allocator: std.mem.Allocator, files: *FileCache, writer: *std.Io.Wr
             }
         },
         .symlink => {
-            const target = try files.readLink(path);
+            const target = try files.readLink(allocator, path);
             defer allocator.free(target);
             try writeString(writer, "type");
             try writeString(writer, "symlink");
@@ -244,4 +244,48 @@ test "streaming path digest matches retained canonical NAR bytes" {
     const digest = try hashPathDigest(testing.allocator, &files, path);
     const streaming_hash = std.fmt.bytesToHex(digest, .lower);
     try testing.expectEqualStrings(retained_hash, &streaming_hash);
+}
+
+test "hashing symlinks with a separate scratch allocator does not cross-free into FileCache" {
+    const testing = std.testing;
+    const ScratchAllocator = @import("base").scratch_alloc.ScratchAllocator;
+
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.createDir(testing.io, "tree", .default_dir);
+    try tmp.dir.writeFile(testing.io, .{
+        .sub_path = "tree/a",
+        .data = "hello",
+    });
+    // Short target (<= 16 bytes) exercises ScratchAllocator's 32B minimum size
+    // class when a foreign allocation is wrongly freed into it.
+    try tmp.dir.symLink(testing.io, "a", "tree/link", .{});
+    try tmp.dir.writeFile(testing.io, .{
+        .sub_path = "tree/z",
+        .data = "world",
+    });
+    // Root symlink exercises `resolveRootSymlink`.
+    try tmp.dir.symLink(testing.io, "tree", "root-link", .{});
+
+    const cwd = try std.process.currentPathAlloc(testing.io, testing.allocator);
+    defer testing.allocator.free(cwd);
+    const root_link = try std.fs.path.resolve(testing.allocator, &.{
+        cwd,
+        ".zig-cache",
+        "tmp",
+        &tmp.sub_path,
+        "root-link",
+    });
+    defer testing.allocator.free(root_link);
+
+    var files = FileCache.init(testing.allocator);
+    defer files.deinit();
+    files.setIo(testing.io);
+
+    var scratch = ScratchAllocator.init(testing.allocator);
+    defer scratch.deinit();
+
+    const digest = try hashPathDigest(scratch.allocator(), &files, root_link);
+    const expected = try hashPathDigest(testing.allocator, &files, root_link);
+    try testing.expectEqualSlices(u8, &expected, &digest);
 }
