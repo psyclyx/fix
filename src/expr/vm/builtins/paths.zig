@@ -13,6 +13,7 @@ const path_ops = @import("runtime").paths;
 const nix_hash = @import("runtime").hash;
 const strings = @import("strings.zig");
 const string_context = @import("string_context.zig");
+const io = @import("io.zig");
 const source_store = @import("source_store.zig");
 const vm_force = @import("../force.zig");
 const vm_trace = @import("../trace.zig");
@@ -120,20 +121,18 @@ fn checkFodHash(self: *VM, expected: []const u8, actual_hex: []const u8) !void {
 }
 
 pub fn builtinPath(self: *VM, arg: Value) !Value {
+    const gc_roots = vm_force.rootsBegin(self);
+    defer vm_force.rootsEnd(self, gc_roots);
     const attrs = try vm_force.forceValue(self, arg);
+    vm_force.rootKeep(self, attrs);
     if (!attrs.isAttrs()) return error.TypeError;
     const attrs_id = attrs.asObjectId();
 
     const path_id = try self.intern.intern("path");
-    // Nix's coerceToPath: paths and strings directly, anything else (an
-    // attrset via outPath/__toString, e.g. a flake input) through the
-    // non-copying string coercion.
-    const path_like = try vm_strings.stringLikeValue(self, try self.heap.getAttrValue(attrs_id, path_id));
-    // `stringBytes` only borrows: a `__toString` result is a fresh heap string
-    // whose slice dies at the next GC safepoint, and the attr forces and user
-    // `filter` calls below are safepoints. Intern to own it for the rest of
-    // the function; the store path this becomes is interned downstream anyway.
-    const path = self.intern.get(try self.intern.intern(try vm_strings.stringBytes(self, path_like)));
+    // Demand the path so unrealized IFD derivation outputs and deferred
+    // producers are materialized before NAR/flat ingestion reads them.
+    const demanded = try io.demandPathArg(self, try self.heap.getAttrValue(attrs_id, path_id));
+    const path = self.intern.get(try self.intern.intern(demanded));
     if (!std.fs.path.isAbsolute(path)) return error.RelativePath;
 
     const name_value = try optionalAttr(self, attrs_id, "name");
