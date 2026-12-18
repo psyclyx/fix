@@ -26,6 +26,10 @@ pub const Runtime = struct {
         return self.scheduler.worker_count == 1;
     }
 
+    pub inline fn workerCount(self: Runtime) u8 {
+        return self.scheduler.worker_count;
+    }
+
     pub inline fn siblingPrefetchEnabled(self: Runtime) bool {
         return self.scheduler.config.sibling_prefetch;
     }
