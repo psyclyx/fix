@@ -392,3 +392,48 @@ test "concurrency: groupBy and zipAttrsWith counting-sort scatter preserve order
     const actual = (try parallel.evaluate(source)).asInt();
     try testing.expectEqual(expected, actual);
 }
+
+test "concurrency: a dependency cycle split across fibers reports infinite recursion instead of deadlocking" {
+    // #41. Urgent list fan-out forces 16-item batches on different fibers.
+    // Elements 16 and 32 head two batches, and each does long work before
+    // forcing the other. So one fiber holds 16 and waits on 32 while another
+    // holds 32 and waits on 16. Without cross-fiber cycle detection both
+    // park forever; main hung on every run of this program. Every run must
+    // now fail the way serial evaluation does. The second source is the
+    // issue's original program, which splits the cycle only occasionally.
+    // (Detection itself is tested deterministically in
+    // runtime/concurrency_tests.zig.)
+    const sources = [_][]const u8{
+        \\let
+        \\  work = n: builtins.foldl' (a: b: a + b) 0 (builtins.genList (i: i) n);
+        \\  xs = builtins.genList (i:
+        \\        if i == 16 then (work 300000) + (builtins.elemAt xs 32)
+        \\        else if i == 32 then (work 300000) + (builtins.elemAt xs 16)
+        \\        else i) 64;
+        \\in builtins.deepSeq xs 1
+        ,
+        \\let
+        \\  work = n: builtins.foldl' (a: b: a + b) 0 (builtins.genList (i: i) n);
+        \\  xs = builtins.genList (i:
+        \\        if i == 17 then (work 20000) + (builtins.elemAt xs 33)
+        \\        else if i == 33 then (work 20000) + (builtins.elemAt xs 17)
+        \\        else work 30000) 64;
+        \\in builtins.deepSeq xs 1
+        ,
+    };
+
+    for (sources) |source| {
+        var serial = try Engine.init(std.testing.allocator, .{ .worker_count = 1 });
+        defer serial.deinit();
+        try std.testing.expectError(error.RecursiveThunk, serial.evaluate(source));
+        const serial_message = serial.getTrace().message orelse return error.MissingSerialMessage;
+
+        for ([_]u8{ 2, 2, 2, 2, 4, 4, 8 }) |workers| {
+            var parallel = try Engine.init(std.testing.allocator, .{ .worker_count = workers });
+            defer parallel.deinit();
+            try std.testing.expectError(error.RecursiveThunk, parallel.evaluate(source));
+            const message = parallel.getTrace().message orelse return error.MissingParallelMessage;
+            try std.testing.expectEqualStrings(serial_message, message);
+        }
+    }
+}

@@ -3581,7 +3581,9 @@ pub const Engine = struct {
                     const inner = fiber_mod.currentFiber() orelse
                         @panic("import entry became busy outside an evaluator fiber");
                     const wf: *worker_mod.WorkerFiber = @fieldParentPtr("inner", inner);
-                    wf.parkOn(&entry.future);
+                    // A wait that closes a cross-fiber cycle is the same
+                    // cycle `.blackhole` reports for one fiber.
+                    if (wf.parkOnClaim(&entry.future)) return error.ImportCycle;
                     continue;
                 },
                 .claimed => {

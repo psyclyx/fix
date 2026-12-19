@@ -265,6 +265,17 @@ pub const WorkerFiber = struct {
         if (future.enrollWaiter(&self.waiter)) self.suspendFiber();
     }
 
+    /// `parkOn` for a claim this fiber lost (`tryClaim` returned `.busy`)
+    /// while holding claims of its own. Returns true, without parking, when
+    /// the wait would close a cross-fiber dependency cycle; the caller then
+    /// fails exactly as for `.blackhole`.
+    pub fn parkOnClaim(self: *WorkerFiber, future: *future_mod.Future) bool {
+        if (!future.enrollClaimWaiter(&self.waiter)) return false;
+        if (future.closesWaitCycle(&self.waiter, self.ctx.claimer_id, self.ctx.park.?.claimers)) return true;
+        self.suspendFiber();
+        return false;
+    }
+
     /// Sweep the per-fiber scratch arena when the fiber goes back on the
     /// free list. Safe exactly here: the fiber is `.finished` (its stack
     /// unwound — no pending defers reference scratch) and its VM is idle
@@ -989,9 +1000,18 @@ pub const Worker = struct {
             .io_future = future_mod.Future.initClaimed(future_mod.makeClaimer(fiber_id)),
             .local_trace = eval_trace.Trace.init(self.allocator),
         };
-        f.ctx.park = .{ .waiter = &f.waiter, .context = f, .yield_fn = WorkerFiber.yieldImpl };
+        f.ctx.park = .{
+            .waiter = &f.waiter,
+            .context = f,
+            .yield_fn = WorkerFiber.yieldImpl,
+            .claimers = self.scheduler.claimerDirectory(),
+        };
         errdefer f.scratch.deinit();
         errdefer f.local_trace.deinit();
+        // Visible before the fiber runs, hence before it can claim anything.
+        // If a later step fails the entry dangles harmlessly: an id that
+        // never claims is never looked up.
+        try self.scheduler.registerClaimer(f.ctx.claimer_id, &f.waiter);
 
         // The VM allocates through the fiber's arena, so the arena must
         // sit at its final address (`f.scratch`) before the VM captures it.

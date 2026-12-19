@@ -74,7 +74,7 @@ Inline-vs-spill storage is mirrored in `deferred` so that arm doesn't widen the 
 
 - **unresolved** → CAS to `evaluating`. Win → store claimer (release) → `.claimed` (you run the body). Lose → retry the loop.
 - **evaluating**, claimer == *mine* → `.blackhole`. Same fiber re-entered its own in-flight evaluation = genuine infinite recursion (`let x = x`).
-- **evaluating**, claimer == *other* → `.busy`. A different fiber is running it; enroll and park.
+- **evaluating**, claimer == *other* → `.busy`. A different fiber is running it; enroll and park — unless that wait closes a cross-fiber cycle (below).
 - **resolved / errored** → `.already_resolved` / `.errored`; read the embedder's `result` slot.
 
 **`ClaimerId` is allocated per fiber and does *not* encode the worker.** A
@@ -117,6 +117,25 @@ The result store *happens-before* the `acq_rel` CAS on `raw`; a reader that acqu
 The safepoint sits at this force boundary, never mid-allocation. The fiber that wins collection coordination may request a collection at any native builtin depth; soundness rests on the precise-root discipline (operand stack, call/arg rooting, the in-flight force chain, and container temp-roots). At multiple workers, peers park only at native-depth-zero boundaries, then assist the minor mark and sweep before resuming.
 
 On `.busy`, spin a bounded `busy_spin_before_enroll` (1024) times in case the owner is about to publish, then enroll + yield, and retry the loop on resume. On `.blackhole` → `error.RecursiveThunk`; on `.errored` → replay the cached error.
+
+**Cross-fiber cycles.** Same-claimer re-entry catches recursion within one
+fiber. Fan-out can split a cycle instead: fiber A holds `x` and forces `y`
+while fiber B holds `y` and forces `x`. Both see `.busy`, and without help
+both would park forever. A busy force therefore enrolls with
+`enrollClaimWaiter`, which tags the waiter's `parked_on` as a wait-for edge,
+and then calls `Future.closesWaitCycle` before yielding. That walks
+future → claimer (the claimer word) → that fiber's tagged `parked_on`, using
+the scheduler's `ClaimerDirectory` (claimer id → fiber waiter). If the walk
+returns to one of our own claims, the force unlinks its waiter and fails with
+`error.RecursiveThunk`, exactly like `.blackhole`. Unwinding publishes our
+claims, which spreads the error around the cycle. A lock-free pre-walk gates
+an exact confirmation under every parking-bucket lock on the chain. While
+those locks are held each member is frozen, so a detection is a real
+deadlock, never a stale snapshot. The claim and publish paths are unchanged;
+only a fiber that actually parks pays for the walk. The protocol and its race
+analysis are in `src/runtime/future.zig` ("Wait-cycle detection"), and the
+model is `model/WaitCycle.tla`. Imports use the same walk and report
+`error.ImportCycle`.
 
 **In-place forcing.** Ops force operands with `forceAt(depth)` / `forceTop` — the value is forced *while it stays in its stack slot* and written back, never popped first. This keeps the operand stack a precise GC root across the (possibly collecting) force. The in-flight thunk itself is rooted by pushing its id onto `vm.gc_roots.force_chain` for the duration of its body (it's `.evaluating` and off the stack). See [gc](../gc.md).
 

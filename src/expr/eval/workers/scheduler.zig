@@ -30,6 +30,7 @@ const types = @import("runtime").types;
 const sync = @import("base").sync;
 const gc = @import("runtime").gc;
 const heap_mod = @import("runtime").heap;
+const future_mod = @import("runtime").future;
 const containers = @import("base");
 const clock = @import("base").clock;
 const timebase = @import("base").timebase;
@@ -466,8 +467,13 @@ pub const Scheduler = struct {
         wake_words: []WakeWord,
         /// Single-writer per-worker activity counters.
         worker_counters: []Counters,
-        /// Fiber id to priority-inheritance flag.
-        fiber_rescue: []?*std.atomic.Value(u8),
+        /// Fiber id to priority-inheritance flag. Atomic slots: a peer
+        /// reaches an id through a thunk's claimer word, and the claim CAS
+        /// does not release, so it orders nothing against registration.
+        fiber_rescue: []std.atomic.Value(?*std.atomic.Value(u8)),
+        /// Claimer id to its fiber's waiter: the wait-for graph's claim-edge
+        /// resolver for cross-fiber cycle detection (`Future.closesWaitCycle`).
+        claimers: future_mod.ClaimerDirectory,
     };
 
     pub const LazyStart = struct {
@@ -666,9 +672,12 @@ pub const Scheduler = struct {
 
         // Priority-inheritance registry (`FIX_RESCUE`). Sized to a generous
         // fiber high-water bound; ids beyond it skip promotion (advisory).
-        const fiber_rescue = try allocator.alloc(?*std.atomic.Value(u8), 4096);
+        const fiber_rescue = try allocator.alloc(std.atomic.Value(?*std.atomic.Value(u8)), 4096);
         errdefer allocator.free(fiber_rescue);
-        @memset(fiber_rescue, null);
+        for (fiber_rescue) |*slot| slot.* = .init(null);
+
+        var claimers = try future_mod.ClaimerDirectory.init(allocator);
+        errdefer claimers.deinit(allocator);
 
         var gc_barrier = try GcBarrier.init(allocator, safe_worker_count);
         errdefer gc_barrier.deinit(allocator);
@@ -685,6 +694,7 @@ pub const Scheduler = struct {
                 .wake_words = wake_words,
                 .worker_counters = worker_counters,
                 .fiber_rescue = fiber_rescue,
+                .claimers = claimers,
             },
             .next_fiber_id = .init(0),
             .pending_tasks = .init(0),
@@ -795,7 +805,17 @@ pub const Scheduler = struct {
     /// blocks on a thunk this fiber is computing can promote it. Called once
     /// per fiber allocation (`FIX_RESCUE`).
     pub fn registerRescue(self: *Scheduler, fiber_id: u32, flag: *std.atomic.Value(u8)) void {
-        if (fiber_id < self.resources.fiber_rescue.len) self.resources.fiber_rescue[fiber_id] = flag;
+        if (fiber_id < self.resources.fiber_rescue.len) self.resources.fiber_rescue[fiber_id].store(flag, .release);
+    }
+
+    /// Publish a fiber's waiter under its claimer id before the fiber can
+    /// claim anything, so a cycle walk can follow claims back to waits.
+    pub fn registerClaimer(self: *Scheduler, claimer: future_mod.ClaimerId, waiter: *future_mod.Waiter) !void {
+        try self.resources.claimers.register(self.allocator, claimer, waiter);
+    }
+
+    pub fn claimerDirectory(self: *const Scheduler) *const future_mod.ClaimerDirectory {
+        return &self.resources.claimers;
     }
 
     /// Promote the fiber currently computing a demanded thunk into rescue
@@ -805,7 +825,7 @@ pub const Scheduler = struct {
     /// thunk's `ClaimerId` (== fiber id).
     pub fn promoteFiber(self: *Scheduler, fiber_id: u32) void {
         if (fiber_id < self.resources.fiber_rescue.len) {
-            if (self.resources.fiber_rescue[fiber_id]) |flag| flag.store(1, .release);
+            if (self.resources.fiber_rescue[fiber_id].load(.acquire)) |flag| flag.store(1, .release);
         }
     }
 
@@ -885,6 +905,7 @@ pub const Scheduler = struct {
             self.allocator.free(table);
         }
         if (self.resources.fiber_rescue.len != 0) self.allocator.free(self.resources.fiber_rescue);
+        self.resources.claimers.deinit(self.allocator);
         self.allocator.free(self.resources.wake_words);
         for (self.resources.urgent_queues) |*q| q.deinit(self.allocator);
         self.allocator.free(self.resources.urgent_queues);

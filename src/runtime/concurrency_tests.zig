@@ -258,3 +258,208 @@ test "concurrency: tight enroll-vs-publish race never strands a waiter" {
         while (shared.done.load(.acquire) < r) std.atomic.spinLoopHint();
     }
 }
+
+// Wait-cycle detection (#41). Each `Fiber` stands in for a worker fiber: a
+// claimer id, an embedded waiter registered in the directory, and a wake count.
+const ClaimerDirectory = future_mod.ClaimerDirectory;
+
+const CycleFiber = struct {
+    id: future_mod.ClaimerId,
+    waiter: Waiter = .{ .wake_fn = wake },
+    woken: std.atomic.Value(u32) = .init(0),
+
+    fn wake(node: *Waiter) void {
+        const self: *CycleFiber = @fieldParentPtr("waiter", node);
+        _ = self.woken.fetchAdd(1, .acq_rel);
+    }
+
+    /// The production claim-wait sequence (`waitForBusyThunk`/`parkOnClaim`):
+    /// lose the claim, enroll, then ask whether the wait closes a cycle.
+    fn claimWait(self: *CycleFiber, future: *Future, dir: *const ClaimerDirectory) enum { not_enrolled, parked, cycle } {
+        if (future.tryClaim(self.id) != .busy) return .not_enrolled;
+        if (!future.enrollClaimWaiter(&self.waiter)) return .not_enrolled;
+        return if (future.closesWaitCycle(&self.waiter, self.id, dir)) .cycle else .parked;
+    }
+};
+
+fn cycleDirectory(fibers: []CycleFiber) !ClaimerDirectory {
+    var dir = try ClaimerDirectory.init(std.testing.allocator);
+    errdefer dir.deinit(std.testing.allocator);
+    for (fibers) |*f| try dir.register(std.testing.allocator, f.id, &f.waiter);
+    return dir;
+}
+
+test "concurrency: a claim wait closing a two-fiber cycle fails instead of parking" {
+    // The #41 shape: A holds x and waits on y; B holds y and waits on x.
+    var fibers = [_]CycleFiber{ .{ .id = 1 }, .{ .id = 2 } };
+    const a = &fibers[0];
+    const b = &fibers[1];
+    var dir = try cycleDirectory(&fibers);
+    defer dir.deinit(std.testing.allocator);
+    var x = Future.initClaimed(a.id);
+    var y = Future.initClaimed(b.id);
+
+    // The first wait closes nothing: B is still running.
+    try std.testing.expectEqual(.parked, a.claimWait(&y, &dir));
+    // The second closes the cycle. B is unlinked rather than parked.
+    try std.testing.expectEqual(.cycle, b.claimWait(&x, &dir));
+    try std.testing.expectEqual(@as(usize, 0), b.waiter.parked_on.load(.acquire));
+    try std.testing.expect(b.waiter.next == null);
+
+    // B unwinds with the error, publishing its claim: A wakes. x's eventual
+    // publish wakes nobody, since B was never left enrolled.
+    y.publishErrored();
+    try std.testing.expectEqual(@as(u32, 1), a.woken.load(.acquire));
+    x.publishErrored();
+    try std.testing.expectEqual(@as(u32, 0), b.woken.load(.acquire));
+    try std.testing.expectEqual(future_mod.ClaimResult.errored, x.tryClaim(b.id));
+}
+
+test "concurrency: a three-fiber claim cycle is detected by the fiber closing it" {
+    var fibers = [_]CycleFiber{ .{ .id = 7 }, .{ .id = 8 }, .{ .id = 9 } };
+    var dir = try cycleDirectory(&fibers);
+    defer dir.deinit(std.testing.allocator);
+    var held = [_]Future{ Future.initClaimed(7), Future.initClaimed(8), Future.initClaimed(9) };
+
+    try std.testing.expectEqual(.parked, fibers[0].claimWait(&held[1], &dir));
+    try std.testing.expectEqual(.parked, fibers[1].claimWait(&held[2], &dir));
+    try std.testing.expectEqual(.cycle, fibers[2].claimWait(&held[0], &dir));
+
+    held[2].publishErrored();
+    held[1].publishErrored();
+    held[0].publishErrored();
+    try std.testing.expectEqual(@as(u32, 1), fibers[0].woken.load(.acquire));
+    try std.testing.expectEqual(@as(u32, 1), fibers[1].woken.load(.acquire));
+    try std.testing.expectEqual(@as(u32, 0), fibers[2].woken.load(.acquire));
+}
+
+test "concurrency: wait chains that only look cyclic are never reported" {
+    var fibers = [_]CycleFiber{ .{ .id = 1 }, .{ .id = 2 }, .{ .id = 3 } };
+    const p = &fibers[0];
+    const b = &fibers[1];
+    const c = &fibers[2];
+    var dir = try cycleDirectory(&fibers);
+    defer dir.deinit(std.testing.allocator);
+
+    // Holder still running: plain contention.
+    {
+        var y = Future.initClaimed(b.id);
+        try std.testing.expectEqual(.parked, p.claimWait(&y, &dir));
+        y.publish();
+        try std.testing.expectEqual(@as(u32, 1), p.woken.load(.acquire));
+    }
+    // Holder parked on a non-claim wait (an I/O completion, or a realization
+    // claim whose claimer word is not a fiber id) whose claimer word
+    // happens to name the walker. That edge is never followed.
+    {
+        var y = Future.initClaimed(b.id);
+        var external = Future.initClaimed(p.id);
+        try std.testing.expect(external.enrollWaiter(&b.waiter));
+        try std.testing.expectEqual(.parked, p.claimWait(&y, &dir));
+        external.publish();
+        y.publish();
+        try std.testing.expectEqual(@as(u32, 2), p.woken.load(.acquire));
+        try std.testing.expectEqual(@as(u32, 1), b.woken.load(.acquire));
+    }
+    // Holder's wait edge is stale: it parked on a claim of ours, was woken
+    // by its publication, and is running again (now holding y).
+    {
+        var mine = Future.initClaimed(p.id);
+        try std.testing.expectEqual(.parked, b.claimWait(&mine, &dir));
+        mine.publish();
+        try std.testing.expectEqual(@as(u32, 2), b.woken.load(.acquire));
+        var y = Future.initClaimed(b.id);
+        try std.testing.expectEqual(.parked, p.claimWait(&y, &dir));
+        y.publish();
+        try std.testing.expectEqual(@as(u32, 3), p.woken.load(.acquire));
+    }
+    // A chain that runs into a deadlock between two other fibers: the walk
+    // is bounded and does not blame the walker.
+    {
+        var y = Future.initClaimed(b.id);
+        var z = Future.initClaimed(c.id);
+        try std.testing.expect(z.enrollClaimWaiter(&b.waiter));
+        try std.testing.expect(y.enrollClaimWaiter(&c.waiter));
+        try std.testing.expectEqual(.parked, p.claimWait(&y, &dir));
+        z.publish();
+        y.publish();
+        try std.testing.expectEqual(@as(u32, 4), p.woken.load(.acquire));
+    }
+    // Unregistered claimer ids (non-fiber claims) end the walk.
+    {
+        var y = Future.initClaimed(42);
+        try std.testing.expectEqual(.parked, p.claimWait(&y, &dir));
+        y.publish();
+        try std.testing.expectEqual(@as(u32, 5), p.woken.load(.acquire));
+    }
+}
+
+test "concurrency: racing cycle closers break every cycle exactly once" {
+    // Both halves of a two-fiber cycle park concurrently. Whatever the
+    // interleaving, exactly one side detects it: never zero (completeness:
+    // no deadlock), never two (the detector unlinks itself under the bucket
+    // locks, so the other side's confirmation sees no cycle). The survivor
+    // is woken by the detector's unwinding publication.
+    const rounds = 2000;
+    var fibers = [_]CycleFiber{ .{ .id = 1 }, .{ .id = 2 } };
+    var dir = try cycleDirectory(&fibers);
+    defer dir.deinit(std.testing.allocator);
+
+    const Shared = struct {
+        x: Future = Future.initClaimed(1),
+        y: Future = Future.initClaimed(2),
+        start: std.atomic.Value(u32) = .init(0),
+        finished: std.atomic.Value(u32) = .init(0),
+        cycles: std.atomic.Value(u32) = .init(0),
+        stop: std.atomic.Value(bool) = .init(false),
+    };
+    const Side = struct {
+        fn run(s: *Shared, me: *CycleFiber, held: *Future, wanted: *Future, d: *const ClaimerDirectory) void {
+            var round: u32 = 1;
+            while (round <= rounds) : (round += 1) {
+                while (s.start.load(.acquire) < round) {
+                    if (s.stop.load(.acquire)) return;
+                    std.atomic.spinLoopHint();
+                }
+                const before = me.woken.load(.acquire);
+                switch (me.claimWait(wanted, d)) {
+                    .cycle => _ = s.cycles.fetchAdd(1, .acq_rel),
+                    .parked => while (me.woken.load(.acquire) == before) {
+                        if (s.stop.load(.acquire)) return;
+                        std.atomic.spinLoopHint();
+                    },
+                    .not_enrolled => {},
+                }
+                // Unwind: the held claim is published (errored).
+                held.publishErrored();
+                _ = s.finished.fetchAdd(1, .acq_rel);
+            }
+        }
+    };
+
+    var shared: Shared = .{};
+    var threads: [2]std.Thread = undefined;
+    var spawned: usize = 0;
+    defer {
+        shared.stop.store(true, .release);
+        for (threads[0..spawned]) |t| t.join();
+    }
+    threads[0] = try std.Thread.spawn(.{}, Side.run, .{ &shared, &fibers[0], &shared.x, &shared.y, &dir });
+    spawned += 1;
+    threads[1] = try std.Thread.spawn(.{}, Side.run, .{ &shared, &fibers[1], &shared.y, &shared.x, &dir });
+    spawned += 1;
+
+    var round: u32 = 1;
+    while (round <= rounds) : (round += 1) {
+        shared.x = Future.initClaimed(1);
+        shared.y = Future.initClaimed(2);
+        shared.cycles.store(0, .release);
+        shared.start.store(round, .release);
+        var attempts: usize = 0;
+        while (shared.finished.load(.acquire) < 2 * round) : (attempts += 1) {
+            if (attempts == 50_000_000) return error.ConcurrencyDeadlineExceeded;
+            std.atomic.spinLoopHint();
+        }
+        try std.testing.expectEqual(@as(u32, 1), shared.cycles.load(.acquire));
+    }
+}

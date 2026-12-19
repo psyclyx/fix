@@ -1093,9 +1093,14 @@ pub fn forceThunkImpl(self: *VM, thunk_val: Value, demand: bool) anyerror!Value 
                 return failure.err();
             },
             .claimed => return forceClaimedThunk(self, thunk, thunk_id, real_demand),
-            .busy => {
-                waitForBusyThunk(self, thunk, thunk_id, real_demand);
-                continue;
+            .busy => switch (waitForBusyThunk(self, thunk, thunk_id, real_demand)) {
+                .retry => continue,
+                // The wait closed a cross-fiber dependency cycle: the same
+                // infinite recursion `.blackhole` reports within one fiber.
+                .cycle => {
+                    recordBlackhole(self, thunk_id);
+                    return error.RecursiveThunk;
+                },
             },
         }
     }
@@ -1448,7 +1453,9 @@ fn structuralHashInto(self: *VM, h: *std.hash.Wyhash, v: Value, depth: u8) void 
     h.update(std.mem.asBytes(&v.bits));
 }
 
-fn waitForBusyThunk(self: *VM, thunk: *Thunk, thunk_id: types.ObjectId, demand: bool) void {
+const BusyWait = enum { retry, cycle };
+
+fn waitForBusyThunk(self: *VM, thunk: *Thunk, thunk_id: types.ObjectId, demand: bool) BusyWait {
     var wait_start: u64 = 0;
     var speculative_owner = false;
     if (comptime prof.enabled) {
@@ -1473,12 +1480,14 @@ fn waitForBusyThunk(self: *VM, thunk: *Thunk, thunk_id: types.ObjectId, demand: 
     var spins: u32 = 0;
     while (spins < busy_spin_before_enroll and thunk.isEvaluating()) : (spins += 1)
         std.atomic.spinLoopHint();
-    if (!thunk.isEvaluating()) return;
+    if (!thunk.isEvaluating()) return .retry;
 
-    const park = self.executionContextConst().park orelse
+    const ctx = self.executionContextConst();
+    const park = ctx.park orelse
         @panic("forceThunkImpl hit .busy outside a worker fiber");
     const claimer = thunk.future.claimerId();
-    if (!thunk.enrollWaiter(park.waiter)) return;
+    if (!thunk.future.enrollClaimWaiter(park.waiter)) return .retry;
+    if (thunk.future.closesWaitCycle(park.waiter, ctx.claimer_id, park.claimers)) return .cycle;
 
     // Demand priority propagates only once a demand/urgent/rescued fiber
     // actually parks on a speculatively owned thunk (skipping brief races
@@ -1503,6 +1512,7 @@ fn waitForBusyThunk(self: *VM, thunk: *Thunk, thunk_id: types.ObjectId, demand: 
     park.yield();
     prof.end(.wait_busy_thunk, timer);
     wait_span.finish(.{});
+    return .retry;
 }
 
 /// Respond to or lead a collection at the force boundary. `thunk_val` may be

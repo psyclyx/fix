@@ -4,7 +4,7 @@ Concurrency confidence comes from complementary checks rather than one large,
 timing-sensitive test.
 
 - `zig build test-concurrency` runs deterministic protocol tests for Future
-  enrollment/publication, ready-queue deduplication, wake-before-park, external
+  enrollment/publication, cross-fiber wait-cycle detection, ready-queue deduplication, wake-before-park, external
   completion teardown, repeated GC barriers, and serial/parallel semantics.
 - `zig build check-models` runs the bounded TLA+ models in `model/` with
   deadlock detection enabled, checks liveness (waiters are woken, collections

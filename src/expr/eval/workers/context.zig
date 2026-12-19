@@ -144,6 +144,9 @@ pub const ParkHandle = struct {
     waiter: *future_mod.Waiter,
     context: *anyopaque,
     yield_fn: *const fn (context: *anyopaque) void,
+    /// The scheduler's claimer directory, which a claim wait walks to detect
+    /// a cross-fiber cycle (`Future.closesWaitCycle`).
+    claimers: *const future_mod.ClaimerDirectory,
 
     pub fn yield(self: ParkHandle) void {
         self.yield_fn(self.context);

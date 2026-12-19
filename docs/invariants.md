@@ -35,6 +35,7 @@ These span subsystems, so they're collected here. Violating one usually shows up
 ## Thunks & the `Future` protocol
 
 - **Claim is per-fiber, not per-worker.** `ClaimerId` is globally unique per fiber and survives worker migration; blackhole detection compares it. Never key claim/recursion decisions on the OS thread. → [runtime/thunks](runtime/thunks.md)
+- **A busy claim wait checks for a cross-fiber cycle before it yields.** Thunk and import forces that lose a claim use `enrollClaimWaiter` + `closesWaitCycle`; a confirmed cycle fails like `.blackhole`. Cycle walks trust the claimer word, so only fiber *G* may ever write claimer id *G* into a thunk or import future. Non-claim waits (I/O, realization claims) use plain `enrollWaiter` and are never followed. → [runtime/thunks](runtime/thunks.md)
 - **`reset()` is transient-only.** It is used only for `OutOfMemory`,
   `StackOverflow`, and `SpeculativeBail`, which never wrote a result. It is not
   a general retry path. Deterministic failures go sticky via `.errored`. →

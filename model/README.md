@@ -15,6 +15,16 @@ tests cover those layers.
   level. Store buffers and the no-op waiter-word RMW model the fence that keeps
   an enroller from observing stale `.evaluating` state after a resolver saw an
   empty list.
+- `WaitCycle`: cross-fiber wait-cycle detection (`Future.closesWaitCycle`).
+  Two fibers each hold one claim and wait on the other's (the #41 deadlock),
+  and a third fiber waits on that cycle without being part of it. A claim
+  wait enrolls first and checks second. A detector unlinks its waiter and
+  unwinds; everyone else parks. It checks that every fiber finishes, that a
+  fiber is blamed only when a real deadlocked cycle exists at detection time
+  (`NoFalseCycle`, `BystanderNeverBlamed`), that each cycle is broken exactly
+  once, and that no waiter stays linked after its fiber stops waiting.
+  Mutations: trusting the unconfirmed walk, and a detector that leaves its
+  waiter linked.
 - `DequeTSO`: Chase-Lev owner pop and thief steal under TSO store buffers. It
   checks that the last item cannot be lost or returned twice, including the
   last-item CAS race and the full fence between the owner's bottom update and
@@ -60,6 +70,7 @@ zig build check-models
 ```
 
 The check also applies deliberate mutations at each load-bearing joint—the
-Future enrollment recheck and wake fence; deque pop fence and owner/thief
+Future enrollment recheck and wake fence; wait-cycle confirmation and
+detector unlink; deque pop fence and owner/thief
 CASes; fiber run-ownership exclusivity; external-job drain; and GC releasing
 phase—and requires TLC to reject every weakened model.

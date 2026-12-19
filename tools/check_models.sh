@@ -6,7 +6,7 @@ model_dir="$repo/model"
 meta_root=$(mktemp -d "${TMPDIR:-/tmp}/fix-tlc.XXXXXX")
 trap 'rm -rf "$meta_root"' EXIT
 
-for spec in FutureWait FutureWaitTSO DequeTSO FiberDispatch Shutdown GcBarrier BlockingMutex; do
+for spec in FutureWait FutureWaitTSO WaitCycle DequeTSO FiberDispatch Shutdown GcBarrier BlockingMutex; do
   echo "TLC $spec"
   tlc \
     -workers 1 \
@@ -50,6 +50,12 @@ expect_mutation_rejected FutureWait \
 expect_mutation_rejected FutureWaitTSO \
   'MUTATION_WAKE_FENCE' \
   'TRUE'
+expect_mutation_rejected WaitCycle \
+  'MUTATION_CONFIRM' \
+  'TRUE'
+expect_mutation_rejected WaitCycle \
+  'MUTATION_UNLINK' \
+  "parked' = parked"
 expect_mutation_rejected DequeTSO \
   'MUTATION_POP_FENCE' \
   'TRUE'
