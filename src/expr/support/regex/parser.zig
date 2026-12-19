@@ -1,8 +1,9 @@
 //! POSIX Extended Regular Expression (ERE) parser and AST.
 //!
 //! Preserves exact Nix `builtins.match` / `builtins.split` ERE syntax:
-//! - POSIX bracket classes (`[:alnum:]`, `[:alpha:]`, `[:digit:]`, `[:space:]`,
-//!   `[:lower:]`, `[:upper:]`)
+//! - POSIX bracket classes (`[:alnum:]`, `[:alpha:]`, `[:blank:]`, `[:cntrl:]`,
+//!   `[:digit:]`, `[:graph:]`, `[:lower:]`, `[:print:]`, `[:punct:]`, `[:space:]`,
+//!   `[:upper:]`, `[:xdigit:]`)
 //! - Literal `\` inside `[...]` (POSIX ERE rule, not PCRE escape)
 //! - Interval quantifiers `{m}`, `{m,}`, `{m,n}` (malformed `{...}` falls back
 //!   to literal `{`)
@@ -32,10 +33,16 @@ pub const Repeat = struct {
 pub const PosixClass = enum {
     alnum,
     alpha,
+    blank,
+    cntrl,
     digit,
-    space,
+    graph,
     lower,
+    print,
+    punct,
+    space,
     upper,
+    xdigit,
 };
 
 pub const ClassItemTag = enum { char, range, posix };
@@ -84,10 +91,16 @@ pub fn matchesPosixClass(class: PosixClass, c: u8) bool {
     return switch (class) {
         .alnum => std.ascii.isAlphanumeric(c),
         .alpha => std.ascii.isAlphabetic(c),
+        .blank => c == ' ' or c == '\t',
+        .cntrl => c < 0x20 or c == 0x7f,
         .digit => std.ascii.isDigit(c),
-        .space => std.ascii.isWhitespace(c),
+        .graph => c >= 0x21 and c <= 0x7e,
         .lower => std.ascii.isLower(c),
+        .print => c >= 0x20 and c <= 0x7e,
+        .punct => std.ascii.isPrint(c) and !std.ascii.isAlphanumeric(c) and c != ' ',
+        .space => std.ascii.isWhitespace(c),
         .upper => std.ascii.isUpper(c),
+        .xdigit => std.ascii.isHex(c),
     };
 }
 
@@ -300,10 +313,16 @@ const Parser = struct {
                 self.index = end + 2;
                 if (std.mem.eql(u8, name, "alnum")) return .alnum;
                 if (std.mem.eql(u8, name, "alpha")) return .alpha;
+                if (std.mem.eql(u8, name, "blank")) return .blank;
+                if (std.mem.eql(u8, name, "cntrl")) return .cntrl;
                 if (std.mem.eql(u8, name, "digit")) return .digit;
-                if (std.mem.eql(u8, name, "space")) return .space;
+                if (std.mem.eql(u8, name, "graph")) return .graph;
                 if (std.mem.eql(u8, name, "lower")) return .lower;
+                if (std.mem.eql(u8, name, "print")) return .print;
+                if (std.mem.eql(u8, name, "punct")) return .punct;
+                if (std.mem.eql(u8, name, "space")) return .space;
                 if (std.mem.eql(u8, name, "upper")) return .upper;
+                if (std.mem.eql(u8, name, "xdigit")) return .xdigit;
                 return error.InvalidRegex;
             }
         }

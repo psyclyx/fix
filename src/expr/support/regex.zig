@@ -289,6 +289,12 @@ fn expectMatchCaptures(pattern_src: []const u8, text: []const u8, expected: []co
     }
 }
 
+fn expectNoMatch(pattern_src: []const u8, text: []const u8) !void {
+    var pat = try Pattern.compile(std.testing.allocator, pattern_src);
+    defer pat.deinit();
+    try std.testing.expect((try pat.matchFull(std.testing.allocator, text)) == null);
+}
+
 test "PatternCache returns the same compiled pattern for repeated keys" {
     var cache = PatternCache.init(std.testing.allocator);
     defer cache.deinit();
@@ -321,6 +327,53 @@ test "regex supports posix classes alternation and search" {
 
     try expectMatchCaptures("^$|^[[:alnum:]]([[:alnum:]_-]{0,61}[[:alnum:]])?$", "nixos", &.{"ixos"});
     try expectMatchCaptures("^$|^[[:alnum:]]([[:alnum:]_-]{0,61}[[:alnum:]])?$", "", &.{null});
+}
+
+// Every C-locale class `std::regex` exposes to `builtins.match`. nixpkgs relies
+// on `[:graph:]` (system printer names) and `[:print:]` (wifi PSKs), so a missing
+// class aborts whole NixOS evaluations with `InvalidRegex`.
+test "regex supports every POSIX bracket class" {
+    try expectMatchCaptures("[[:alnum:]]+", "aZ09", &.{});
+    try expectNoMatch("[[:alnum:]]+", "a-b");
+
+    try expectMatchCaptures("[[:alpha:]]+", "aZ", &.{});
+    try expectNoMatch("[[:alpha:]]+", "a1");
+
+    try expectMatchCaptures("[[:blank:]]+", " \t", &.{});
+    try expectNoMatch("[[:blank:]]+", "\n");
+
+    try expectMatchCaptures("[[:cntrl:]]+", "\x01\x1f\x7f", &.{});
+    try expectNoMatch("[[:cntrl:]]+", "a");
+
+    try expectMatchCaptures("[[:digit:]]+", "0123", &.{});
+    try expectNoMatch("[[:digit:]]+", "a1");
+
+    try expectMatchCaptures("[[:graph:]]+", "a!~", &.{});
+    try expectNoMatch("[[:graph:]]+", "a b");
+
+    try expectMatchCaptures("[[:lower:]]+", "ab", &.{});
+    try expectNoMatch("[[:lower:]]+", "aB");
+
+    try expectMatchCaptures("[[:print:]]+", "a ~", &.{});
+    try expectNoMatch("[[:print:]]+", "a\tb");
+
+    try expectMatchCaptures("[[:punct:]]+", "!@#", &.{});
+    try expectNoMatch("[[:punct:]]+", "a!");
+
+    try expectMatchCaptures("[[:space:]]+", " \t\n", &.{});
+    try expectNoMatch("[[:space:]]+", "a");
+
+    try expectMatchCaptures("[[:upper:]]+", "AB", &.{});
+    try expectNoMatch("[[:upper:]]+", "Ab");
+
+    try expectMatchCaptures("[[:xdigit:]]+", "0aF9", &.{});
+    try expectNoMatch("[[:xdigit:]]+", "g");
+
+    // Negated classes and the nixpkgs patterns that used to fail.
+    try expectMatchCaptures("[^[:graph:]]+", " \t\n", &.{});
+    try expectMatchCaptures("[[:graph:]]+", "my-printer", &.{});
+    try expectMatchCaptures("[[:print:]]{8,63}", "AaPNa2gt", &.{});
+    try expectNoMatch("[[:print:]]{8,63}", "short");
 }
 
 // POSIX bracket expressions treat `\` as a literal member. The class `[\-]`
