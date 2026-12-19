@@ -120,6 +120,23 @@ else
     skip "git: work-tree flake refs" "no git"
 fi
 
+# --- this repository's own flake -------------------------------------------
+# #51: flake.nix wraps default.nix on the npins pins. It must evaluate in pure
+# mode (no --impure): npins' fetches are hash-locked, and nixpkgs gets
+# `system` explicitly instead of builtins.currentSystem.
+repo="$(cd "$here/../.." && pwd)"
+out=$($FIX eval --raw --extra-experimental-features flakes \
+    --flake "$repo#packages.x86_64-linux.default.drvPath" 2>&1)
+if [[ "$out" == *"fetching '"*"' failed"* ]]; then
+    skip "own flake: packages.default evaluates purely" "pins not fetchable"
+else
+    t "own flake: packages.default evaluates purely" "-fix-" "$out"
+    t "own flake: packages.default is a derivation" ".drv" "$out"
+    out=$($FIX eval --extra-experimental-features flakes \
+        --flake "$repo#packages.x86_64-linux.default.meta.mainProgram" 2>&1)
+    t "own flake: nix run finds the binary" '"fix"' "$out"
+fi
+
 # --- errors -----------------------------------------------------------------
 out=$($FIX flake bogus 2>&1)
 t "unknown subcommand" "unknown flake subcommand 'bogus'" "$out"

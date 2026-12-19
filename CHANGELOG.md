@@ -33,6 +33,13 @@ All notable changes to `fix` are documented in this file.
   of unrelated work takes 0.52 s (watch) and 1.1 s (resumed). Off by default,
   at no measurable cost to a plain evaluation.
 
+- A `flake.nix` (#51): `nix run github:psyclyx/fix`, `packages.default`,
+  `overlays.default`, `devShells.default` and the NixOS, nix-darwin and Home
+  Manager modules, for x86_64-linux, aarch64-linux and aarch64-darwin. It
+  has no inputs: it imports `default.nix` on the npins nixpkgs pin, whose
+  hash-locked fetches pure flake evaluation allows. The package now sets
+  `meta.mainProgram`.
+
 ### Fixed
 
 - `--option pure-eval true` (and `pure-eval` in nix.conf) only affected

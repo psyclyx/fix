@@ -336,6 +336,19 @@ https://github.com/user-attachments/assets/3e3e44af-03dc-4c4d-89aa-e64eddf847cc
 
 </details>
 
+## Running with flakes
+
+The repository is also a flake (no inputs; nixpkgs comes from the same npins
+pin as `default.nix`), for x86_64-linux, aarch64-linux, and aarch64-darwin:
+
+```console
+$ nix run github:psyclyx/fix -- eval -E '1 + 1'
+```
+
+It exports `packages.default`, `overlays.default`, `devShells.default`, and
+the modules below as `nixosModules.default`, `darwinModules.default`, and
+`homeManagerModules.default`.
+
 ## Installing through a module
 
 The repository exports modules for NixOS, nix-darwin, and Home Manager:
