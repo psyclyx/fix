@@ -672,16 +672,50 @@ pub fn builtinFromJSON(self: *VM, arg: Value) !Value {
     return valueFromJson(self, parsed.value);
 }
 
-fn valueFromJson(self: *VM, value: std.json.Value) anyerror!Value {
+/// Lower a parsed JSON document to a Nix value. Iterative, with an explicit
+/// frame stack: the parse itself is iterative, and nesting depth is bounded only
+/// by input size (Nix accepts millions of levels), so recursing here would
+/// overrun the fiber stack on adversarial input.
+fn valueFromJson(self: *VM, root: std.json.Value) anyerror!Value {
+    if (try scalarFromJson(self, root)) |v| return v;
+
+    var stack: std.ArrayListUnmanaged(JsonFrame) = .empty;
+    defer {
+        for (stack.items) |*frame| frame.deinit(self.allocator);
+        stack.deinit(self.allocator);
+    }
+    try stack.append(self.allocator, try JsonFrame.init(self, root));
+
+    while (true) {
+        const top = &stack.items[stack.items.len - 1];
+        // Descend into the next unfilled child, or finish this container.
+        if (try top.nextChild(self)) |child| {
+            if (try scalarFromJson(self, child)) |v| {
+                top.store(v);
+                continue;
+            }
+            try stack.ensureUnusedCapacity(self.allocator, 1);
+            stack.appendAssumeCapacity(try JsonFrame.init(self, child));
+            continue;
+        }
+        var done = stack.pop().?;
+        defer done.deinit(self.allocator);
+        const value = try done.finish(self);
+        if (stack.items.len == 0) return value;
+        stack.items[stack.items.len - 1].store(value);
+    }
+}
+
+/// A JSON leaf as a Nix value, or null for an array/object.
+fn scalarFromJson(self: *VM, value: std.json.Value) !?Value {
     return switch (value) {
         .null => Value.null_val,
         .bool => |b| Value.boolVal(b),
-        .integer => |i| int_mod.make(self.heap, i),
+        .integer => |i| try int_mod.make(self.heap, i),
         .float => |f| Value.float(f),
-        .number_string => |s| numberStringFromJson(self, s),
+        .number_string => |s| try numberStringFromJson(self, s),
         .string => |s| try vm_strings.makeString(self, s),
-        .array => |array| listFromJson(self, array.items),
-        .object => |object| attrsFromJson(self, object),
+        .array, .object => null,
     };
 }
 
@@ -690,27 +724,79 @@ fn numberStringFromJson(self: *VM, text: []const u8) !Value {
     return Value.float(std.fmt.parseFloat(f64, text) catch return error.TypeError);
 }
 
-fn listFromJson(self: *VM, values: []const std.json.Value) !Value {
-    const items = try self.allocator.alloc(Value, values.len);
-    defer self.allocator.free(items);
-    for (values, items) |item, *out| out.* = try valueFromJson(self, item);
-    return Value.list(try self.heap.addList(items));
-}
+/// One in-progress array/object of `valueFromJson`: the children converted so
+/// far, filled left to right.
+const JsonFrame = union(enum) {
+    list: struct {
+        src: []const std.json.Value,
+        items: []Value,
+        filled: usize = 0,
+    },
+    attrs: struct {
+        iter: std.json.ObjectMap.Iterator,
+        entries: []heap_mod.AttrEntry,
+        filled: usize = 0,
+        /// Value of entry `filled`, whose name is already interned.
+        pending: ?std.json.Value = null,
+    },
 
-fn attrsFromJson(self: *VM, object: std.json.ObjectMap) !Value {
-    const entries = try self.allocator.alloc(heap_mod.AttrEntry, object.count());
-    defer self.allocator.free(entries);
-
-    var iter = object.iterator();
-    var index: usize = 0;
-    while (iter.next()) |entry| : (index += 1) {
-        entries[index] = .{
-            .name = try self.intern.intern(entry.key_ptr.*),
-            .value = try valueFromJson(self, entry.value_ptr.*),
+    fn init(self: *VM, value: std.json.Value) !JsonFrame {
+        return switch (value) {
+            .array => |array| .{ .list = .{
+                .src = array.items,
+                .items = try self.allocator.alloc(Value, array.items.len),
+            } },
+            .object => |object| .{ .attrs = .{
+                .iter = object.iterator(),
+                .entries = try self.allocator.alloc(heap_mod.AttrEntry, object.count()),
+            } },
+            else => unreachable,
         };
     }
-    return Value.attrs(try self.heap.addAttrs(entries));
-}
+
+    fn deinit(frame: *JsonFrame, allocator: std.mem.Allocator) void {
+        switch (frame.*) {
+            .list => |l| allocator.free(l.items),
+            .attrs => |a| allocator.free(a.entries),
+        }
+    }
+
+    /// The next child still to convert, or null once every child is stored.
+    fn nextChild(frame: *JsonFrame, self: *VM) !?std.json.Value {
+        switch (frame.*) {
+            .list => |*l| return if (l.filled < l.src.len) l.src[l.filled] else null,
+            .attrs => |*a| {
+                if (a.pending) |v| return v;
+                const entry = a.iter.next() orelse return null;
+                a.entries[a.filled].name = try self.intern.intern(entry.key_ptr.*);
+                a.pending = entry.value_ptr.*;
+                return a.pending;
+            },
+        }
+    }
+
+    /// Store the converted value of the child `nextChild` last returned.
+    fn store(frame: *JsonFrame, value: Value) void {
+        switch (frame.*) {
+            .list => |*l| {
+                l.items[l.filled] = value;
+                l.filled += 1;
+            },
+            .attrs => |*a| {
+                a.entries[a.filled].value = value;
+                a.filled += 1;
+                a.pending = null;
+            },
+        }
+    }
+
+    fn finish(frame: *JsonFrame, self: *VM) !Value {
+        return switch (frame.*) {
+            .list => |l| Value.list(try self.heap.addList(l.items)),
+            .attrs => |a| Value.attrs(try self.heap.addAttrs(a.entries)),
+        };
+    }
+};
 
 pub fn builtinFromTOML(self: *VM, arg: Value) !Value {
     const text = try vm_strings.noContextString(self, arg);

@@ -287,6 +287,25 @@ test "toJSON rejects self-referencing structures" {
     try std.testing.expectEqualStrings("\"{\\\"a\\\":{\\\"v\\\":1},\\\"b\\\":{\\\"v\\\":1}}\"", shared_not_cyclic);
 }
 
+test "fromJSON converts arbitrarily deep nesting without native recursion" {
+    const a = std.testing.allocator;
+    const depth = 200_000;
+    var src: std.ArrayListUnmanaged(u8) = .empty;
+    defer src.deinit(a);
+    try src.appendSlice(a, "let v = builtins.fromJSON \"");
+    for (0..depth) |_| try src.appendSlice(a, "[{\\\"k\\\":");
+    try src.appendSlice(a, "7");
+    for (0..depth) |_| try src.appendSlice(a, "}]");
+    try src.appendSlice(a, "\"; in builtins.concatStringsSep \" \" [ (builtins.typeOf v) (builtins.typeOf (builtins.head (builtins.head v).k)) ]");
+    const rendered = try renderForTest(src.items);
+    defer a.free(rendered);
+    try std.testing.expectEqualStrings("\"list set\"", rendered);
+
+    const mixed = try renderForTest("builtins.fromJSON \"{\\\"a\\\":[1,{\\\"b\\\":null,\\\"c\\\":[true,2.5,\\\"x\\\"]}],\\\"d\\\":{},\\\"e\\\":[]}\"");
+    defer a.free(mixed);
+    try std.testing.expectEqualStrings("{ a = [ 1 { b = null; c = [ true 2.5 \"x\" ]; } ]; d = { }; e = [ ]; }", mixed);
+}
+
 test "fromJSON rejects malformed input" {
     try std.testing.expectError(error.SyntaxError, renderForTest("builtins.fromJSON \"{ not json\""));
 }
