@@ -12,6 +12,7 @@ const path_ops = @import("runtime").paths;
 const source_paths = @import("store").realization.source_path;
 const strings = @import("strings.zig");
 const vm_strings = @import("../strings.zig");
+const io = @import("io.zig");
 const string_context = @import("string_context.zig");
 const vm_force = @import("../force.zig");
 const vm_closures = @import("../closures.zig");
@@ -21,7 +22,6 @@ const coerceStringContextValue = strings.coerceStringContextValue;
 const contextEntriesForValue = string_context.contextEntriesForValue;
 const contextStringWithPath = string_context.contextStringWithPath;
 const isStringLike = strings.isStringLike;
-const pathArg = strings.pathArg;
 const stringArg = strings.stringArg;
 const stringTextInternId = strings.stringTextInternId;
 
@@ -108,8 +108,11 @@ pub fn filterKeyOf(self: *VM, pred: Value) ?source_paths.FilterKey {
 }
 
 pub fn builtinFilterSource(self: *VM, pred_arg: Value, path_arg: Value) !Value {
+    const gc_roots = vm_force.rootsBegin(self);
+    defer vm_force.rootsEnd(self, gc_roots);
     const pred = try vm_force.forceValue(self, pred_arg);
-    const root_arg = try pathArg(self, path_arg);
+    vm_force.rootKeep(self, pred);
+    const root_arg = try io.demandPathArg(self, path_arg);
     const root = try self.allocator.dupe(u8, root_arg);
     defer self.allocator.free(root);
 

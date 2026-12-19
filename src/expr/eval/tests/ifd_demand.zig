@@ -23,6 +23,9 @@ const DemandCase = enum {
     import_file,
     scoped_import,
     interpolated_subpath,
+    filter_source,
+    builtins_path,
+    hash_file,
 };
 
 const ProducedOutput = struct {
@@ -178,6 +181,9 @@ fn runDemandCase(case: DemandCase) !void {
         .import_file => "(import (p + \"/import.nix\")).value",
         .scoped_import => "builtins.scopedImport { x = 1; y = 2; } (p + \"/scope.nix\")",
         .interpolated_subpath => "builtins.readFile \"${p}/payload.txt\"",
+        .filter_source => "builtins.filterSource (_: _: true) (p + \"/payload.txt\")",
+        .builtins_path => "builtins.path { path = p + \"/payload.txt\"; name = \"demanded-payload\"; }",
+        .hash_file => "builtins.hashFile \"sha256\" (p + \"/payload.txt\")",
     };
     const result = try fixture.ev.evaluateWithScope(source, scope);
 
@@ -187,6 +193,9 @@ fn runDemandCase(case: DemandCase) !void {
         .read_file_type, .read_dir => try std.testing.expectEqualStrings("regular", try valueText(&fixture, result)),
         .import_file => try std.testing.expectEqual(@as(i64, 42), (try fixture.ev.forceValue(result)).asInt()),
         .scoped_import => try std.testing.expectEqual(@as(i64, 3), (try fixture.ev.forceValue(result)).asInt()),
+        .filter_source => try std.testing.expect(std.mem.endsWith(u8, try valueText(&fixture, result), "-payload.txt")),
+        .builtins_path => try std.testing.expect(std.mem.endsWith(u8, try valueText(&fixture, result), "-demanded-payload")),
+        .hash_file => try std.testing.expectEqualStrings("279b93beff28024fcc45e466d13dc0067d3511420a503068744b6cfc4789176b", try valueText(&fixture, result)),
     }
     try fixture.assertOneRealization(output, subject);
 }
@@ -223,6 +232,18 @@ test "cold output demand routes scopedImport through shared realization" {
 
 test "cold output demand preserves context on an interpolated subpath" {
     try guardedDemandCase(.interpolated_subpath);
+}
+
+test "cold output demand routes filterSource through shared realization" {
+    try guardedDemandCase(.filter_source);
+}
+
+test "cold output demand routes builtins.path through shared realization" {
+    try guardedDemandCase(.builtins_path);
+}
+
+test "cold output demand routes hashFile through shared realization" {
+    try guardedDemandCase(.hash_file);
 }
 
 test "cold output demand succeeds after derivation-shaped value is gone" {
