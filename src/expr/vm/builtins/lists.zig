@@ -1178,8 +1178,7 @@ pub fn builtinFoldlStrict(self: *VM, op_arg: Value, nul_arg: Value, list_arg: Va
                 };
                 const raw = try vm_closures.runIsolatedFrame(self, ch, closure.chunk_id, 2, closure.upvalues, closure.owner, true);
                 acc = try vm_force.forceValue(self, raw);
-                vm_force.rootsEnd(self, acc_scope);
-                vm_force.rootKeep(self, acc);
+                vm_force.rootReplaceAtSafepoint(self, acc_scope, acc);
             }
             return acc;
         }
@@ -1190,8 +1189,7 @@ pub fn builtinFoldlStrict(self: *VM, op_arg: Value, nul_arg: Value, list_arg: Va
                 try vm_stack.push(self, acc);
                 const partial = try vm_force.forceValue(self, try vm_closures.runIsolatedFrame(self, ch, closure.chunk_id, 1, closure.upvalues, closure.owner, true));
                 acc = try vm_force.forceValue(self, try vm_closures.callValue(self, partial, item));
-                vm_force.rootsEnd(self, acc_scope);
-                vm_force.rootKeep(self, acc);
+                vm_force.rootReplaceAtSafepoint(self, acc_scope, acc);
             }
             return acc;
         }
@@ -1201,8 +1199,7 @@ pub fn builtinFoldlStrict(self: *VM, op_arg: Value, nul_arg: Value, list_arg: Va
     while (i < n) : (i += 1) {
         const item = try self.heap.getListItem(list_id, i);
         acc = try vm_force.forceValue(self, try vm_closures.callValue2(self, op, acc, item));
-        vm_force.rootsEnd(self, acc_scope);
-        vm_force.rootKeep(self, acc);
+        vm_force.rootReplaceAtSafepoint(self, acc_scope, acc);
     }
 
     return acc;

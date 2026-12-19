@@ -573,3 +573,39 @@ test "fused and eagerly-lowered list pipelines force what Nix forces" {
     try std_testing.expectError(error.TypeError, renderForTest("builtins.foldl' (a: b: a) 0 (builtins.map (throw \"f\") 1)"));
     try std_testing.expectError(error.TypeError, renderForTest("builtins.genList (throw \"f\") (-1)"));
 }
+
+// Regression (#23): a strict fold whose operator runs entirely in bytecode
+// (`a ++ b` on values already in WHNF) never claims a thunk, so before loop
+// safepoints no collection could start inside it and every intermediate list
+// stayed resident. Each step here copies the accumulator; only the latest copy
+// is live. The fold must collect, and the store must stay far below the total
+// copy volume.
+fn expectFoldCollects(expr: []const u8, expected_len: i64) !void {
+    const Engine = @import("../../evaluator.zig").Engine;
+    var env = std.process.Environ.Map.init(std_testing.allocator);
+    defer env.deinit();
+    try env.put("FIX_GC_ARM_MB", "2");
+    try env.put("FIX_GC_NURSERY_MB", "2");
+    var ev = try Engine.init(std_testing.allocator, .{ .worker_count = 0, .environment = &env });
+    defer ev.deinit();
+
+    const result = try ev.evaluate(expr);
+    try std_testing.expectEqual(expected_len, result.asInt());
+
+    const n: u64 = @intCast(expected_len);
+    const copied_bytes = n * n / 2 * 8;
+    const report = &ev.heap.collection.report;
+    try std_testing.expect(report.minor_collections.load(.monotonic) + report.major_collections.load(.monotonic) >= 4);
+    try std_testing.expect(ev.heap.totalReservedBytes() < copied_bytes / 2);
+}
+
+test "foldl' over ++ collects its dead intermediates (fused genList)" {
+    try expectFoldCollects("builtins.length (builtins.foldl' (a: b: a ++ b) [ ] (builtins.genList (i: [ i ]) 2500))", 2500);
+}
+
+test "foldl' over ++ collects its dead intermediates (mapped list stream)" {
+    try expectFoldCollects(
+        \\let xs = map (x: [ x ]) (builtins.genList (i: i) 2500);
+        \\in builtins.length (builtins.foldl' (a: b: a ++ b) [ ] xs)
+    , 2500);
+}

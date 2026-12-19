@@ -352,6 +352,7 @@ pub const nowNs = clock.monotonicNs;
 pub fn installPolicy(ev: Context, step_bytes: u64) void {
     const pacing = &ev.heap.collection.pacing;
     if (envInt(ev, "FIX_GC_ARM_MB")) |mb| pacing.arm_bytes = mb << 20;
+    if (envInt(ev, "FIX_GC_LARGE_ARM_MB")) |mb| pacing.large_arm_bytes = mb << 20;
     if (envInt(ev, "FIX_GC_NURSERY_MB")) |mb| pacing.min_nursery_bytes = @max(1, mb) << 20;
     if (envInt(ev, "FIX_GC_GROWTH")) |pct| pacing.growth_percent = pct;
     if (ev.env_map) |em| pacing.log = em.get("FIX_GC_LOG") != null;

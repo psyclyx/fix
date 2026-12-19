@@ -97,7 +97,7 @@ fn writeJsonValueInner(
         c.rooted_gen = saved_rooted_gen;
     };
     if (context) |c| {
-        if (self.heap.collection.root_active and c.entries.items.len != 0 and c.rooted_gen != c.gen) {
+        if (self.heap.collection.rootActive() and c.entries.items.len != 0 and c.rooted_gen != c.gen) {
             for (c.entries.items) |held| vm_force.rootKeep(self, held.value);
             c.rooted_gen = c.gen;
         }

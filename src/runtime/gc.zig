@@ -1428,6 +1428,84 @@ test "gc sweep coalesces consecutive adjacent dead ranges" {
     try std.testing.expectEqual(range_a.offset + 4, tail_range.offset);
 }
 
+test "gc sweep coalesces a large-range run interleaved with small ranges" {
+    // Regression (#23): a fold step allocates one large list straight from
+    // the store's tail plus small objects from a TLAB chunk elsewhere. Sweep
+    // visits them interleaved; with a single open interval per store every
+    // small range broke the large run, each dead list was freed alone, and
+    // the next (longer) accumulator never fit any of them, so the store grew
+    // by the full copy volume even though collections ran.
+    const allocator = std.testing.allocator;
+    var heap = try ObjectHeap.init(allocator, 1);
+    defer heap.deinit();
+    heap_collector.enableCollect(&heap, 0);
+
+    const big_len = 9000; // longer than a value TLAB chunk: reserved directly
+    const big_items = try allocator.alloc(Value, 4 * big_len);
+    defer allocator.free(big_items);
+    @memset(big_items, Value.int(7));
+
+    // Small first so the TLAB chunk sits apart from the large run; the live
+    // filler moves the store tail into a segment with room for both lists.
+    const small_live = try heap.addList(&.{Value.int(0)});
+    const filler = try heap.addList(big_items[0 .. 4 * big_len]);
+    const big_a = try heap.addList(big_items[0..big_len]);
+    _ = try heap.addList(&.{Value.int(1)});
+    const big_b = try heap.addList(big_items[0..big_len]);
+    _ = try heap.addList(&.{Value.int(2)});
+    const range_a = testListRange(&heap, big_a);
+    const range_b = testListRange(&heap, big_b);
+    try std.testing.expectEqual(range_a.segment, range_b.segment);
+    try std.testing.expectEqual(range_a.offset + range_a.len, range_b.offset);
+
+    var tr = Tracer.init(allocator);
+    defer tr.deinit();
+    try tr.reset(heap.objects.count());
+    tr.markValue(&heap, Value.list(small_live));
+    tr.markValue(&heap, Value.list(filler));
+    tr.drain(&heap);
+    try std.testing.expectEqual(@as(u64, 4), heap_collector.sweep(&heap, tr.mark_bits).objects_freed);
+
+    // Only the joined run can hold a list as long as both dead ones.
+    const joined = try heap.addList(big_items[0 .. 2 * big_len]);
+    const joined_range = testListRange(&heap, joined);
+    try std.testing.expectEqual(range_a.segment, joined_range.segment);
+    try std.testing.expectEqual(range_a.offset, joined_range.offset);
+}
+
+test "large-range volume requests arming before the arm line" {
+    const allocator = std.testing.allocator;
+    var heap = try ObjectHeap.init(allocator, 1);
+    defer heap.deinit();
+    heap_collector.enablePacing(&heap, 0, false);
+    heap.collection.pacing.large_arm_bytes = 1 << 20;
+
+    const big_len = 9000;
+    const big_items = try allocator.alloc(Value, big_len);
+    defer allocator.free(big_items);
+    @memset(big_items, Value.int(7));
+
+    // Small lists of the same total volume never request it.
+    var small_bytes: u64 = 0;
+    while (small_bytes < 2 << 20) : (small_bytes += 64 * @sizeOf(Value))
+        _ = try heap.addList(big_items[0..64]);
+    try std.testing.expect(!heap.collection.collectRequested());
+
+    var large_bytes: u64 = 0;
+    while (!heap.collection.collectRequested()) : (large_bytes += big_len * @sizeOf(Value))
+        _ = try heap.addList(big_items);
+    try std.testing.expect(large_bytes >= heap.collection.pacing.large_arm_bytes);
+    try std.testing.expect(large_bytes < heap.collection.pacing.large_arm_bytes + big_len * @sizeOf(Value));
+    try std.testing.expect(heap.totalReservedBytes() < heap.collection.pacing.arm_bytes);
+
+    // Once armed the pacer owns collection requests; large ranges are
+    // ordinary allocation volume.
+    heap_collector.armLazy(&heap);
+    try std.testing.expect(!heap.collection.collectRequested());
+    _ = try heap.addList(big_items);
+    try std.testing.expect(!heap.collection.collectRequested());
+}
+
 test "major coalescing joins adjacent ranges freed by different collections" {
     const allocator = std.testing.allocator;
     var heap = try ObjectHeap.init(allocator, 2);
@@ -1483,15 +1561,15 @@ test "allocation volume requests a collection at the pacer trigger" {
     var heap = try ObjectHeap.init(allocator, 1);
     defer heap.deinit();
     heap_collector.enableCollect(&heap, 0);
-    try std.testing.expect(!heap.collection.collect_requested.load(.monotonic));
+    try std.testing.expect(!heap.collection.collectRequested());
     // Allocate past the minimum nursery; the flushed counter crosses the
     // trigger and requests exactly one safepoint collection.
     heap.collection.alloc_trigger.store(4 * ObjectHeap.gc_alloc_flush_bytes, .monotonic);
-    while (!heap.collection.collect_requested.load(.monotonic))
+    while (!heap.collection.collectRequested())
         _ = try heap.addBoxedInt(1 << 60);
     try std.testing.expect(heap.collection.alloc_since_gc.load(.monotonic) >= heap.collection.alloc_trigger.load(.monotonic));
     heap_collector.afterCollect(&heap);
-    try std.testing.expect(!heap.collection.collect_requested.load(.monotonic));
+    try std.testing.expect(!heap.collection.collectRequested());
     try std.testing.expectEqual(@as(u64, 0), heap.collection.alloc_since_gc.load(.monotonic));
 }
 
@@ -1519,7 +1597,7 @@ test "pacer: nursery follows the old generation, majors when it doubles" {
     heap_collector.armLazy(&limited);
     heap_collector.noteMajor(&limited, (1 << 30) - (8 << 20));
     heap_collector.afterCollect(&limited);
-    try std.testing.expectEqual(min / 4, limited.collection.alloc_trigger.load(.monotonic));
+    try std.testing.expectEqual(min, limited.collection.alloc_trigger.load(.monotonic));
 }
 
 test "minor sweep publishes every allocation worker's storage for reuse" {

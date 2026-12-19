@@ -1051,17 +1051,25 @@ pub const GcHook = struct {
 
 pub const HeapCollectionState = struct {
     hook: ?GcHook = null,
-    /// Advisory collection request, read at every force safepoint
-    /// (`pollForCollection`) and written by any worker crossing the
-    /// reserved-bytes threshold — atomic monotonic (same single byte
-    /// mov on x86, TSan-clean).
-    collect_requested: std.atomic.Value(bool) = .init(false),
+    /// Safepoint poll byte: `poll_root_active` (transient rooting is live;
+    /// set at arming or eval start, world stopped) and `poll_collect` (an
+    /// advisory collection request, raised by any worker crossing a
+    /// threshold, cleared with the world stopped). One byte so a native loop
+    /// that re-roots its accumulator every step tests both with the single
+    /// load `rootKeep` already paid for (`force.rootReplaceAtSafepoint`).
+    /// Atomic: a plain byte load on x86, TSan-clean.
+    poll: std.atomic.Value(u8) = .init(0),
     /// Pre-arming trigger only: reserved bytes at which the safepoint arms
     /// tracking (`collector.armLazy`). Disarmed (maxInt) once armed — from
     /// then on the allocation pacer below decides.
     /// Atomic: helpers already running (import prefetch) read it at TLAB
     /// refill while the main thread installs the policy.
     threshold_bytes: std.atomic.Value(u64) = .init(std.math.maxInt(u64)),
+    /// Pre-arming trigger for large ranges (at least
+    /// `ObjectHeap.gc_large_range_bytes`). Bytes of such reservations so far;
+    /// arming is requested once this reaches `pacing.large_arm_bytes`. See
+    /// `collector.Pacing.large_arm_bytes`.
+    large_reserved_bytes: std.atomic.Value(u64) = .init(0),
     /// Validation override (`FIX_GC_STEP_MB`): collect every this many bytes
     /// of allocation, ignoring the pacer.
     step_bytes: u64 = 0,
@@ -1089,7 +1097,6 @@ pub const HeapCollectionState = struct {
     track_from: ObjectId = 0,
     bootstrap_end: ObjectId = 0,
     root_always: bool = false,
-    root_active: bool = false,
     alloc_bits: []u64 = &.{},
     old_bits: []u64 = &.{},
     minor_sweep_open: std.atomic.Value(bool) = .init(false),
@@ -1103,6 +1110,43 @@ pub const HeapCollectionState = struct {
     collecting_major: bool = false,
     minor_sweep_promoted: std.atomic.Value(u64) = .init(0),
     minor_sweep_freed: std.atomic.Value(u64) = .init(0),
+
+    /// The collection request is the low bit and rooting the next one, so
+    /// "rooting is live" is `poll >= poll_root_active`: one compare against
+    /// memory, as cheap as the plain flag it replaced on the rooting hot paths.
+    pub const poll_collect: u8 = 1;
+    pub const poll_root_active: u8 = 2;
+
+    /// Unordered: a polled hint needs no ordering, and unlike a monotonic
+    /// load it folds into the compare (`cmpb $imm, mem`) on x86.
+    pub inline fn pollBits(self: *const HeapCollectionState) u8 {
+        return self.poll.load(.unordered);
+    }
+
+    /// Transient rooting (temp roots, force chain) is live.
+    pub inline fn rootActive(self: *const HeapCollectionState) bool {
+        return self.pollBits() >= poll_root_active;
+    }
+
+    /// World stopped (or before evaluation starts).
+    pub fn setRootActive(self: *HeapCollectionState, on: bool) void {
+        if (on) _ = self.poll.fetchOr(poll_root_active, .monotonic) else _ = self.poll.fetchAnd(~poll_root_active, .monotonic);
+    }
+
+    pub inline fn collectRequested(self: *const HeapCollectionState) bool {
+        return self.pollBits() & poll_collect != 0;
+    }
+
+    /// Raise the advisory request. Cold (threshold crossings); skips the RMW
+    /// when already raised.
+    pub fn requestCollect(self: *HeapCollectionState) void {
+        if (!self.collectRequested()) _ = self.poll.fetchOr(poll_collect, .monotonic);
+    }
+
+    /// World stopped.
+    pub fn clearCollectRequest(self: *HeapCollectionState) void {
+        _ = self.poll.fetchAnd(~poll_collect, .monotonic);
+    }
 };
 
 pub const ObjectHeap = struct {
@@ -1839,7 +1883,7 @@ pub const ObjectHeap = struct {
                     .deferred => saved.target.deferred.spillRange(),
                     else => null,
                 };
-                if (old_range) |r| if (self.collection.root_active)
+                if (old_range) |r| if (self.collection.rootActive())
                     self.currentLocal().gc_free_values.push(self.allocator, r.segment, r.offset, r.len);
                 saved.target = new.payload.target;
                 self.gcRecordTargetEdges(id, t.targetKind(), &saved.target);
@@ -2109,13 +2153,19 @@ pub const ObjectHeap = struct {
             const r = chunk.take(n);
             return .{ .segment = r.segment, .offset = r.offset, .len = r.len };
         }
+        // Large-range churn, counted only here (fresh store reservations) so
+        // the bump and reuse paths pay nothing for it. Large ranges that still
+        // fit the chunk go uncounted; a stream of them exhausts the chunk
+        // often enough to be counted all the same.
+        const bytes = @as(u64, n) * StoreT.stored_slot_bytes;
+        if (bytes >= gc_large_range_bytes) self.gcCheckLargeThreshold(bytes);
         // A variable-size request can leave a tail too small for the next
         // request. It has no owning object, so sweep can never discover it;
         // publish it explicitly before replacing this TLAB once reclaim is
-        // active. Constrained mode has root_active from startup; the roomy
+        // active. Constrained mode has rooting active from startup; the roomy
         // lazy path retains its zero-free-list-tax pre-arm phase.
         if (chunk.cursor < chunk.end) {
-            if (self.collection.collect_enabled or self.collection.root_active)
+            if (self.collection.collect_enabled or self.collection.rootActive())
                 free_list.push(self.allocator, chunk.segment, chunk.cursor, chunk.end - chunk.cursor);
             chunk.* = .{};
         }
@@ -2679,7 +2729,26 @@ pub const ObjectHeap = struct {
     /// (non-moving) collection to run at the next forceThunk safepoint — it marks
     /// live, promotes survivors in place, and frees dead ranges to the free lists.
     inline fn gcCheckThreshold(self: *ObjectHeap) void {
-        if (self.totalReservedBytes() >= self.collection.threshold_bytes.load(.monotonic)) self.collection.collect_requested.store(true, .monotonic);
+        if (self.totalReservedBytes() >= self.collection.threshold_bytes.load(.monotonic)) self.collection.requestCollect();
+    }
+
+    /// Ranges at least this long (in stored bytes) count toward the
+    /// pre-arming large-range trigger.
+    pub const gc_large_range_bytes: u64 = 8 << 10;
+
+    /// Pre-arming large-range hook (cold: each call reserves at least
+    /// `gc_large_range_bytes`). Large ranges are where garbage retained below the arm line
+    /// costs the most memory per allocation, and ordinary evaluations reserve
+    /// few of them; a stream of them is the signature of repeatedly copying a
+    /// growing collection (`foldl' (acc: x: acc ++ [x])`). Their volume
+    /// requests arming early, before that churn is pinned under the 1 GiB arm
+    /// line. A no-op once armed (`threshold_bytes` is disarmed) or with no
+    /// collection policy.
+    noinline fn gcCheckLargeThreshold(self: *ObjectHeap, bytes: u64) void {
+        @branchHint(.cold);
+        if (self.collection.threshold_bytes.load(.monotonic) == std.math.maxInt(u64)) return;
+        const total = self.collection.large_reserved_bytes.fetchAdd(bytes, .monotonic) + bytes;
+        if (total >= self.collection.pacing.large_arm_bytes) self.collection.requestCollect();
     }
 
     /// Register the collect callback. Fired at
@@ -2777,11 +2846,11 @@ pub const ObjectHeap = struct {
         // (`gcReconstructAllocBits`) from the id range minus the free lists,
         // keeping this hot path free of GC work.
         if (comptime gc_debug) {
-            // `collection.root_active` (not `collection.collect_enabled`): in constrained mode
+            // `collection.rootActive()` (not `collection.collect_enabled`): in constrained mode
             // bits go live from eval start so the pre-arming region [bootstrap_
             // end, track_from) has precise per-object bits for the major sweep +
             // assert. Non-constrained: identical to gating on collect_enabled.
-            if (self.collection.root_active) self.gcSetAllocBit(pending.id);
+            if (self.collection.rootActive()) self.gcSetAllocBit(pending.id);
         }
         self.noteObjectCreated(pending.id, object);
         return pending.id;
@@ -2825,8 +2894,7 @@ pub const ObjectHeap = struct {
         const n = local.gc_alloc_pending;
         local.gc_alloc_pending = 0;
         const total = self.collection.alloc_since_gc.fetchAdd(n, .monotonic) + n;
-        if (total >= self.collection.alloc_trigger.load(.monotonic) and !self.collection.collect_requested.load(.monotonic))
-            self.collection.collect_requested.store(true, .monotonic);
+        if (total >= self.collection.alloc_trigger.load(.monotonic)) self.collection.requestCollect();
     }
 
     /// Reset the pacer's allocation counters. World stopped.
@@ -2959,7 +3027,7 @@ pub const ObjectHeap = struct {
     }
 
     pub fn gcCollectRequested(self: *const ObjectHeap) bool {
-        return self.collection.collect_requested.load(.monotonic);
+        return self.collection.collectRequested();
     }
 
     /// Rebuild the alloc bitmap (which slots are filled-and-live) from
@@ -5287,7 +5355,7 @@ pub const ObjectHeap = struct {
     /// The running worker owns this shard; collections only touch it while all
     /// mutators are stopped, so publication needs no synchronization here.
     pub fn gcReleaseThunkSpill(self: *ObjectHeap, thunk: *const Thunk) void {
-        if (!self.collection.root_active) return;
+        if (!self.collection.rootActive()) return;
         const range = thunk.targetSpillRange() orelse return;
         const local = self.currentLocal();
         local.gc_free_values.push(self.allocator, range.segment, range.offset, range.len);

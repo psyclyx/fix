@@ -55,14 +55,23 @@ const si_bytes = heap_mod.rangeStoreIndex("bytes");
 
 /// Collection-local streaming coalescer. Sweep order follows allocation order
 /// closely (exactly on one worker, per-worker for a parallel minor), so adjacent
-/// dead owners normally arrive consecutively. Holding one interval per store
-/// (indexed by `heap_mod.range_stores` row) merges those runs with no
-/// per-range allocation, sorting, or address hash.
+/// dead owners normally arrive consecutively — but not always back to back in
+/// the same store: a loop that allocates a large list and a few small objects
+/// per step interleaves ranges from a TLAB chunk with ranges reserved directly
+/// from the store's tail. A single open interval per store would break the
+/// large run at every small range and free each dead list separately, and a
+/// growing sequence (`acc ++ [x]` in a fold) then never fits any freed hole.
+/// So each store keeps a few open intervals and merges into whichever one
+/// the range extends — still no per-range allocation, sorting, or hashing.
 const RangeBatch = struct {
+    const open_per_store = 4;
+
     heap: *ObjectHeap,
     fixed_dst: ?*HeapLocal,
     shard: usize = 0,
-    pending: [heap_mod.range_stores.len]?FreeRange = @splat(null),
+    pending: [heap_mod.range_stores.len][open_per_store]?FreeRange = @splat(@splat(null)),
+    /// Round-robin eviction cursor per store once every interval is open.
+    evict: [heap_mod.range_stores.len]u8 = @splat(0),
 
     fn global(heap: *ObjectHeap) RangeBatch {
         return .{ .heap = heap, .fixed_dst = null };
@@ -73,20 +82,31 @@ const RangeBatch = struct {
     }
 
     fn add(self: *RangeBatch, comptime si: usize, range: FreeRange) void {
-        const pending = &self.pending[si];
-        if (pending.*) |*last| {
-            if (last.segment == range.segment and last.offset + last.len == range.offset) {
+        const open = &self.pending[si];
+        var empty: ?usize = null;
+        for (open, 0..) |*slot, i| {
+            const last = if (slot.*) |*last| last else {
+                if (empty == null) empty = i;
+                continue;
+            };
+            if (last.segment != range.segment) continue;
+            if (last.offset + last.len == range.offset) {
                 last.len += range.len;
                 return;
             }
-            if (last.segment == range.segment and range.offset + range.len == last.offset) {
+            if (range.offset + range.len == last.offset) {
                 last.offset = range.offset;
                 last.len += range.len;
                 return;
             }
-            self.emit(si, last.*);
         }
-        pending.* = range;
+        const i = empty orelse blk: {
+            const victim = self.evict[si];
+            self.evict[si] = @intCast((victim + 1) % open_per_store);
+            self.emit(si, open[victim].?);
+            break :blk victim;
+        };
+        open[i] = range;
     }
 
     fn emit(self: *RangeBatch, comptime si: usize, range: FreeRange) void {
@@ -101,8 +121,11 @@ const RangeBatch = struct {
 
     fn flush(self: *RangeBatch) void {
         inline for (0..heap_mod.range_stores.len) |si| {
-            if (self.pending[si]) |range| self.emit(si, range);
-            self.pending[si] = null;
+            for (&self.pending[si]) |*slot| {
+                if (slot.*) |range| self.emit(si, range);
+                slot.* = null;
+            }
+            self.evict[si] = 0;
         }
     }
 };
@@ -186,8 +209,20 @@ pub const Pacing = struct {
     /// costs small evaluations a stop-the-world and barrier overhead that
     /// reclaims almost nothing.
     arm_bytes: u64 = 1 << 30,
-    /// Smallest allocation volume between collections.
-    min_nursery_bytes: u64 = 512 << 20,
+    /// Bytes of large ranges (`ObjectHeap.gc_large_range_bytes` and up)
+    /// reserved before arming that arm tracking early, whatever the total.
+    /// Real evaluations reserve few such ranges; a program that keeps copying
+    /// a growing list, attrset, or string reserves them by the gigabyte,
+    /// nearly all garbage, and pinning that below `arm_bytes` is what made
+    /// `foldl' (a: b: a ++ b)` peak at several GiB.
+    large_arm_bytes: u64 = 64 << 20,
+    /// Smallest allocation volume between collections. It only binds while
+    /// the old generation is under it, which the 1 GiB arm line rules out
+    /// until a major finds a small live set or large-range churn arms early.
+    /// Then it is the heap's headroom over the live set: a fold with a 240 KB
+    /// live accumulator should not grow to half a GiB between collections.
+    /// Also the floor of the soft limit's nursery.
+    min_nursery_bytes: u64 = 128 << 20,
     /// Allocation allowed between collections per old-generation live byte,
     /// in percent. 100 bounds the steady-state heap near 2× live plus the
     /// major's doubling slack.
@@ -221,7 +256,7 @@ pub fn enablePacing(heap: *ObjectHeap, limit_bytes: u64, root_always: bool) void
     heap.collection.threshold_bytes.store(if (limit_bytes > 0) @min(arm_bytes, limit_bytes / 2) else arm_bytes, .monotonic);
     markBootstrapEnd(heap);
     heap.collection.root_always = root_always;
-    heap.collection.root_active = root_always;
+    heap.collection.setRootActive(root_always);
     // Detector: with bits live from here (per-fill, gated on root tracking),
     // size the bitmap now — arming won't be the first sizer, and its re-size
     // outside constrained mode would otherwise wipe bits set in between.
@@ -256,7 +291,7 @@ pub fn enableCollect(heap: *ObjectHeap, step_bytes: u64) void {
 /// published.
 pub fn armTracking(heap: *ObjectHeap) void {
     heap.collection.collect_enabled = true;
-    heap.collection.root_active = true; // arming turns rooting on (already on if constrained)
+    heap.collection.setRootActive(true); // arming turns rooting on (already on if constrained)
     heap.collection.track_from = heap.objects.count();
     heap.collection.threshold_bytes.store(std.math.maxInt(u64), .monotonic);
     // A partially used object TLAB contains reserved ids below the tracking
@@ -306,7 +341,7 @@ pub fn shouldMajor(heap: *const ObjectHeap) bool {
     // Under a soft limit, reclaim old garbage once the old generation crowds
     // it — but only after real tenuring since the last major, so a live set
     // above the limit doesn't major every cycle.
-    if (c.limit_bytes > 0 and c.old_bytes + min_nursery_bytes / 4 > c.limit_bytes and grown >= min_nursery_bytes / 4) return true;
+    if (c.limit_bytes > 0 and c.old_bytes + min_nursery_bytes > c.limit_bytes and grown >= min_nursery_bytes) return true;
     return false;
 }
 
@@ -325,7 +360,7 @@ pub fn noteMajor(heap: *ObjectHeap, live_bytes: u64) void {
 /// and reset the allocation counters. World stopped.
 fn pace(heap: *ObjectHeap) void {
     const c = &heap.collection;
-    c.collect_requested.store(false, .monotonic);
+    c.clearCollectRequest();
     heap.gcResetAllocCounters();
     if (c.step_bytes > 0) {
         c.alloc_trigger.store(c.step_bytes, .monotonic);
@@ -333,7 +368,7 @@ fn pace(heap: *ObjectHeap) void {
     }
     const min_nursery_bytes = c.pacing.min_nursery_bytes;
     var nursery = @max(min_nursery_bytes, (c.old_bytes *| c.pacing.growth_percent) / 100);
-    if (c.limit_bytes > 0) nursery = @min(nursery, @max(c.limit_bytes -| c.old_bytes, min_nursery_bytes / 4));
+    if (c.limit_bytes > 0) nursery = @min(nursery, @max(c.limit_bytes -| c.old_bytes, min_nursery_bytes));
     c.alloc_trigger.store(nursery, .monotonic);
 }
 

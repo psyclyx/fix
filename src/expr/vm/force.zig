@@ -193,7 +193,7 @@ pub inline fn rootKeep(self: *VM, v: Value) void {
     // gate — see the soundness argument there): while collection is
     // unarmed these roots cannot be observed, so skip the append. Once
     // armed (or constrained from eval start), root the value normally.
-    if (!self.heap.collection.root_active) return;
+    if (!self.heap.collection.rootActive()) return;
     const roots = &self.gc_roots.temporary;
     if (roots.items.len < roots.capacity) return roots.appendAssumeCapacity(v);
     rootKeepGrow(self, v);
@@ -1206,7 +1206,7 @@ fn forceClaimedThunkAs(comptime tracked: bool, self: *VM, thunk: *Thunk, thunk_i
 
     // An evaluating thunk is off the operand stack. Once transient rooting is
     // active, the force chain keeps its target reachable across collections.
-    const gc_root_chain = self.heap.collection.root_active;
+    const gc_root_chain = self.heap.collection.rootActive();
     if (gc_root_chain) {
         const chain = &self.gc_roots.force_chain;
         if (chain.items.len < chain.capacity) chain.appendAssumeCapacity(thunk_id) else forceChainGrow(self, thunk_id);
@@ -1527,6 +1527,58 @@ fn pollForCollection(self: *VM, thunk_val: Value, demand: bool) void {
 
     self.gc_roots.extra = thunk_val;
     defer self.gc_roots.extra = Value.null_val;
+    leadOrJoinCollection(self);
+}
+
+/// GC safepoint for long-running native loops (strict folds, deforested
+/// stream loops). Such a loop can allocate heavily without ever claiming a
+/// thunk, so the force boundary would never see the pacer's request. Each step
+/// already drops the previous step's root and roots its new accumulator or
+/// element; this does that (`rootsEnd` + `rootKeep`) and polls in the same
+/// step. The rooting flag and the collection request share the heap's poll
+/// byte, which the allocator raises itself (the arm line or large-range churn
+/// before arming, the pacer after). Below the arm line, with nothing
+/// requested, the step costs the one compare `rootKeep` alone did.
+///
+/// Call it only where `v` and the loop's earlier roots (its arguments, the VM
+/// stack, `gc_roots.temporary`) are everything the loop still needs. That is
+/// the same discipline that lets a demand force lead a collection at any
+/// native depth, and it also makes this a safe place for a peer to park, so
+/// unlike the force boundary it parks at any `native_depth`. A collection
+/// stop always coincides with a raised request (the leader clears it only
+/// while the world is stopped), so peers see it too.
+pub inline fn rootReplaceAtSafepoint(self: *VM, scope: RootScope, v: Value) void {
+    self.gc_roots.temporary.items.len = scope;
+    // Only test the byte here (it folds into one compare); the slow path
+    // reloads it.
+    if (self.heap.collection.pollBits() != 0) rootReplaceAtSafepointSlow(self, v.bits);
+}
+
+// `v` travels as its bits so the caller can keep it in a register (a by-value
+// struct parameter is passed by reference, forcing a stack spill per step).
+noinline fn rootReplaceAtSafepointSlow(self: *VM, v_bits: u64) void {
+    const v: Value = .{ .bits = v_bits };
+    const bits = self.heap.collection.pollBits();
+    const C = @TypeOf(self.heap.collection);
+    // Root first: the collection below must see `v`. When this very
+    // safepoint arms tracking, `v` predates arming and is pinned.
+    if (bits >= C.poll_root_active) rootKeep(self, v);
+    if (bits & C.poll_collect != 0) gcSafepointSlow(self);
+}
+
+noinline fn gcSafepointSlow(self: *VM) void {
+    @branchHint(.cold);
+    if (self.workers.gcStopRequested()) {
+        self.workers.gcSafepointPark(self.workerId());
+        return;
+    }
+    leadOrJoinCollection(self);
+}
+
+/// Become this cycle's collector (stop the world, collect, release) or, if
+/// another worker won the race, park as its peer. Caller is at a safepoint.
+fn leadOrJoinCollection(self: *VM) void {
+    if (!self.heap.gcCollectRequested()) return;
     if (!self.workers.gcTryBeginCollection()) {
         self.workers.gcSafepointPark(self.workerId());
         return;

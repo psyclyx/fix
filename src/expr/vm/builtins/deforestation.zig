@@ -298,8 +298,7 @@ pub noinline fn tryFoldlStream(self: *VM, op: Value, acc_in: Value, list: Value,
             try vm_stack.push(self, item);
             const raw = try vm_closures.runIsolatedFrame(self, cl.chunk, cl.closure.chunk_id, 2, cl.closure.upvalues, cl.closure.owner, true);
             acc = try vm_force.forceValue(self, raw);
-            vm_force.rootsEnd(self, acc_scope);
-            vm_force.rootKeep(self, acc);
+            vm_force.rootReplaceAtSafepoint(self, acc_scope, acc);
         }
         return acc;
     }
@@ -309,8 +308,7 @@ pub noinline fn tryFoldlStream(self: *VM, op: Value, acc_in: Value, list: Value,
         if (strict_acc and acc.isThunk()) acc = try vm_force.forceValue(self, acc);
         const item = try evalStreamAt(self, &stream, i);
         acc = try stepFoldStrict(self, hop, acc, item);
-        vm_force.rootsEnd(self, acc_scope);
-        vm_force.rootKeep(self, acc);
+        vm_force.rootReplaceAtSafepoint(self, acc_scope, acc);
     }
     return acc;
 }
@@ -333,15 +331,13 @@ pub noinline fn tryFilterStream(self: *VM, pred: Value, list: Value, n: usize) !
     while (i < n) : (i += 1) {
         if (i & 8191 == 0 and vm_force.specBailRequested(self)) return error.SpeculativeBail;
         const item = try evalStreamAt(self, &stream, i);
-        const keep = blk: {
-            const elem_scope = vm_force.rootsBegin(self);
-            defer vm_force.rootsEnd(self, elem_scope);
-            vm_force.rootKeep(self, item);
-            break :blk try lists.evalHoistedPred(self, hp, item);
-        };
-        if (keep) {
-            vm_force.rootKeep(self, item);
+        // Root the element (kept ones stay rooted for the output) and poll.
+        const elem_scope = vm_force.rootsBegin(self);
+        vm_force.rootReplaceAtSafepoint(self, elem_scope, item);
+        if (try lists.evalHoistedPred(self, hp, item)) {
             try out.append(self.allocator, item);
+        } else {
+            vm_force.rootsEnd(self, elem_scope);
         }
     }
     return Value.list(try self.heap.addList(out.items));
@@ -358,12 +354,11 @@ pub noinline fn tryAllOrAnyStream(self: *VM, pred: Value, list: Value, n: usize,
     vm_force.rootKeep(self, pred);
     vm_force.rootKeep(self, list);
 
+    const elem_scope = vm_force.rootsBegin(self);
     var i: usize = 0;
     while (i < n) : (i += 1) {
         const item = try evalStreamAt(self, &stream, i);
-        const elem_scope = vm_force.rootsBegin(self);
-        defer vm_force.rootsEnd(self, elem_scope);
-        vm_force.rootKeep(self, item);
+        vm_force.rootReplaceAtSafepoint(self, elem_scope, item);
         const matched = try lists.evalHoistedPred(self, hp, item);
         if (is_any and matched) return Value.boolVal(true);
         if (!is_any and !matched) return Value.boolVal(false);
@@ -627,8 +622,7 @@ pub fn builtinFoldlMap(self: *VM, op_arg: Value, nul_arg: Value, fn_arg: Value, 
             if (hop.isStrictAcc() and acc.isThunk()) acc = try vm_force.forceValue(self, acc);
             const elem = try vm_force.forceValue(self, try self.heap.getListItem(thunks_list_id, i));
             acc = try stepFoldStrict(self, hop, acc, elem);
-            vm_force.rootsEnd(self, acc_scope);
-            vm_force.rootKeep(self, acc);
+            vm_force.rootReplaceAtSafepoint(self, acc_scope, acc);
         }
         return acc;
     }
@@ -656,8 +650,7 @@ pub fn builtinFoldlMap(self: *VM, op_arg: Value, nul_arg: Value, fn_arg: Value, 
                 try vm_stack.push(self, mapped);
                 const oraw = try vm_closures.runIsolatedFrame(self, ocl.chunk, ocl.closure.chunk_id, 2, ocl.closure.upvalues, ocl.closure.owner, true);
                 acc = try vm_force.forceValue(self, oraw);
-                vm_force.rootsEnd(self, acc_scope);
-                vm_force.rootKeep(self, acc);
+                vm_force.rootReplaceAtSafepoint(self, acc_scope, acc);
             }
             return acc;
         }
@@ -667,8 +660,7 @@ pub fn builtinFoldlMap(self: *VM, op_arg: Value, nul_arg: Value, fn_arg: Value, 
             const item = try self.heap.getListItem(list_id, i);
             const mapped = try vm_force.forceValue(self, try lists.evalHoistedFunc1(self, hf, item));
             acc = try stepFoldStrict(self, hop, acc, mapped);
-            vm_force.rootsEnd(self, acc_scope);
-            vm_force.rootKeep(self, acc);
+            vm_force.rootReplaceAtSafepoint(self, acc_scope, acc);
         }
         return acc;
     }
@@ -682,8 +674,7 @@ pub fn builtinFoldlMap(self: *VM, op_arg: Value, nul_arg: Value, fn_arg: Value, 
         const tid = try self.heap.addApply1Thunk(func, item);
         if (speculatable) _ = self.workers.submitSpeculativeThunk(tid, self.workerId());
         acc = try stepFoldGeneral(self, hop, acc, Value.thunk(tid));
-        vm_force.rootsEnd(self, acc_scope);
-        vm_force.rootKeep(self, acc);
+        vm_force.rootReplaceAtSafepoint(self, acc_scope, acc);
     }
     return acc;
 }
@@ -725,8 +716,7 @@ pub fn builtinFoldlGenList(self: *VM, op_arg: Value, nul_arg: Value, fn_arg: Val
             if (hop.isStrictAcc() and acc.isThunk()) acc = try vm_force.forceValue(self, acc);
             const elem = try vm_force.forceValue(self, try self.heap.getListItem(thunks_list_id, i));
             acc = try stepFoldStrict(self, hop, acc, elem);
-            vm_force.rootsEnd(self, acc_scope);
-            vm_force.rootKeep(self, acc);
+            vm_force.rootReplaceAtSafepoint(self, acc_scope, acc);
         }
         return acc;
     }
@@ -751,8 +741,7 @@ pub fn builtinFoldlGenList(self: *VM, op_arg: Value, nul_arg: Value, fn_arg: Val
                 try vm_stack.push(self, Value.int(@intCast(i)));
                 const oraw = try vm_closures.runIsolatedFrame(self, ocl.chunk, ocl.closure.chunk_id, 2, ocl.closure.upvalues, ocl.closure.owner, true);
                 acc = try vm_force.forceValue(self, oraw);
-                vm_force.rootsEnd(self, acc_scope);
-                vm_force.rootKeep(self, acc);
+                vm_force.rootReplaceAtSafepoint(self, acc_scope, acc);
             }
             return acc;
         }
@@ -760,8 +749,7 @@ pub fn builtinFoldlGenList(self: *VM, op_arg: Value, nul_arg: Value, fn_arg: Val
         while (i < n) : (i += 1) {
             if (i & 8191 == 0 and vm_force.specBailRequested(self)) return error.SpeculativeBail;
             acc = try stepFoldGeneral(self, hop, acc, Value.int(@intCast(i)));
-            vm_force.rootsEnd(self, acc_scope);
-            vm_force.rootKeep(self, acc);
+            vm_force.rootReplaceAtSafepoint(self, acc_scope, acc);
         }
         return acc;
     }
@@ -777,8 +765,7 @@ pub fn builtinFoldlGenList(self: *VM, op_arg: Value, nul_arg: Value, fn_arg: Val
                 try vm_stack.push(self, elem);
                 const oraw = try vm_closures.runIsolatedFrame(self, ocl.chunk, ocl.closure.chunk_id, 2, ocl.closure.upvalues, ocl.closure.owner, true);
                 acc = try vm_force.forceValue(self, oraw);
-                vm_force.rootsEnd(self, acc_scope);
-                vm_force.rootKeep(self, acc);
+                vm_force.rootReplaceAtSafepoint(self, acc_scope, acc);
             }
             return acc;
         }
@@ -786,8 +773,7 @@ pub fn builtinFoldlGenList(self: *VM, op_arg: Value, nul_arg: Value, fn_arg: Val
         while (i < n) : (i += 1) {
             if (i & 8191 == 0 and vm_force.specBailRequested(self)) return error.SpeculativeBail;
             acc = try stepFoldGeneral(self, hop, acc, elem);
-            vm_force.rootsEnd(self, acc_scope);
-            vm_force.rootKeep(self, acc);
+            vm_force.rootReplaceAtSafepoint(self, acc_scope, acc);
         }
         return acc;
     }
@@ -807,8 +793,7 @@ pub fn builtinFoldlGenList(self: *VM, op_arg: Value, nul_arg: Value, fn_arg: Val
                 try vm_stack.push(self, mapped);
                 const oraw = try vm_closures.runIsolatedFrame(self, ocl.chunk, ocl.closure.chunk_id, 2, ocl.closure.upvalues, ocl.closure.owner, true);
                 acc = try vm_force.forceValue(self, oraw);
-                vm_force.rootsEnd(self, acc_scope);
-                vm_force.rootKeep(self, acc);
+                vm_force.rootReplaceAtSafepoint(self, acc_scope, acc);
             }
             return acc;
         }
@@ -818,8 +803,7 @@ pub fn builtinFoldlGenList(self: *VM, op_arg: Value, nul_arg: Value, fn_arg: Val
             if (strict_acc and acc.isThunk()) acc = try vm_force.forceValue(self, acc);
             const mapped = try vm_force.forceValue(self, try lists.evalHoistedFunc1(self, hf, Value.int(@intCast(i))));
             acc = try stepFoldStrict(self, hop, acc, mapped);
-            vm_force.rootsEnd(self, acc_scope);
-            vm_force.rootKeep(self, acc);
+            vm_force.rootReplaceAtSafepoint(self, acc_scope, acc);
         }
         return acc;
     }
@@ -831,8 +815,7 @@ pub fn builtinFoldlGenList(self: *VM, op_arg: Value, nul_arg: Value, fn_arg: Val
         const tid = try self.heap.addApply1Thunk(func, Value.int(@intCast(i)));
         if (speculatable) _ = self.workers.submitSpeculativeThunk(tid, self.workerId());
         acc = try stepFoldGeneral(self, hop, acc, Value.thunk(tid));
-        vm_force.rootsEnd(self, acc_scope);
-        vm_force.rootKeep(self, acc);
+        vm_force.rootReplaceAtSafepoint(self, acc_scope, acc);
     }
     return acc;
 }
@@ -895,8 +878,7 @@ pub fn builtinFoldlFilter(self: *VM, op_arg: Value, nul_arg: Value, pred_arg: Va
                     try vm_stack.push(self, item);
                     const oraw = try vm_closures.runIsolatedFrame(self, ocl.chunk, ocl.closure.chunk_id, 2, ocl.closure.upvalues, ocl.closure.owner, true);
                     acc = try vm_force.forceValue(self, oraw);
-                    vm_force.rootsEnd(self, acc_scope);
-                    vm_force.rootKeep(self, acc);
+                    vm_force.rootReplaceAtSafepoint(self, acc_scope, acc);
                 }
                 return if (acc.isThunk()) vm_force.forceValue(self, acc) else acc;
             }
@@ -916,8 +898,7 @@ pub fn builtinFoldlFilter(self: *VM, op_arg: Value, nul_arg: Value, pred_arg: Va
                     const next_acc = try stepFoldGeneral(self, hop, acc, item);
                     vm_force.rootsEnd(self, elem_scope);
                     acc = next_acc;
-                    vm_force.rootsEnd(self, acc_scope);
-                    vm_force.rootKeep(self, acc);
+                    vm_force.rootReplaceAtSafepoint(self, acc_scope, acc);
                 }
             }
             return if (acc.isThunk()) vm_force.forceValue(self, acc) else acc;
@@ -948,8 +929,7 @@ pub fn builtinFoldlFilter(self: *VM, op_arg: Value, nul_arg: Value, pred_arg: Va
             if (!res.isBool()) return error.TypeError;
             if (res.asBool()) {
                 acc = try stepFoldGeneral(self, hop, acc, try self.heap.getListItem(list_id, i));
-                vm_force.rootsEnd(self, acc_scope);
-                vm_force.rootKeep(self, acc);
+                vm_force.rootReplaceAtSafepoint(self, acc_scope, acc);
             }
         }
         return if (acc.isThunk()) vm_force.forceValue(self, acc) else acc;
@@ -980,8 +960,7 @@ pub fn builtinFoldlFilter(self: *VM, op_arg: Value, nul_arg: Value, pred_arg: Va
             try vm_stack.push(self, elem);
             const oraw = try vm_closures.runIsolatedFrame(self, ocl.chunk, ocl.closure.chunk_id, 2, ocl.closure.upvalues, ocl.closure.owner, true);
             acc = try vm_force.forceValue(self, oraw);
-            vm_force.rootsEnd(self, acc_scope);
-            vm_force.rootKeep(self, acc);
+            vm_force.rootReplaceAtSafepoint(self, acc_scope, acc);
         }
         return if (acc.isThunk()) vm_force.forceValue(self, acc) else acc;
     }
@@ -991,8 +970,7 @@ pub fn builtinFoldlFilter(self: *VM, op_arg: Value, nul_arg: Value, pred_arg: Va
         const item = try self.heap.getListItem(list_id, i);
         if (try lists.evalHoistedPred(self, hp, item)) {
             acc = try stepFoldGeneral(self, hop, acc, item);
-            vm_force.rootsEnd(self, acc_scope);
-            vm_force.rootKeep(self, acc);
+            vm_force.rootReplaceAtSafepoint(self, acc_scope, acc);
         }
     }
     return if (acc.isThunk()) vm_force.forceValue(self, acc) else acc;

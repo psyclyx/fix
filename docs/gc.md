@@ -21,21 +21,29 @@ memory figure.
   tracking. Everything allocated before arming stays pinned; the arm line
   bounds that prefix, and in Nix evaluations it is mostly live anyway (the
   package-set fixpoints).
+- **Early arming on large-range churn.** Once fresh store reservations for
+  large ranges (list, attrset, or string storage of 8 KiB and up) reach
+  `large_arm_bytes` (64 MiB), arming is requested regardless of the total.
+  Ordinary evaluations reserve few such ranges; none of the bench workloads
+  arms early. A program that keeps copying a growing collection
+  (`foldl' (a: b: a ++ b)`) reserves them by the gigabyte, almost all of it
+  garbage, and would otherwise pin all of that below the arm line.
 - **Minor trigger.** Each worker batches its allocation volume (object
   slots and range-store slots, fresh or reused) into a shared counter. A
   minor is requested once allocation since the last collection reaches
-  `max(min_nursery_bytes, old_bytes × growth_percent / 100)` — 512 MiB and
-  100% by default — so the heap settles near twice the live set.
+  `max(min_nursery_bytes, old_bytes × growth_percent / 100)` — 128 MiB and
+  100% by default — so the heap settles near twice the live set (the
+  minimum binds only when the old generation is smaller than it).
 - **Major trigger.** `old_bytes` is the full live set after a major plus each
   later minor's survivors (the marker's live tally, string text included).
   The next collection is a major once it has doubled since the last major.
 - **Soft limit.** `--gc-budget=SIZE` caps the nursery to the room left under
-  SIZE (floored at a quarter of the minimum nursery) and escalates to a major
+  SIZE (floored at the minimum nursery) and escalates to a major
   when the old generation crowds it. A live set larger than the limit still
   runs; it collects more often instead of failing. `--gc-budget=0` disables
   collection entirely (bump allocation only).
-- **Knobs (measurement only).** `FIX_GC_ARM_MB`, `FIX_GC_NURSERY_MB`, and
-  `FIX_GC_GROWTH` (percent) override the pacer constants; `FIX_GC_LOG=1`
+- **Knobs (measurement only).** `FIX_GC_ARM_MB`, `FIX_GC_LARGE_ARM_MB`,
+  `FIX_GC_NURSERY_MB`, and `FIX_GC_GROWTH` (percent) override the pacer constants; `FIX_GC_LOG=1`
   prints one line per collection (kind, allocation since the last
   collection, pause, old-generation estimate, next trigger, reserved bytes).
 
@@ -101,6 +109,7 @@ Root set (all must be enumerated — precise):
 ## Sweep (reclaim)
 
 - Processing each young object: **marked ⇒ survivor**, promoted in place (`gcSetOld`, id unchanged, ranges stay put); **unmarked ⇒ dead**, its store ranges returned to the free lists in place and its slot id recycled.
+- **Streaming coalescing.** Sweep keeps a few open intervals per store and merges each freed range into whichever interval it extends. Adjacent dead ranges therefore join even when sweep order interleaves them with ranges from elsewhere, for example a fold step's large list reserved from the store tail alongside small objects from a TLAB chunk. Without this, every freed accumulator would stay a separate hole that the next, longer one cannot fit.
 - **Worker-local caches with shared overflow** reduce allocation-path
   contention. Sweep returns dead slots and ranges to the allocation worker's
   local cache; unused entries move to shared overflow at the stop-the-world
@@ -120,7 +129,8 @@ Root set (all must be enumerated — precise):
 
 ## Safepoints
 
-- Collections fire at the `forceThunk` safepoint once the pacer (or, before arming, the reserved-byte arm line) requests one. The coordinating fiber may enter at any native depth because builtin temporaries follow the explicit-root discipline; peer fibers park only at native-depth-zero boundaries before assisting the collection.
+- Collections fire at the `forceThunk` safepoint once the pacer (or, before arming, the reserved-byte arm line) requests one. The coordinating fiber may enter at any native depth because builtin temporaries follow the explicit-root discipline. At the force boundary, peer fibers park only at native-depth-zero boundaries before assisting the collection.
+- Long-running native loops are safepoints too: every fused and plain `foldl'` loop, plus the deforested `filter`/`all`/`any` stream loops. Each step already drops its previous root and roots the new accumulator or element. `rootReplaceAtSafepoint` does that and polls in the same step. A fold whose operator runs entirely in bytecode can allocate without ever claiming a thunk, so the force boundary alone would never see the request. The heap's poll byte holds both the rooting flag and the collection request, which the allocator raises itself. Below the arm line, with nothing requested, the step therefore costs the single compare the plain `rootKeep` already paid. A loop safepoint can lead a collection, and it can also park as a peer at any native depth.
 - Current-token thunk-memo and attr-cache entries are roots because they can momentarily be the sole reference to a shared value. After collection the **heap token is bumped**, making every old cache slot miss before a recycled ObjectId can be read as the prior value.
 
 ## Single-owner range invariant

@@ -624,7 +624,7 @@ pub fn coerceDerivationListToStringValue(self: *VM, list_id: ObjectId) !Value {
         // Zig memory across each later item's forces; re-root them per item.
         const iter_roots = vm_force.rootsBegin(self);
         defer vm_force.rootsEnd(self, iter_roots);
-        if (self.heap.collection.root_active) {
+        if (self.heap.collection.rootActive()) {
             for (ctx.items) |e| vm_force.rootKeep(self, e.value);
         }
         const forced = try vm_force.forceValue(self, item);
