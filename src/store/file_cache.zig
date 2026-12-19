@@ -499,19 +499,19 @@ pub const FileCache = struct {
     /// Trap: deliberately UNcached. Unlike `readFile`/`fileType`/`readDir`,
     /// this does not take the per-entry mutex or memoize on the `Entry`; it
     /// re-reads the symlink target fresh on every call and returns a newly
-    /// allocated copy the caller owns.
-    pub fn readLink(self: *FileCache, path: []const u8) ![]u8 {
-        const result = self.readLinkImpl(path);
+    /// allocated copy owned by `allocator`.
+    pub fn readLink(self: *FileCache, allocator: std.mem.Allocator, path: []const u8) ![]u8 {
+        const result = self.readLinkImpl(allocator, path);
         self.note(path, .{ .link = result catch null });
         return result;
     }
 
-    fn readLinkImpl(self: *FileCache, path: []const u8) ![]u8 {
+    fn readLinkImpl(self: *FileCache, allocator: std.mem.Allocator, path: []const u8) ![]u8 {
         const entry = try self.entryFor(path);
         const io = self.io orelse return error.FileIoUnavailable;
         var buffer: [std.fs.max_path_bytes]u8 = undefined;
         const len = try std.Io.Dir.readLinkAbsolute(io, entry.path, &buffer);
-        return self.allocator.dupe(u8, buffer[0..len]);
+        return allocator.dupe(u8, buffer[0..len]);
     }
 
     pub fn readDir(self: *FileCache, path: []const u8) ![]DirEntry {
