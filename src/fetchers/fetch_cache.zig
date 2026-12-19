@@ -1003,7 +1003,9 @@ pub const FetchCache = struct {
         }
         if (refresh) try self.writeTimestamp(io, marker);
 
-        return self.gitResultFromTransport(path, result, spec.submodules);
+        var out = try self.gitResultFromTransport(path, result, spec.submodules);
+        out.cached = !refresh;
+        return out;
     }
 
     const GitCredential = auth_mod.Credentials;
@@ -1741,6 +1743,50 @@ test "remote URL retries transient status then reuses the verified TTL cache" {
     try testing.expect(second.cached);
     try testing.expectEqualStrings(first.hash, second.hash);
     try testing.expectEqualStrings(first.path, second.path);
+}
+
+test "a remote git fetch reports cached only when it skips the remote" {
+    // #56: a pinned rev already in the cache must not log "fetched" again.
+    const testing = std.testing;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.createDir(testing.io, "source", .default_dir);
+    try tmp.dir.createDir(testing.io, "cache", .default_dir);
+    try tmp.dir.writeFile(testing.io, .{ .sub_path = "source/file", .data = "one" });
+    const source = try tmp.dir.realPathFileAlloc(testing.io, "source", testing.allocator);
+    defer testing.allocator.free(source);
+    const root = try tmp.dir.realPathFileAlloc(testing.io, "cache", testing.allocator);
+    defer testing.allocator.free(root);
+    try git_transport.createTestCommit(testing.allocator, testing.io, source, "one");
+    const url = try std.fmt.allocPrint(testing.allocator, "file://{s}", .{source});
+    defer testing.allocator.free(url);
+
+    var files = FileCache.init(testing.allocator);
+    defer files.deinit();
+    files.setIo(testing.io);
+    var fc = try FetchCache.init(testing.allocator, .{});
+    defer fc.deinit();
+    fc.setIo(testing.io);
+    try fc.setCacheRoot(root);
+
+    // `file://` takes the local snapshot path, which reads the repository
+    // every time and so is never a cache hit.
+    const local = try fc.fetchGit(&files, .{ .url = url }, null);
+    defer local.deinit(testing.allocator);
+    try testing.expect(!local.cached);
+    const local_again = try fc.fetchGit(&files, .{ .url = url }, null);
+    defer local_again.deinit(testing.allocator);
+    try testing.expect(!local_again.cached);
+
+    // The remote path, driven over the same repository.
+    const first = try fc.remoteGit(&files, .{ .url = url, .rev = local.rev }, null);
+    defer first.deinit(testing.allocator);
+    try testing.expect(!first.cached);
+    const second = try fc.remoteGit(&files, .{ .url = url, .rev = local.rev }, null);
+    defer second.deinit(testing.allocator);
+    try testing.expect(second.cached);
+    try testing.expectEqualStrings(first.rev, second.rev);
+    try testing.expectEqualStrings(first.out_path, second.out_path);
 }
 
 test "tarballs strip only a lone top-level directory and report the newest mtime" {

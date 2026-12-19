@@ -101,6 +101,10 @@ pub const GitResult = struct {
     submodules: bool,
     /// A local worktree with uncommitted tracked changes; `rev` is its HEAD.
     dirty: bool = false,
+    /// Served from the fetch cache without contacting the remote: a pinned
+    /// rev already cloned, or a ref still within `tarball-ttl`. A local
+    /// repository is snapshotted afresh on every fetch, so it never is.
+    cached: bool = false,
 
     pub fn deinit(self: GitResult, allocator: std.mem.Allocator) void {
         allocator.free(self.out_path);
