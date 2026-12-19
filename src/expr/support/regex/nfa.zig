@@ -91,7 +91,7 @@ pub fn classByteSet(class: parser.CharClass) ByteSet {
     return set;
 }
 
-test classByteSet {
+test "classByteSet agrees with matchesClass" {
     const cases = [_][]const u8{ "[a-z]", "[^a]", "[\xf0-a]", "[[:alpha:]0-9_]", "[^[:space:]]", "[[=a=]x]", "[]-a]" };
     var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena_state.deinit();

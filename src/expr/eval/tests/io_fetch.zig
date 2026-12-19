@@ -635,8 +635,11 @@ test "evaluate fetchTree builtin through fetch cache" {
         "payload.txt",
     });
     defer std.testing.allocator.free(file_path);
+    // The path case ingests a whole tree, so use the small temp dir: the repo
+    // root carries .zig-cache (tens of GB on a dev machine).
+    const tree_path = std.fs.path.dirname(file_path).?;
 
-    const path_source = try std.fmt.allocPrint(std.testing.allocator, "(builtins.fetchTree {{ type = \"path\"; path = \"{s}\"; }}).outPath", .{cwd});
+    const path_source = try std.fmt.allocPrint(std.testing.allocator, "(builtins.fetchTree {{ type = \"path\"; path = \"{s}\"; }}).outPath", .{tree_path});
     defer std.testing.allocator.free(path_source);
     const file_source = try std.fmt.allocPrint(std.testing.allocator, "builtins.readFile (builtins.fetchTree {{ type = \"file\"; url = \"file://{s}\"; }}).outPath", .{file_path});
     defer std.testing.allocator.free(file_source);
@@ -649,7 +652,7 @@ test "evaluate fetchTree builtin through fetch cache" {
     ev.policy.fetch_tree_enabled = true;
 
     // The tree's store path, as Nix gives it, even without store writes.
-    const expected_out = try sourceStorePath(&ev, cwd);
+    const expected_out = try sourceStorePath(&ev, tree_path);
     defer std.testing.allocator.free(expected_out);
     try expectStringValue(&ev, expected_out, path_source);
 

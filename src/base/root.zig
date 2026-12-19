@@ -68,4 +68,5 @@ test {
     _ = timebase;
     _ = pagemap;
     _ = file_io;
+    _ = xxhash3;
 }

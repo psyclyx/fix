@@ -38,4 +38,5 @@ test {
     _ = @import("support.zig");
     _ = probe;
     _ = @import("eval/concurrency_tests.zig");
+    _ = memory_config;
 }
