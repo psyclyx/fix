@@ -19,6 +19,7 @@ const scope = @import("scope.zig");
 const diagnostics = @import("diagnostics.zig");
 const strictness = @import("strictness.zig");
 const refs = @import("refs.zig");
+const intern_order = @import("intern_order.zig");
 
 pub const driver: context.Driver = .{
     .compile_node = compileNode,
@@ -70,6 +71,7 @@ fn needsAmbientScope(self: *Compiler, node: *const Node) bool {
 }
 
 fn compileAndFinish(self: *Compiler, node: *const Node, scope_value: ?Value) !void {
+    try intern_order.internNames(self, node);
     try compileWithScope(self, node, scope_value);
     try strictness.stampOnBuilder(self, node);
     try emit.emitRet(self);

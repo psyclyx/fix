@@ -189,3 +189,12 @@ test "the attributes derivation adds have CppNix's positions" {
         out,
     );
 }
+
+test "set equality compares attributes in the order Nix's parser met their names" {
+    // `a` is parsed before the binding name `z`, so `a` is compared first.
+    try expectRender("false", "let e1 = { a = false; z = throw \"x\"; }; e2 = { a = true; z = throw \"y\"; }; z = 1; in e1 == e2");
+    // `b` is parsed before `a` here, so Nix forces `b` first and throws.
+    try std_testing.expectError(error.NixThrow, renderForTest("{ b = throw \"x\"; a = false; } == { b = throw \"y\"; a = true; }"));
+    // Interpolated names are only known at run time and are left alone.
+    try expectStrictRender("{ a = { q = 1; }; }", "let x = \"q\"; in { a.\"${x}\" = 1; }");
+}
