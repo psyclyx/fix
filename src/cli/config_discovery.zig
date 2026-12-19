@@ -9,6 +9,7 @@ const std = @import("std");
 const engine = @import("expr");
 const args = @import("args.zig");
 const nix_conf = @import("nix_conf.zig");
+const flake_ref = @import("flake_ref.zig");
 const TextRef = @import("base").TextRef;
 
 const Engine = engine.Engine;
@@ -47,14 +48,15 @@ pub fn fetchFlakeSettings(
     }
 }
 
+/// Resolve as installable lowering does (`flake_ref.resolve`, cwd as base),
+/// so `nixConfig` is read from the same source the evaluation will use: a
+/// path inside a git checkout is the repository's tracked files (`git+file:`),
+/// not the whole live directory fetched as `path:`.
 fn resolveRef(allocator: std.mem.Allocator, io: std.Io, ref: []const u8) TextRef {
-    if (std.mem.eql(u8, ref, ".") or std.mem.startsWith(u8, ref, "./") or std.mem.startsWith(u8, ref, "../")) {
-        const cwd = std.process.currentPathAlloc(io, allocator) catch return .{ .borrowed = ref };
-        defer allocator.free(cwd);
-        const absolute = std.fs.path.resolve(allocator, &.{ cwd, ref }) catch return .{ .borrowed = ref };
-        return .{ .owned = absolute };
-    }
-    return .{ .borrowed = ref };
+    const cwd = std.process.currentPathAlloc(io, allocator) catch return .{ .borrowed = ref };
+    defer allocator.free(cwd);
+    const resolved = flake_ref.resolve(allocator, io, cwd, ref) catch return .{ .borrowed = ref };
+    return .{ .owned = resolved };
 }
 
 fn foldOne(allocator: std.mem.Allocator, init: std.process.Init, ref: []const u8, settings: *nix_conf.Settings) void {
