@@ -197,7 +197,10 @@ reads are confined to the store and the flake's own source tree, `<...>` /
 content-locked (a `narHash` / `rev` / `sha256`). Pass `--impure` to lift all of
 these. `builtins.currentSystem` / `currentTime` are also unavailable in pure
 mode (a flake must take `system` as an output argument). Plain expression/file
-inputs (`-E`, a path) are impure as before.
+inputs (`-E`, a path) are impure unless `pure-eval` is set: `--pure-eval`,
+`--option pure-eval true`, or `pure-eval = true` in nix.conf puts them under
+the same policy (with only the store readable). The last of `--pure-eval`,
+`--no-pure-eval`, `--impure` and `--option pure-eval` on the command line wins.
 
 ### The flake command
 
@@ -226,7 +229,8 @@ eval is just the "pin everything" caller of the same machinery.
 | `--raw` | (`eval`) coerce to a string and write it without quotes or a trailing newline |
 | `--strict` | recursively force attr values + list items before writing |
 | `--read-write-mode` | (`eval`) register evaluated derivations and store-backed fetched sources while still printing the evaluated value |
-| `--impure` | disable pure evaluation for `--flake` installables (see below). Restores `builtins.getEnv`, out-of-tree filesystem reads, `<...>`/`NIX_PATH` lookups, and unlocked fetches |
+| `--impure` / `--no-pure-eval` | disable pure evaluation, the default for `--flake` installables (see below). Restores `builtins.getEnv`, out-of-tree filesystem reads, `<...>`/`NIX_PATH` lookups, and unlocked fetches |
+| `--pure-eval` | evaluate every source in pure mode (same as `--option pure-eval true`) |
 | `--experimental-features FEATS` / `--extra-experimental-features FEATS` | space-separated experimental features to enable (replace / append), Nix-style. Available: `pipe-operators` — the `\|>` / `<\|` pipe operators (sugar for application) → [syntax/nix-syntax.md](syntax/nix-syntax.md); `fetch-tree` — gates a direct `builtins.fetchTree` call; `flakes` — gates the flake builtins (`getFlake`, `parseFlakeRef`, `flakeRefToString`) and the `--flake` installable, and implies `fetch-tree`; `coerce-integers` — permits integer-to-string coercion in string concatenation. All off by default; a disabled builtin raises a hard (tryEval-uncatchable) error. |
 | `--deprecated-features FEATS` / `--extra-deprecated-features FEATS` | replace / append Lix-compatible legacy behavior switches. Available: `cr-line-endings`, `floating-without-zero`, `floor-ceil-corrupt-integers`, `nix-path-shadow`, `nul-bytes`, `or-as-identifier`, `rec-set-dynamic-attrs`, `rec-set-merges`, `rec-set-overrides`, and `tokens-no-whitespace`. |
 | `--workers N` | maximum worker threads; default `min(64, cpu_count)` (1 if single-threaded), spawning helpers elastically on demand → [parallel/workers.md](parallel/workers.md) |

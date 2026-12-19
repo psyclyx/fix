@@ -99,4 +99,23 @@ ok_if "--json alone does not write to the store" test ! -e "$store_path"
 t "--json --read-write-mode renders the same store path" "$want" \
     "$("$FIX" eval --json --read-write-mode -E "$json/README.md")"
 
+# --- pure-eval outside flakes ------------------------------------------------
+# `--option pure-eval true` (and `--pure-eval`, nix.conf) used to reach only
+# flake installables; a plain expression kept getEnv, currentSystem and
+# out-of-tree reads. `--impure` given later still wins, as in Nix.
+probe='[ (builtins ? currentSystem) (builtins.getEnv "HOME" == "") (builtins.pathExists /etc) ]'
+for form in "--option pure-eval true" "--pure-eval" "--impure --pure-eval"; do
+    # shellcheck disable=SC2086 # deliberate word splitting of the flag form
+    t "$form makes an expression pure" "[ false true false ]" "$(HOME=/home "$FIX" eval --strict $form -E "$probe" 2>&1)"
+done
+t "--impure after pure-eval wins" "[ true false true ]" \
+    "$(HOME=/home "$FIX" eval --strict --option pure-eval true --impure -E "$probe" 2>&1)"
+t "expressions stay impure by default" "[ true false true ]" "$(HOME=/home "$FIX" eval --strict -E "$probe" 2>&1)"
+pure_conf="$(e2e_mktemp)/nix.conf"
+echo 'pure-eval = true' >"$pure_conf"
+t "nix.conf pure-eval applies" "[ false true false ]" \
+    "$(HOME=/home NIX_USER_CONF_FILES="$pure_conf" "$FIX" eval --strict -E "$probe" 2>&1)"
+out=$("$FIX" eval --pure-eval -E "builtins.readFile $pure_conf" 2>&1)
+t "pure-eval forbids out-of-tree reads" "forbidden in pure evaluation mode" "$out"
+
 e2e_finish

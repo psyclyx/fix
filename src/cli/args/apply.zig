@@ -30,7 +30,8 @@ pub fn apply(
         .raw => options.output = .raw,
         .xml => options.output = .xml,
         .no_location => options.no_location = true,
-        .impure => options.impure = true,
+        .impure, .no_pure_eval => options.pure_eval = false,
+        .pure_eval => options.pure_eval = true,
         .strict => options.strict = true,
         .read_write_mode => options.read_write_mode = true,
         .experimental_features => {
@@ -45,7 +46,12 @@ pub fn apply(
             features.parseDeprecatedList(&options.deprecated_features, v0.?);
         },
         .extra_deprecated_features => features.parseDeprecatedList(&options.deprecated_features, v0.?),
-        .option => try options.option_overrides.append(allocator, .{ .name = v0.?, .value = v1.? }),
+        .option => {
+            // Pure eval is a source policy too (flakes default to it), so the
+            // CLI tracks it beside the settings overrides.
+            if (std.mem.eql(u8, v0.?, "pure-eval")) options.pure_eval = std.mem.eql(u8, std.mem.trim(u8, v1.?, " \t"), "true");
+            try options.option_overrides.append(allocator, .{ .name = v0.?, .value = v1.? });
+        },
         .no_link => options.no_link = true,
         .dry_run => options.dry_run = true,
         .find_file => options.find_file = true,

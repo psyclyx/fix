@@ -67,7 +67,8 @@ pub const SourceOptions = struct {
     cmd: Cmd = .eval,
     attr: ?[]const u8 = null,
     arg_defs: []const ArgDef = &.{},
-    impure: bool = false,
+    /// The CLI's `pure-eval` choice; null leaves each source its default.
+    pure_eval: ?bool = null,
 };
 
 /// A `--option NAME VALUE` override for a `nix.conf` setting. Applied over the
@@ -126,10 +127,12 @@ pub const Options = struct {
     /// compatibility (Nix's `nix-instantiate --eval --xml --no-location`) and
     /// is effectively a no-op — the output already matches Nix's no-location form.
     no_location: bool = false,
-    /// `--impure`: disable pure evaluation. Flake installables evaluate in pure
-    /// mode by default (getEnv hidden, out-of-tree reads and unlocked fetches
-    /// forbidden); this opts back out.
-    impure: bool = false,
+    /// Pure evaluation as the CLI last set it: `--pure-eval`, `--no-pure-eval`,
+    /// `--impure` (= false) or `--option pure-eval`. Null leaves the default:
+    /// pure for flake installables, else `pure-eval` from nix.conf (false).
+    /// Pure eval hides getEnv and currentSystem and forbids out-of-tree reads,
+    /// search-path lookups and unlocked fetches.
+    pure_eval: ?bool = null,
     experimental_features: ExperimentalFeatures = .{},
     /// True once `--experimental-features` (the replace form) has been seen on
     /// the CLI. It overrides the `nix.conf` base entirely; without it the config
@@ -306,7 +309,7 @@ pub const Options = struct {
             .cmd = self.cmd,
             .attr = attr,
             .arg_defs = self.arg_defs.items,
-            .impure = self.impure,
+            .pure_eval = self.pure_eval,
         };
     }
 };
@@ -333,6 +336,8 @@ pub const Opt = enum {
     read_write_mode,
     no_location,
     impure,
+    pure_eval,
+    no_pure_eval,
     // Settings / features.
     experimental_features,
     extra_experimental_features,
@@ -505,7 +510,9 @@ const specs = [_]Spec{
     .{ .id = .no_location, .long = "--no-location", .help = "omit source positions from --xml output", .show_in = value_cmds },
     .{ .id = .strict, .long = "--strict", .help = "recursively force values before writing", .show_in = value_cmds },
     .{ .id = .read_write_mode, .long = "--read-write-mode", .help = "allow eval to register derivations and sources in\nthe store", .show_in = &.{.eval} },
-    .{ .id = .impure, .long = "--impure", .help = "disable pure evaluation for flake installables\n(allow env, out-of-tree reads, unlocked fetches)", .show_in = selected_source_cmds },
+    .{ .id = .impure, .long = "--impure", .help = "disable pure evaluation, the default for flake\ninstallables (allow env, out-of-tree reads, unlocked\nfetches)", .completion_help = "disable pure evaluation", .show_in = selected_source_cmds },
+    .{ .id = .pure_eval, .long = "--pure-eval", .help = "evaluate in pure mode (as `--option pure-eval true`)", .show_in = selected_source_cmds },
+    .{ .id = .no_pure_eval, .long = "--no-pure-eval", .help = "same as --impure", .show_in = selected_source_cmds },
 
     .{ .id = .experimental_features, .long = "--experimental-features", .arg = .req, .metavar = "FEATS", .help = "space-separated experimental features to enable,\nreplacing the current set (available: pipe-operators,\nfetch-tree, flakes, coerce-integers)", .completion_help = "replace enabled experimental features", .complete = .{ .experimental_feature, .none } },
     .{ .id = .extra_experimental_features, .long = "--extra-experimental-features", .arg = .req, .metavar = "FEATS", .help = "like --experimental-features, but adds to the set", .complete = .{ .experimental_feature, .none } },
@@ -1318,6 +1325,24 @@ test "find-file keeps ordered lookup names and is instantiate-only" {
 
     const wrong_command = [_][*:0]const u8{ "fix", "--find-file", "nixpkgs" };
     try std.testing.expectError(error.OptionNotValidForCommand, parseForTest(&wrong_command, .eval));
+}
+
+test "pure-eval follows the last of --pure-eval, --no-pure-eval, --impure and --option" {
+    const cases = [_]struct { argv: []const [*:0]const u8, want: ?bool }{
+        .{ .argv = &.{"fix"}, .want = null },
+        .{ .argv = &.{ "fix", "--pure-eval" }, .want = true },
+        .{ .argv = &.{ "fix", "--option", "pure-eval", "true" }, .want = true },
+        .{ .argv = &.{ "fix", "--option", "pure-eval", "true", "--impure" }, .want = false },
+        .{ .argv = &.{ "fix", "--impure", "--pure-eval" }, .want = true },
+        .{ .argv = &.{ "fix", "--pure-eval", "--no-pure-eval" }, .want = false },
+        .{ .argv = &.{ "fix", "--option", "pure-eval", "false" }, .want = false },
+    };
+    for (cases) |case| {
+        var options = try parseForTest(case.argv, .eval);
+        defer options.deinit(std.testing.allocator);
+        try std.testing.expectEqual(case.want, options.pure_eval);
+        try std.testing.expectEqual(case.want, options.sourceOptions().pure_eval);
+    }
 }
 
 test "legacy daemon settings are accepted by nix-instantiate modes" {

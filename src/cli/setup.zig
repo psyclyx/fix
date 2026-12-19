@@ -230,6 +230,10 @@ fn configureEngine(
     if (settings.getUint("max-call-depth")) |n|
         policy.max_call_depth = @intCast(@min(n, @as(u64, std.math.maxInt(u32))));
     ev.configureLanguage(policy);
+    // `pure-eval` (nix.conf, `--option`, `--pure-eval`, `--impure`) applies to
+    // every source; a flake installable re-applies it with its own default
+    // (pure) and readable source root when it is lowered.
+    if (options.pure_eval orelse boolSetting(settings, "pure-eval", false)) try ev.setPureEval(true, &.{});
     try ev.setFetchConnections(@intCast(@min(http_conn, @as(u64, std.math.maxInt(u32)))));
     if (settings.getUint("download-attempts")) |n|
         ev.setDownloadAttempts(@intCast(@min(n, @as(u64, std.math.maxInt(u32)))));

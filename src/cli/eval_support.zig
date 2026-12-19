@@ -375,15 +375,16 @@ fn lowerFlakeInstallable(ev: *Engine, io: std.Io, installable: []const u8, optio
     const resolved_ref = try cli_flake_ref.resolve(alloc, io, ev.basePath(), flake_ref);
     defer alloc.free(resolved_ref);
 
-    // Flake installables evaluate in pure mode (Nix's default); `--impure` opts
-    // out. A local-path flake's own source tree is readable besides the store.
+    // Flake installables evaluate in pure mode (Nix's default); `--impure` or
+    // `--option pure-eval false` opts out. A local-path flake's own source
+    // tree is readable besides the store.
     const flake_dir: ?[]const u8 = if (std.mem.startsWith(u8, resolved_ref, "path:"))
         resolved_ref["path:".len..]
     else if (resolved_ref.len > 0 and resolved_ref[0] == '/')
         resolved_ref
     else
         null;
-    try ev.setPureEval(!options.impure, if (flake_dir) |d| &.{d} else &.{});
+    try ev.setPureEval(options.pure_eval orelse true, if (flake_dir) |d| &.{d} else &.{});
     // Like `nix build`, a flake installable writes the lock file it computes.
     var policy = ev.languagePolicy();
     policy.write_flake_lock = true;

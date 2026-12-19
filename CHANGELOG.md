@@ -35,6 +35,10 @@ All notable changes to `fix` are documented in this file.
 
 ### Fixed
 
+- `--option pure-eval true` (and `pure-eval` in nix.conf) only affected
+  flake installables; `-E` and file sources kept `getEnv`, `currentSystem`
+  and out-of-tree reads. It now applies to every source, and `--pure-eval`
+  / `--no-pure-eval` are accepted, as in Nix.
 - A flake registry `path` entry lost its `rev` and `lastModified` (and a
   forge entry its `narHash`), so `getFlake "nixpkgs"` through a NixOS system
   registry had no `rev` and NixOS's version suffix, `/etc/os-release` and
