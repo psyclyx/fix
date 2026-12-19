@@ -8,6 +8,16 @@ const effects_mod = @import("../../effects.zig");
 const testing = std.testing;
 const io = std.testing.io;
 
+/// Delta sidecar saves need a page-table dirty-page scanner (Linux
+/// `PAGEMAP_SCAN` or `/proc/self/pagemap`). Elsewhere every save is a full
+/// base-image rewrite, so `.delta` files and a preserved base inode are not
+/// expected there; the evaluation results must still match.
+fn deltaSavesSupported() bool {
+    var scanner = @import("base").pagemap.Scanner.open() catch return false;
+    scanner.close();
+    return true;
+}
+
 const Project = struct {
     tmp: std.testing.TmpDir,
     root: []u8,
@@ -850,6 +860,7 @@ test "image: delta saves preserve base inode across edits, new imports, and defe
     }
     const base_stat = try std.Io.Dir.cwd().statFile(io, image_path, .{});
     try testing.expectError(error.FileNotFound, std.Io.Dir.cwd().statFile(io, delta_path, .{}));
+    const has_delta = deltaSavesSupported();
 
     // Edit 1: modify existing file -> delta save preserves base inode.
     try p.write("cfg.nix", "{ host = \"h1\"; extra = false; }");
@@ -860,9 +871,11 @@ test "image: delta saves preserve base inode across edits, new imports, and defe
         defer testing.allocator.free(want);
         try testing.expectEqualStrings(want, out);
     }
-    try testing.expectEqual(base_stat.inode, (try std.Io.Dir.cwd().statFile(io, image_path, .{})).inode);
-    const d1_stat = try std.Io.Dir.cwd().statFile(io, delta_path, .{});
-    try testing.expect(d1_stat.size > 0);
+    if (has_delta) {
+        try testing.expectEqual(base_stat.inode, (try std.Io.Dir.cwd().statFile(io, image_path, .{})).inode);
+        const d1_stat = try std.Io.Dir.cwd().statFile(io, delta_path, .{});
+        try testing.expect(d1_stat.size > 0);
+    }
 
     // Edit 2: add a brand-new imported file with new interned names & chunks.
     try p.write("extra.nix", "{ added_attr = \"hello-extra\"; nested = { k = 7 + 8; }; }");
@@ -874,7 +887,7 @@ test "image: delta saves preserve base inode across edits, new imports, and defe
         defer testing.allocator.free(want);
         try testing.expectEqualStrings(want, out);
     }
-    try testing.expectEqual(base_stat.inode, (try std.Io.Dir.cwd().statFile(io, image_path, .{})).inode);
+    if (has_delta) try testing.expectEqual(base_stat.inode, (try std.Io.Dir.cwd().statFile(io, image_path, .{})).inode);
 
     // Edit 3: edit the newly imported file (exercises delta_readers on new import).
     try p.write("extra.nix", "{ added_attr = \"updated-extra\"; nested = { k = 99; }; }");
@@ -885,7 +898,7 @@ test "image: delta saves preserve base inode across edits, new imports, and defe
         defer testing.allocator.free(want);
         try testing.expectEqualStrings(want, out);
     }
-    try testing.expectEqual(base_stat.inode, (try std.Io.Dir.cwd().statFile(io, image_path, .{})).inode);
+    if (has_delta) try testing.expectEqual(base_stat.inode, (try std.Io.Dir.cwd().statFile(io, image_path, .{})).inode);
 
     // Edit 4: major GC compacts into a new base image and removes `.delta`.
     try p.write("cfg.nix", "{ host = \"h4\"; extra = true; }");
@@ -916,7 +929,7 @@ test "image: delta saves preserve base inode across edits, new imports, and defe
         defer testing.allocator.free(want);
         try testing.expectEqualStrings(want, out);
     }
-    _ = try std.Io.Dir.cwd().statFile(io, delta_path, .{});
+    if (has_delta) _ = try std.Io.Dir.cwd().statFile(io, delta_path, .{});
 }
 
 test "image: corrupt, truncated, or stale delta falls back cleanly to base image" {
@@ -943,6 +956,9 @@ test "image: corrupt, truncated, or stale delta falls back cleanly to base image
         defer testing.allocator.free(out);
         try testing.expectEqualStrings("{ v = 20; }", out);
     }
+    // Without delta saves there is no sidecar to corrupt; the base-only
+    // round trip above is the whole test.
+    if (!deltaSavesSupported()) return;
     const orig_delta = try std.Io.Dir.cwd().readFileAlloc(io, delta_path, testing.allocator, .limited(64 << 20));
     defer testing.allocator.free(orig_delta);
 
@@ -1439,6 +1455,7 @@ test "image: key-projected edges persist across base image and delta sidecar rou
         try testing.expectEqualStrings(want, out);
     }
     const base_ino = (try std.Io.Dir.cwd().statFile(io, image_path, .{})).inode;
+    const has_delta = deltaSavesSupported();
 
     // 2. Reload base image, edit k0 -> verify key-projected cutoff + save delta sidecar.
     try writeCfg(&p, &cfg_buf, a, 100, 1, false);
@@ -1460,8 +1477,10 @@ test "image: key-projected edges persist across base image and delta sidecar rou
         try testing.expect(st.attr_cut_off >= 79);
         try ev.saveImage(image_path, source);
     }
-    try testing.expectEqual(base_ino, (try std.Io.Dir.cwd().statFile(io, image_path, .{})).inode);
-    _ = try std.Io.Dir.cwd().statFile(io, delta_path, .{});
+    if (has_delta) {
+        try testing.expectEqual(base_ino, (try std.Io.Dir.cwd().statFile(io, image_path, .{})).inode);
+        _ = try std.Io.Dir.cwd().statFile(io, delta_path, .{});
+    }
 
     // 3. Reload base + delta, edit k1 and remove k2 -> verify delta_readers preserved projections!
     try writeCfg(&p, &cfg_buf, a, 100, 200, true);
