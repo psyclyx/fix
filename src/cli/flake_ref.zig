@@ -22,7 +22,11 @@ pub fn resolve(allocator: std.mem.Allocator, io: std.Io, base: ?[]const u8, flak
         return std.fmt.allocPrint(allocator, "path:{s}{s}", .{ abs, rest[query..] });
     }
     if (flake_ref.len == 0 or (flake_ref[0] != '/' and flake_ref[0] != '.')) return allocator.dupe(u8, flake_ref);
-    const base_dir = base orelse return allocator.dupe(u8, flake_ref);
+    // An absolute path needs no base. Without this, a caller with no base
+    // path (`fix eval --flake /abs/repo#x`) handed the bare path to getFlake,
+    // which fetched it as `path:` — the whole live directory, untracked build
+    // output included — instead of the repository's tracked files.
+    const base_dir = if (flake_ref[0] == '/') "/" else base orelse return allocator.dupe(u8, flake_ref);
 
     var arena_state = std.heap.ArenaAllocator.init(allocator);
     defer arena_state.deinit();
@@ -165,6 +169,24 @@ test "a path in a git repository is the repository, with dir for a subdirectory"
     const passthrough = try resolve(std.testing.allocator, io, base, "github:o/r");
     defer std.testing.allocator.free(passthrough);
     try std.testing.expectEqualStrings("github:o/r", passthrough);
+}
+
+test "an absolute path resolves as the repository even without a base" {
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.createDirPath(io, "repo/.git/refs/heads");
+    try tmp.dir.writeFile(io, .{ .sub_path = "repo/.git/HEAD", .data = "ref: refs/heads/main\n" });
+    try tmp.dir.writeFile(io, .{ .sub_path = "repo/.git/refs/heads/main", .data = "6b9e77a289bf1270bc129dedbfe779c8007a0fb1\n" });
+    try tmp.dir.writeFile(io, .{ .sub_path = "repo/flake.nix", .data = "{}" });
+    const repo = try tmp.dir.realPathFileAlloc(io, "repo", std.testing.allocator);
+    defer std.testing.allocator.free(repo);
+
+    const got = try resolve(std.testing.allocator, io, null, repo);
+    defer std.testing.allocator.free(got);
+    const want = try std.fmt.allocPrint(std.testing.allocator, "git+file://{s}", .{repo});
+    defer std.testing.allocator.free(want);
+    try std.testing.expectEqualStrings(want, got);
 }
 
 test "a shallow checkout gets shallow=1, and a relative path: ref resolves" {
