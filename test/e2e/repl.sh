@@ -465,12 +465,16 @@ t "tty debug: completed result survives screen exit" "42" "$after_debug"
 
 # A return pause annotates the caller's source pointer, CIDER/SLIME-style,
 # rather than adding a detached value section or decorating bytecode.
+# Exactly three steps reach that pause (entry -> call -> body -> return), as in
+# the inline-returned-object check below. A fourth step finishes the outermost
+# frame without pausing, so the following `q` would land on the REPL prompt and
+# the ^D on that non-empty line would never exit, wedging script(1) forever.
 out=$(
     (
         sleep 0.4
         printf ':d (x: x) (y: y)\r'
         sleep 0.5
-        for _ in 1 2 3 4; do
+        for _ in 1 2 3; do
             printf 's'
             sleep 0.25
         done
