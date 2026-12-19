@@ -439,6 +439,7 @@ test "deeply nested derivation argument values evaluate" {
 test "derivation builtin rejects self-referential argument values" {
     var list_ev = try Engine.init(std.testing.allocator, .{ .worker_count = 0 });
     defer list_ev.deinit();
+    list_ev.policy.max_call_depth = 128;
     try std.testing.expectError(
         error.CallDepthExceeded,
         list_ev.evaluate(
@@ -454,6 +455,7 @@ test "derivation builtin rejects self-referential argument values" {
 
     var attrs_ev = try Engine.init(std.testing.allocator, .{ .worker_count = 0 });
     defer attrs_ev.deinit();
+    attrs_ev.policy.max_call_depth = 128;
     try std.testing.expectError(
         error.CallDepthExceeded,
         attrs_ev.evaluate(

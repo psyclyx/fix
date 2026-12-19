@@ -549,19 +549,6 @@ pub fn coerceAttrsToStringValue(self: *VM, attrs: Value) !Value {
 }
 
 pub fn coerceDerivationStringValue(self: *VM, arg: Value) !Value {
-    return coerceDerivationStringValueDepth(self, arg, 0);
-}
-
-/// Nix counts coercion recursion against the same `max-call-depth` budget
-/// as function calls (`EvalState::coerceToString` takes a `CallDepth`
-/// level), so a self-referential value errs like a runaway call chain and
-/// `--option max-call-depth` governs both.
-fn coerceDerivationStringValueDepth(self: *VM, arg: Value, depth: u32) anyerror!Value {
-    if (depth > self.policy.max_call_depth) return vm_trace.callDepthExceeded(self);
-    // Native backstop, same as forceThunkImpl: the logical budget can
-    // exceed what the running stack holds.
-    if (@frameAddress() < self.executionContextConst().stack_limit)
-        return vm_trace.stackOverflow(self);
     const value = try vm_force.forceValue(self, arg);
     switch (value.kind()) {
         .string, .string_context, .heap_string => return value,
@@ -581,17 +568,19 @@ fn coerceDerivationStringValueDepth(self: *VM, arg: Value, depth: u32) anyerror!
         },
         .bool_false, .null => return Value.string(try self.intern.intern("")),
         .bool_true => return Value.string(try self.intern.intern("1")),
-        .list => return coerceDerivationListToStringValueDepth(self, value.asObjectId(), depth),
-        .attrs => return coerceDerivationAttrsToStringValueDepth(self, value, depth),
+        .list => return coerceDerivationListToStringValue(self, value.asObjectId()),
+        .attrs => return coerceDerivationAttrsToStringValue(self, value),
         else => return error.TypeError,
     }
 }
 
 pub fn coerceDerivationListToStringValue(self: *VM, list_id: ObjectId) !Value {
-    return coerceDerivationListToStringValueDepth(self, list_id, 0);
-}
+    // Each nested list/attrs level counts against `max-call-depth`, as in
+    // `coerceListToStringValue`; a self-referential value errs instead of
+    // overflowing the native stack.
+    try vm_strings.coercionEnter(self);
+    defer vm_strings.coercionExit(self);
 
-fn coerceDerivationListToStringValueDepth(self: *VM, list_id: ObjectId, depth: u32) anyerror!Value {
     // GC: root the (bare-id) list across the recursive force-walk.
     const gc_roots = vm_force.rootsBegin(self);
     defer vm_force.rootsEnd(self, gc_roots);
@@ -621,7 +610,7 @@ fn coerceDerivationListToStringValueDepth(self: *VM, list_id: ObjectId, depth: u
         if (!first) try out.append(self.allocator, ' ');
         first = false;
         trailing_empty_list = false;
-        const item_value = try coerceDerivationStringValueDepth(self, forced, depth + 1);
+        const item_value = try coerceDerivationStringValue(self, forced);
         // GC: `item_value` may be a FRESH context string (nested-list/attrs
         // coercion) held only in this Zig local — not the rooted list arg.
         // `appendContextEntry` forces (context merge) and can collect; root
@@ -641,17 +630,16 @@ fn coerceDerivationListToStringValueDepth(self: *VM, list_id: ObjectId, depth: u
 }
 
 pub fn coerceDerivationAttrsToStringValue(self: *VM, attrs: Value) !Value {
-    return coerceDerivationAttrsToStringValueDepth(self, attrs, 0);
-}
+    try vm_strings.coercionEnter(self);
+    defer vm_strings.coercionExit(self);
 
-fn coerceDerivationAttrsToStringValueDepth(self: *VM, attrs: Value, depth: u32) anyerror!Value {
     const gc_roots = vm_force.rootsBegin(self);
     defer vm_force.rootsEnd(self, gc_roots);
     vm_force.rootKeep(self, attrs); // held across getAttrValue + callValue + coerce
     const to_string_id = try self.intern.wellKnown(.to_string);
     if (self.heap.getAttrValue(attrs.asObjectId(), to_string_id)) |to_string| {
         const result = try vm_closures.callValue(self, try vm_force.forceValue(self, to_string), attrs);
-        return coerceDerivationStringValueDepth(self, result, depth + 1);
+        return coerceDerivationStringValue(self, result);
     } else |err| switch (err) {
         error.MissingAttribute => {},
         else => return err,
@@ -662,5 +650,5 @@ fn coerceDerivationAttrsToStringValueDepth(self: *VM, attrs: Value, depth: u32) 
         error.MissingAttribute => return error.TypeError,
         else => return err,
     };
-    return coerceDerivationStringValueDepth(self, out_path, depth + 1);
+    return coerceDerivationStringValue(self, out_path);
 }
