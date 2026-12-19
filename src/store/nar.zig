@@ -90,7 +90,7 @@ pub fn ingest(
     unsupported: ?*Unsupported,
     retain_limit: usize,
 ) !Ingested {
-    var sink: RetainingHasher = .{ .allocator = allocator, .limit = retain_limit };
+    var sink: RetainingHasher = .{ .allocator = allocator, .limit = retain_limit, .hasher = .init(.{}) };
     defer sink.deinit();
     writeArchive(.{ .allocator = allocator, .files = files, .filter = filter, .unsupported = unsupported }, &sink.writer, path) catch |err| switch (err) {
         error.WriteFailed => return error.OutOfMemory, // the only way the sink fails
@@ -107,7 +107,9 @@ pub fn ingest(
 const RetainingHasher = struct {
     allocator: std.mem.Allocator,
     limit: usize,
-    hasher: Sha256 = .init(.{}),
+    // No default: `Sha256.init` probes CPU support at runtime, which a
+    // comptime field default cannot do (release builds reject it).
+    hasher: Sha256,
     spilled: bool = false,
     /// Bytes already hashed (and dropped) since spilling.
     hashed: u64 = 0,
