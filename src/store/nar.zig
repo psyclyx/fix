@@ -149,7 +149,17 @@ fn writeNode(allocator: std.mem.Allocator, files: *FileCache, writer: *std.Io.Wr
                 try writeString(writer, "");
             }
             try writeString(writer, "contents");
-            try writeString(writer, try files.readFile(path));
+            switch (try files.openContents(path)) {
+                .bytes => |bytes| try writeString(writer, bytes),
+                // Past `FileCache.stream_min_bytes`: copied through in
+                // chunks, never held whole, so no file is too big to ingest.
+                .stream => |stream| {
+                    defer stream.close(files.io.?);
+                    try writeLength(writer, stream.size);
+                    try files.streamContents(path, stream, writer);
+                    try writePadding(writer, stream.size);
+                },
+            }
         },
         .directory => {
             try writeString(writer, "type");
@@ -195,12 +205,19 @@ fn writeNode(allocator: std.mem.Allocator, files: *FileCache, writer: *std.Io.Wr
 }
 
 fn writeString(writer: *std.Io.Writer, text: []const u8) !void {
-    var len: [8]u8 = undefined;
-    std.mem.writeInt(u64, &len, text.len, .little);
-    try writer.writeAll(&len);
+    try writeLength(writer, text.len);
     try writer.writeAll(text);
-    const padding = (8 - text.len % 8) % 8;
-    try writer.splatByteAll(0, padding);
+    try writePadding(writer, text.len);
+}
+
+fn writeLength(writer: *std.Io.Writer, len: u64) !void {
+    var bytes: [8]u8 = undefined;
+    std.mem.writeInt(u64, &bytes, len, .little);
+    try writer.writeAll(&bytes);
+}
+
+fn writePadding(writer: *std.Io.Writer, len: u64) !void {
+    try writer.splatByteAll(0, @intCast((8 - len % 8) % 8));
 }
 
 fn sortedDirEntries(allocator: std.mem.Allocator, entries: []const FileCache.DirEntry) ![]FileCache.DirEntry {
@@ -244,6 +261,45 @@ test "streaming path digest matches retained canonical NAR bytes" {
     const digest = try hashPathDigest(testing.allocator, &files, path);
     const streaming_hash = std.fmt.bytesToHex(digest, .lower);
     try testing.expectEqualStrings(retained_hash, &streaming_hash);
+}
+
+test "a file past the streaming threshold serializes as if read whole" {
+    const testing = std.testing;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const size = FileCache.stream_min_bytes + 13;
+    {
+        var file = try tmp.dir.createFile(testing.io, "big", .{});
+        defer file.close(testing.io);
+        try file.setLength(testing.io, size);
+        try file.writePositionalAll(testing.io, "tail", size - 4);
+    }
+    const root = try tmp.dir.realPathFileAlloc(testing.io, ".", testing.allocator);
+    defer testing.allocator.free(root);
+    const path = try std.fs.path.join(testing.allocator, &.{ root, "big" });
+    defer testing.allocator.free(path);
+
+    var files = FileCache.init(testing.allocator);
+    defer files.deinit();
+    files.setIo(testing.io);
+
+    const digest = try hashPathDigest(testing.allocator, &files, path);
+
+    const contents = try testing.allocator.alloc(u8, size);
+    defer testing.allocator.free(contents);
+    @memset(contents, 0);
+    @memcpy(contents[size - 4 ..], "tail");
+    var expected: std.Io.Writer.Allocating = .init(testing.allocator);
+    defer expected.deinit();
+    for ([_][]const u8{ "nix-archive-1", "(", "type", "regular", "contents", contents, ")" }) |text|
+        try writeString(&expected.writer, text);
+    var expected_digest: [std.crypto.hash.sha2.Sha256.digest_length]u8 = undefined;
+    @import("base").sha256.Sha256.hash(expected.written(), &expected_digest, .{});
+    try testing.expectEqualSlices(u8, &expected_digest, &digest);
+
+    const serialized = try serialize(testing.allocator, &files, path, null);
+    defer testing.allocator.free(serialized);
+    try testing.expectEqualSlices(u8, expected.written(), serialized);
 }
 
 test "hashing symlinks with a separate scratch allocator does not cross-free into FileCache" {

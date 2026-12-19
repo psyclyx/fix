@@ -49,7 +49,11 @@ pub const FileCache = struct {
         hidden: ?[]const u8,
     };
 
-    const max_read_bytes = 128 * 1024 * 1024;
+    /// A regular file at most this large is read whole and cached when NAR
+    /// serialization asks for it, as `readFile` does; a larger one is
+    /// streamed from the host instead (`openContents`), so a tree with a big
+    /// blob costs neither a cache entry for it nor a whole-file buffer.
+    pub const stream_min_bytes = 8 * 1024 * 1024;
 
     /// What one read observed about `path`, in the cache's own semantics
     /// (lstat existence, lstat kind, followed directory test, bytes, listing,
@@ -59,9 +63,30 @@ pub const FileCache = struct {
         kind: ?FileKind,
         directory_following: bool,
         contents: ?[]const u8,
+        /// The same aspect as `contents`, for a file that was streamed
+        /// rather than held: `contentsDigest` of its bytes.
+        contents_digest: ?u64,
         listing: ?[]const DirEntry,
         link: ?[]const u8,
         executable: ?bool,
+    };
+
+    /// The digest `Observation.contents_digest` carries. Streaming hashes it
+    /// a chunk at a time with `ContentsDigest`, which gives the same value.
+    pub fn contentsDigest(bytes: []const u8) u64 {
+        return std.hash.Wyhash.hash(0, bytes);
+    }
+
+    pub const ContentsDigest = struct {
+        hasher: std.hash.Wyhash = .init(0),
+
+        pub fn update(self: *ContentsDigest, bytes: []const u8) void {
+            self.hasher.update(bytes);
+        }
+
+        pub fn final(self: *ContentsDigest) u64 {
+            return self.hasher.final();
+        }
     };
 
     pub const Observer = struct {
@@ -427,7 +452,7 @@ pub const FileCache = struct {
             io,
             host_path.path,
             self.allocator,
-            .limited(max_read_bytes),
+            .unlimited,
         ) catch |err| {
             if (err == error.IsDir) {
                 entry.exists_known = true;
@@ -506,7 +531,7 @@ pub const FileCache = struct {
             io,
             host_path.path,
             self.allocator,
-            .limited(max_read_bytes),
+            .unlimited,
         ) catch |err| {
             if (err == error.IsDir) {
                 entry.exists_known = true;
@@ -523,6 +548,119 @@ pub const FileCache = struct {
         entry.contents = handle;
         // See readFile: `kind` stays lstat-only.
         return handle.retain();
+    }
+
+    /// A regular file's contents as NAR serialization takes them: the cached
+    /// bytes when the file is at most `stream_min_bytes` (read and cached
+    /// here on a miss, exactly as `readFile` would), else an open file for
+    /// `streamContents` to copy out without holding it.
+    pub const Contents = union(enum) {
+        bytes: []const u8,
+        stream: Stream,
+    };
+
+    pub const Stream = struct {
+        file: std.Io.File,
+        /// From the open file's stat; `streamContents` copies exactly this
+        /// many bytes and fails if the file no longer has that length.
+        size: u64,
+
+        pub fn close(self: Stream, io: std.Io) void {
+            self.file.close(io);
+        }
+    };
+
+    pub fn openContents(self: *FileCache, path: []const u8) !Contents {
+        const result = self.openContentsImpl(path);
+        // A streamed file is noted once `streamContents` has seen its bytes.
+        if (result) |contents| switch (contents) {
+            .bytes => |bytes| self.note(path, .{ .contents = bytes }),
+            .stream => {},
+        } else |_| self.note(path, .{ .contents = null });
+        return result;
+    }
+
+    fn openContentsImpl(self: *FileCache, path: []const u8) !Contents {
+        const entry = try self.entryFor(path);
+        entry.mu.lock();
+        defer entry.mu.unlock();
+        if (entry.contents) |contents| return .{ .bytes = contents.bytes() };
+        if (entry.is_dir_following) |is_dir| if (is_dir) return error.IsDir;
+        var buf: [std.fs.max_path_bytes]u8 = undefined;
+        const host_path = try self.host(entry.path, &buf);
+        if (host_path.hidden) return error.FileNotFound;
+
+        const io = self.io orelse return error.FileIoUnavailable;
+        var file = try std.Io.Dir.cwd().openFile(io, host_path.path, .{});
+        var keep_open = false;
+        defer if (!keep_open) file.close(io);
+        const stat = try file.stat(io);
+        if (stat.kind == .directory) {
+            entry.exists_known = true;
+            entry.exists = true;
+            entry.is_dir_following = true;
+            return error.IsDir;
+        }
+        if (stat.kind == .file and stat.size > stream_min_bytes) {
+            keep_open = true;
+            return .{ .stream = .{ .file = file, .size = stat.size } };
+        }
+
+        const prev_tag = vma.setAllocTag(.file_cache);
+        defer _ = vma.setAllocTag(prev_tag);
+        const owned = try readOpenFile(self.allocator, io, file, stat);
+        const handle = try ImmutableBytes.fromOwned(self.allocator, owned);
+        entry.exists_known = true;
+        entry.exists = true;
+        entry.is_dir_following = false;
+        entry.contents = handle;
+        // See readFile: `kind` stays lstat-only.
+        return .{ .bytes = handle.bytes() };
+    }
+
+    /// The whole of an already open file: one positional read of its stat
+    /// size when it has one (the common case), else read to its end.
+    fn readOpenFile(allocator: std.mem.Allocator, io: std.Io, file: std.Io.File, stat: std.Io.File.Stat) ![]u8 {
+        if (stat.kind == .file and stat.size > 0) {
+            const len: usize = std.math.cast(usize, stat.size) orelse return error.FileTooBig;
+            const owned = try allocator.alloc(u8, len);
+            errdefer allocator.free(owned);
+            const n = try file.readPositionalAll(io, owned, 0);
+            if (n == len) return owned;
+            return allocator.realloc(owned, n);
+        }
+        var read_buf: [4096]u8 = undefined;
+        var reader = file.readerStreaming(io, &read_buf);
+        return reader.interface.allocRemaining(allocator, .unlimited) catch |err| switch (err) {
+            error.ReadFailed => return reader.err.?,
+            error.OutOfMemory, error.StreamTooLong => |e| return e,
+        };
+    }
+
+    /// Copy exactly `stream.size` bytes of `path` (opened by `openContents`)
+    /// to `writer`, then note them as `path`'s contents. A file that is
+    /// shorter or longer than its stat by the end fails with
+    /// `error.FileChangedWhileReading` rather than serializing a NAR whose
+    /// length prefix lies.
+    pub fn streamContents(self: *FileCache, path: []const u8, stream: Stream, writer: *std.Io.Writer) !void {
+        const io = self.io orelse return error.FileIoUnavailable;
+        var digest: ContentsDigest = .{};
+        // Heap, not stack: this can run on a fiber's small stack, and only
+        // files past `stream_min_bytes` come here.
+        const chunk = try self.allocator.alloc(u8, 256 * 1024);
+        defer self.allocator.free(chunk);
+        var offset: u64 = 0;
+        while (offset < stream.size) {
+            const want: usize = @intCast(@min(chunk.len, stream.size - offset));
+            const n = try stream.file.readPositional(io, &.{chunk[0..want]}, offset);
+            if (n == 0) return error.FileChangedWhileReading;
+            digest.update(chunk[0..n]);
+            try writer.writeAll(chunk[0..n]);
+            offset += n;
+        }
+        var probe: [1]u8 = undefined;
+        if (try stream.file.readPositional(io, &.{&probe}, offset) != 0) return error.FileChangedWhileReading;
+        self.note(path, .{ .contents_digest = digest.final() });
     }
 
     /// Seed the cache so `path` resolves to `contents` as a regular file,
@@ -1070,4 +1208,40 @@ test "FileCache serves a mounted store path from its host directory" {
     try cache.mount(store_path, copy, ".git");
     try tmp.dir.deleteTree(testing.io, "tree");
     try testing.expectEqualStrings("contents", try cache.readFile(store_path ++ "/sub/other"));
+}
+
+test "FileCache openContents caches a small file and streams a big one uncached" {
+    const testing = std.testing;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.writeFile(testing.io, .{ .sub_path = "small", .data = "small" });
+    {
+        var file = try tmp.dir.createFile(testing.io, "big", .{});
+        defer file.close(testing.io);
+        try file.setLength(testing.io, FileCache.stream_min_bytes + 1);
+    }
+    const root = try tmp.dir.realPathFileAlloc(testing.io, ".", testing.allocator);
+    defer testing.allocator.free(root);
+    const small = try std.fs.path.join(testing.allocator, &.{ root, "small" });
+    defer testing.allocator.free(small);
+    const big = try std.fs.path.join(testing.allocator, &.{ root, "big" });
+    defer testing.allocator.free(big);
+
+    var files = FileCache.init(testing.allocator);
+    defer files.deinit();
+    files.setIo(testing.io);
+
+    const small_contents = try files.openContents(small);
+    try testing.expectEqualStrings("small", small_contents.bytes);
+    // The same cached allocation `readFile` serves.
+    try testing.expectEqual(small_contents.bytes.ptr, (try files.readFile(small)).ptr);
+
+    const big_contents = try files.openContents(big);
+    const stream = big_contents.stream;
+    defer stream.close(testing.io);
+    try testing.expectEqual(@as(u64, FileCache.stream_min_bytes + 1), stream.size);
+    var sink: std.Io.Writer.Discarding = .init(&.{});
+    try files.streamContents(big, stream, &sink.writer);
+    try testing.expectEqual(@as(u64, FileCache.stream_min_bytes + 1), sink.fullCount());
+    try testing.expect((try files.entryFor(big)).contents == null);
 }

@@ -38,7 +38,21 @@ pub fn builtinPathExists(self: *VM, arg: Value) !Value {
 }
 
 pub fn builtinReadFile(self: *VM, arg: Value) !Value {
-    const contents = try self.files.readFile(try demandPathArg(self, arg));
+    const path = try demandPathArg(self, arg);
+    const contents = self.files.readFile(path) catch |err| switch (err) {
+        // A Nix string holds the whole file, so there is no streaming it;
+        // say which file did not fit rather than failing anonymously.
+        error.OutOfMemory, error.FileTooBig => {
+            const message = try std.fmt.allocPrint(self.allocator, "cannot read file '{s}': {s}", .{
+                path,
+                if (err == error.OutOfMemory) "out of memory" else "file too big",
+            });
+            defer self.allocator.free(message);
+            try vm_trace.setErrorMessage(self, message);
+            return err;
+        },
+        else => return err,
+    };
     if (comptime prof.enabled) if (self.workerId() == 0)
         prof_census.recordLongString(contents.len, false);
     return vm_strings.makeString(self, contents);

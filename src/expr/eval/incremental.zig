@@ -34,7 +34,7 @@ pub const Aspect = enum(u3) {
             .exists => .exists,
             .kind => .kind,
             .directory_following => .directory_following,
-            .contents => .contents,
+            .contents, .contents_digest => .contents,
             .listing => .listing,
             .link => .link,
             .executable => .executable,
@@ -65,10 +65,11 @@ pub fn fingerprint(observation: FileCache.Observation) u64 {
         .exists => |e| h.update(&.{@intFromBool(e)}),
         .kind => |k| h.update(&.{if (k) |kind| @as(u8, @backingInt(kind)) + 1 else 0}),
         .directory_following => |d| h.update(&.{@intFromBool(d)}),
-        .contents => |c| if (c) |bytes| {
-            h.update(&.{1});
-            h.update(bytes);
-        } else h.update(&.{0}),
+        // Held and streamed contents fingerprint alike: both by the digest
+        // `FileCache` defines, so reading a file whole and streaming it
+        // (as NAR serialization does past `stream_min_bytes`) agree.
+        .contents => |c| fingerprintContents(&h, if (c) |bytes| FileCache.contentsDigest(bytes) else null),
+        .contents_digest => |d| fingerprintContents(&h, d),
         .listing => |l| if (l) |entries| {
             h.update(&.{1});
             // Listings are unordered; hash a sorted projection.
@@ -88,6 +89,13 @@ pub fn fingerprint(observation: FileCache.Observation) u64 {
         .executable => |x| h.update(&.{if (x) |e| @as(u8, @intFromBool(e)) + 1 else 0}),
     }
     return h.final();
+}
+
+fn fingerprintContents(h: *std.hash.Wyhash, digest: ?u64) void {
+    if (digest) |d| {
+        h.update(&.{1});
+        h.update(std.mem.asBytes(&d));
+    } else h.update(&.{0});
 }
 
 pub const Changes = struct {
@@ -213,6 +221,25 @@ pub const Inputs = struct {
     }
 };
 
+/// `FileCache.contentsDigest` of `path`'s bytes, read a chunk at a time so
+/// no file is too big to re-check.
+fn streamedDigest(io: std.Io, path: []const u8) !u64 {
+    var file = try std.Io.Dir.cwd().openFile(io, path, .{});
+    defer file.close(io);
+    var digest: FileCache.ContentsDigest = .{};
+    var buffer: [32 * 1024]u8 = undefined;
+    var reader = file.readerStreaming(io, &buffer);
+    while (true) {
+        const chunk = reader.interface.peekGreedy(1) catch |err| switch (err) {
+            error.EndOfStream => break,
+            error.ReadFailed => return reader.err.?,
+        };
+        digest.update(chunk);
+        reader.interface.toss(chunk.len);
+    }
+    return digest.final();
+}
+
 /// The host's current answer for one aspect, fingerprinted with the same
 /// semantics `FileCache` uses when it serves a read.
 fn freshFingerprint(io: std.Io, scratch: std.mem.Allocator, path: []const u8, aspect: Aspect) !u64 {
@@ -233,12 +260,7 @@ fn freshFingerprint(io: std.Io, scratch: std.mem.Allocator, path: []const u8, as
             const is_dir = if (cwd.statFile(io, path, .{ .follow_symlinks = true })) |stat| stat.kind == .directory else |_| false;
             return fingerprint(.{ .directory_following = is_dir });
         },
-        .contents => {
-            const bytes = cwd.readFileAlloc(io, path, scratch, .limited(128 * 1024 * 1024)) catch
-                return fingerprint(.{ .contents = null });
-            defer scratch.free(bytes);
-            return fingerprint(.{ .contents = bytes });
-        },
+        .contents => return fingerprint(.{ .contents_digest = streamedDigest(io, path) catch null }),
         .listing => {
             var dir = cwd.openDir(io, path, .{ .iterate = true }) catch return fingerprint(.{ .listing = null });
             defer dir.close(io);
@@ -299,4 +321,13 @@ test "fingerprint: listings are order-insensitive, contents are exact" {
     try std.testing.expectEqual(fingerprint(.{ .listing = &one }), fingerprint(.{ .listing = &two }));
     try std.testing.expect(fingerprint(.{ .contents = "a" }) != fingerprint(.{ .contents = "b" }));
     try std.testing.expect(fingerprint(.{ .contents = null }) != fingerprint(.{ .contents = "" }));
+}
+
+test "fingerprint: streamed contents match held contents" {
+    const bytes = "a file NAR serialization streamed rather than held";
+    var digest: FileCache.ContentsDigest = .{};
+    digest.update(bytes[0..7]);
+    digest.update(bytes[7..]);
+    try std.testing.expectEqual(fingerprint(.{ .contents = bytes }), fingerprint(.{ .contents_digest = digest.final() }));
+    try std.testing.expectEqual(fingerprint(.{ .contents = null }), fingerprint(.{ .contents_digest = null }));
 }
