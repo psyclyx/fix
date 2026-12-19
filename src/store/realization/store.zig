@@ -873,10 +873,7 @@ pub const RealizationStore = struct {
         defer self.allocator.free(derived);
 
         while (true) {
-            self.graph.mu.lock();
-            const already_realized = self.graph.realized_outputs.contains(derived);
-            self.graph.mu.unlock();
-            if (already_realized) return;
+            if (self.outputRealized(derived)) return;
 
             const claim_result = try self.claimMissingPath(derived);
             const claim = claim_result.claim;
@@ -888,6 +885,17 @@ pub const RealizationStore = struct {
                     .permanent_failure => return claim.err.?,
                     .writing => unreachable,
                 }
+            }
+
+            // Double-check now that we hold the writer claim, as in
+            // `ensureClosureInner`. A previous writer marks the output realized
+            // and only then removes its claim, so a demander whose top-of-loop
+            // check ran before that mark but whose claim ran after the removal
+            // gets a fresh writer claim for an already-built output. Without
+            // this it would issue a second, redundant daemon build.
+            if (self.outputRealized(derived)) {
+                self.finishSuccessfulClaim(derived, claim);
+                return;
             }
 
             // The build itself is offloaded to the pool (the demanding caller
@@ -907,6 +915,12 @@ pub const RealizationStore = struct {
             self.finishSuccessfulClaim(derived, claim);
             return;
         }
+    }
+
+    fn outputRealized(self: *RealizationStore, derived: []const u8) bool {
+        self.graph.mu.lock();
+        defer self.graph.mu.unlock();
+        return self.graph.realized_outputs.contains(derived);
     }
 
     fn markOutputRealized(self: *RealizationStore, derived: []const u8) !void {
