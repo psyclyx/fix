@@ -544,7 +544,7 @@ test "evaluate fetchTree builtin through fetch cache" {
     defer std.testing.allocator.free(path_source);
     const file_source = try std.fmt.allocPrint(std.testing.allocator, "builtins.readFile (builtins.fetchTree {{ type = \"file\"; url = \"file://{s}\"; }}).outPath", .{file_path});
     defer std.testing.allocator.free(file_source);
-    const git_source = try std.fmt.allocPrint(std.testing.allocator, "let t = builtins.fetchTree {{ type = \"git\"; url = \"{s}\"; }}; in builtins.stringLength (t.shortRev or builtins.substring 0 7 t.dirtyShortRev)", .{cwd});
+    const git_source = try std.fmt.allocPrint(std.testing.allocator, "let t = builtins.fetchTree {{ type = \"git\"; url = \"{s}\"; }}; in builtins.stringLength (t.shortRev or (builtins.substring 0 7 t.dirtyShortRev))", .{cwd});
     defer std.testing.allocator.free(git_source);
 
     var ev = try Engine.init(std.testing.allocator, .{ .worker_count = 0 });
