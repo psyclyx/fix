@@ -147,6 +147,36 @@ test "sort partition and groupBy reject non-list arguments" {
     try std_testing.expectError(error.TypeError, renderForTest("builtins.genericClosure { startSet = 1; operator = item: [ ]; }"));
 }
 
+test "foldl' forces its seed to WHNF when returning on an empty list" {
+    // Callers like `//` expect evaluated expressions to be WHNF. Returning an
+    // unforced seed thunk on an empty list (or a filter that drops all items)
+    // crashed with `expected attrs, got thunk` (e.g. pyproject.nix pep621.nix).
+    const plain = try renderStrictForTest(
+        \\let x = { a = 1; };
+        \\in (builtins.foldl' (a: b: a // b) (if true then x else { }) [ ]) // { b = 2; }
+    );
+    defer std_testing.allocator.free(plain);
+    try std_testing.expectEqualStrings("{ a = 1; b = 2; }", plain);
+
+    const fused = try renderStrictForTest(
+        \\let x = { a = 1; };
+        \\in {
+        \\  mapped = (builtins.foldl' (a: b: a // b) (if true then x else { }) (builtins.map (v: v) [ ])) // { b = 2; };
+        \\  gen = (builtins.foldl' (a: b: a // b) (if true then x else { }) (builtins.genList (i: { }) 0)) // { b = 2; };
+        \\  filtered_empty = (builtins.foldl' (a: b: a // b) (if true then x else { }) (builtins.filter (_: true) [ ])) // { b = 2; };
+        \\  filtered_none = (builtins.foldl' (a: b: a // b) (if true then x else { }) (builtins.filter (_: false) [ { c = 3; } ])) // { b = 2; };
+        \\  unforced_let = let unused = builtins.foldl' (_: y: y) (builtins.throw "seed") [ ]; in 1;
+        \\  ignored_seed = builtins.foldl' (_: y: y) (builtins.throw "seed") [ 42 ];
+        \\  seq_throws = (builtins.tryEval (builtins.seq (builtins.foldl' (_: y: y) (builtins.throw "seed") [ ]) 1)).success;
+        \\}
+    );
+    defer std_testing.allocator.free(fused);
+    try std_testing.expectEqualStrings(
+        "{ filtered_empty = { a = 1; b = 2; }; filtered_none = { a = 1; b = 2; }; gen = { a = 1; b = 2; }; ignored_seed = 42; mapped = { a = 1; b = 2; }; seq_throws = false; unforced_let = 1; }",
+        fused,
+    );
+}
+
 test "foldl' on an empty list returns the seed without calling the operator" {
     const result = try renderForTest("builtins.foldl' (a: b: builtins.throw \"boom\") 5 [ ]");
     defer std_testing.allocator.free(result);

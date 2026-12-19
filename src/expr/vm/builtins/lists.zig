@@ -1130,7 +1130,7 @@ pub fn builtinFoldlStrict(self: *VM, op_arg: Value, nul_arg: Value, list_arg: Va
 
     const list_id = list.asObjectId();
     const n = try self.heap.getListLen(list_id);
-    if (n == 0) return acc;
+    if (n == 0) return vm_force.forceValue(self, acc);
     if (self.heap.isVirtualList(list_id)) {
         if (try deforestation.tryFoldlStream(self, op, acc, list, n)) |res| return res;
     }

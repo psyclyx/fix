@@ -593,7 +593,7 @@ pub fn builtinFoldlMap(self: *VM, op_arg: Value, nul_arg: Value, fn_arg: Value, 
     const list_id = list.asObjectId();
     const items = try self.heap.getList(list_id);
     const n = items.len;
-    if (n == 0) return acc;
+    if (n == 0) return vm_force.forceValue(self, acc);
 
     const root_scope = vm_force.rootsBegin(self);
     defer vm_force.rootsEnd(self, root_scope);
@@ -691,7 +691,7 @@ pub fn builtinFoldlGenList(self: *VM, op_arg: Value, nul_arg: Value, fn_arg: Val
     var acc = nul_arg;
     const func = try vm_force.forceValue(self, fn_arg);
     const n = try validateGenListCount(self, count_arg);
-    if (n == 0) return acc;
+    if (n == 0) return vm_force.forceValue(self, acc);
 
     const root_scope = vm_force.rootsBegin(self);
     defer vm_force.rootsEnd(self, root_scope);
@@ -843,7 +843,7 @@ pub fn builtinFoldlFilter(self: *VM, op_arg: Value, nul_arg: Value, pred_arg: Va
 
     const list_id = list.asObjectId();
     const n = try self.heap.getListLen(list_id);
-    if (n == 0) return acc;
+    if (n == 0) return vm_force.forceValue(self, acc);
 
     const root_scope = vm_force.rootsBegin(self);
     defer vm_force.rootsEnd(self, root_scope);
@@ -893,7 +893,7 @@ pub fn builtinFoldlFilter(self: *VM, op_arg: Value, nul_arg: Value, pred_arg: Va
                     vm_force.rootsEnd(self, acc_scope);
                     vm_force.rootKeep(self, acc);
                 }
-                return acc;
+                return if (acc.isThunk()) vm_force.forceValue(self, acc) else acc;
             }
             var i: usize = 0;
             while (i < n) : (i += 1) {
@@ -915,7 +915,7 @@ pub fn builtinFoldlFilter(self: *VM, op_arg: Value, nul_arg: Value, pred_arg: Va
                     vm_force.rootKeep(self, acc);
                 }
             }
-            return acc;
+            return if (acc.isThunk()) vm_force.forceValue(self, acc) else acc;
         }
     }
 
@@ -947,7 +947,7 @@ pub fn builtinFoldlFilter(self: *VM, op_arg: Value, nul_arg: Value, pred_arg: Va
                 vm_force.rootKeep(self, acc);
             }
         }
-        return acc;
+        return if (acc.isThunk()) vm_force.forceValue(self, acc) else acc;
     }
 
     vm_force.forceListAccelerate(self, list_id, items);
@@ -978,7 +978,7 @@ pub fn builtinFoldlFilter(self: *VM, op_arg: Value, nul_arg: Value, pred_arg: Va
             vm_force.rootsEnd(self, acc_scope);
             vm_force.rootKeep(self, acc);
         }
-        return acc;
+        return if (acc.isThunk()) vm_force.forceValue(self, acc) else acc;
     }
 
     var i: usize = 0;
@@ -990,7 +990,7 @@ pub fn builtinFoldlFilter(self: *VM, op_arg: Value, nul_arg: Value, pred_arg: Va
             vm_force.rootKeep(self, acc);
         }
     }
-    return acc;
+    return if (acc.isThunk()) vm_force.forceValue(self, acc) else acc;
 }
 
 /// Fused `builtins.concatStringsSep sep (builtins.map f xs)`.
