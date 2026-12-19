@@ -38,7 +38,7 @@ const std = @import("std");
 const builtin = @import("builtin");
 const sync = @import("base").sync;
 
-pub const protocol_checks = builtin.mode == .Debug or builtin.mode == .ReleaseSafe;
+pub const protocol_checks = builtin.mode == .debug or builtin.mode == .safe;
 
 pub const tag_mask: u64 = 0xFF;
 pub const state_shift: u6 = 8;
@@ -144,7 +144,7 @@ pub const Future = extern struct {
     }
 
     pub fn initTagged(tag: u8) Future {
-        return .{ .raw = @as(u64, tag) | (@as(u64, @intFromEnum(FutureState.unresolved)) << state_shift) };
+        return .{ .raw = @as(u64, tag) | (@as(u64, @backingInt(FutureState.unresolved)) << state_shift) };
     }
 
     /// Construct a Future born in `.resolved`. The embedder writes its own
@@ -154,7 +154,7 @@ pub const Future = extern struct {
     }
 
     pub fn initResolvedTagged(tag: u8) Future {
-        return .{ .raw = @as(u64, tag) | (@as(u64, @intFromEnum(FutureState.resolved)) << state_shift) };
+        return .{ .raw = @as(u64, tag) | (@as(u64, @backingInt(FutureState.resolved)) << state_shift) };
     }
 
     /// Construct a Future born in `.evaluating` claimed by `claimer`.
@@ -165,7 +165,7 @@ pub const Future = extern struct {
     pub fn initClaimedTagged(tag: u8, claimer: ClaimerId) Future {
         return .{
             .raw = @as(u64, tag) |
-                (@as(u64, @intFromEnum(FutureState.evaluating)) << state_shift) |
+                (@as(u64, @backingInt(FutureState.evaluating)) << state_shift) |
                 (@as(u64, claimer) << claimer_shift),
         };
     }
@@ -209,19 +209,19 @@ pub const Future = extern struct {
 
     /// Non-claiming peek: is this future still being evaluated by *someone*?
     pub inline fn isEvaluating(self: *const Future) bool {
-        return stateFieldRaw(self.loadRaw(.acquire)) == @intFromEnum(FutureState.evaluating);
+        return stateFieldRaw(self.loadRaw(.acquire)) == @backingInt(FutureState.evaluating);
     }
 
     /// Masked read of the FSM field (tag and flags stripped).
     pub inline fn stateField(self: *const Future, comptime order: std.builtin.AtomicOrder) FutureState {
-        return @enumFromInt(stateFieldRaw(self.loadRaw(order)));
+        return @fromBackingInt(@intCast(stateFieldRaw(self.loadRaw(order))));
     }
 
     /// Atomically transition from `expected_raw` (observed by caller) to
     /// `.evaluating` owned by `claimer`. Used by `installUpdate` / `reclaimCell`.
     pub fn tryClaimExpected(self: *Future, expected_raw: u64, claimer: ClaimerId) bool {
         const next = (expected_raw & preserve_mask) |
-            (@as(u64, @intFromEnum(FutureState.evaluating)) << state_shift) |
+            (@as(u64, @backingInt(FutureState.evaluating)) << state_shift) |
             (@as(u64, claimer) << claimer_shift);
         return @cmpxchgStrong(u64, &self.raw, expected_raw, next, .acquire, .monotonic) == null;
     }
@@ -235,14 +235,14 @@ pub const Future = extern struct {
                 if (s_raw == poisoned_state_field)
                     @panic("Future.tryClaim on a GC-swept object — stale reference held across a collection (missing root)");
             }
-            const s: FutureState = @enumFromInt(s_raw);
+            const s: FutureState = @fromBackingInt(@intCast(s_raw));
             switch (s) {
                 .resolved => return .already_resolved,
                 .blackhole => return .blackhole,
                 .errored => return .errored,
                 .unresolved => {
                     const next = (raw & preserve_mask) |
-                        (@as(u64, @intFromEnum(FutureState.evaluating)) << state_shift) |
+                        (@as(u64, @backingInt(FutureState.evaluating)) << state_shift) |
                         (@as(u64, claimer) << claimer_shift);
                     if (@cmpxchgWeak(u64, &self.raw, raw, next, .acquire, .monotonic) == null)
                         return .claimed;
@@ -266,13 +266,13 @@ pub const Future = extern struct {
             if (s_raw == poisoned_state_field)
                 @panic("Future.tryClaimSolo on a GC-swept object — stale reference held across a collection (missing root)");
         }
-        switch (@as(FutureState, @enumFromInt(s_raw))) {
+        switch (@as(FutureState, @fromBackingInt(@intCast(s_raw)))) {
             .resolved => return .already_resolved,
             .blackhole => return .blackhole,
             .errored => return .errored,
             .unresolved => {
                 const next = (raw & preserve_mask) |
-                    (@as(u64, @intFromEnum(FutureState.evaluating)) << state_shift) |
+                    (@as(u64, @backingInt(FutureState.evaluating)) << state_shift) |
                     (@as(u64, claimer) << claimer_shift);
                 @atomicStore(u64, &self.raw, next, .monotonic);
                 return .claimed;
@@ -294,7 +294,7 @@ pub const Future = extern struct {
     /// into the same word.
     pub inline fn publishSoloWithFlags(self: *Future, extra_flags: u64) void {
         const cur = self.loadRaw(.monotonic);
-        const next = (cur & preserve_mask) | (@as(u64, @intFromEnum(FutureState.resolved)) << state_shift) | extra_flags;
+        const next = (cur & preserve_mask) | (@as(u64, @backingInt(FutureState.resolved)) << state_shift) | extra_flags;
         @atomicStore(u64, &self.raw, next, .monotonic);
         if (cur & flag_waiters != 0) {
             @branchHint(.unlikely);
@@ -305,7 +305,7 @@ pub const Future = extern struct {
     /// `reset` for a single-worker process.
     pub fn resetSolo(self: *Future) void {
         const cur = self.loadRaw(.monotonic);
-        const next = (cur & preserve_mask) | (@as(u64, @intFromEnum(FutureState.unresolved)) << state_shift);
+        const next = (cur & preserve_mask) | (@as(u64, @backingInt(FutureState.unresolved)) << state_shift);
         @atomicStore(u64, &self.raw, next, .monotonic);
         if (cur & flag_waiters != 0) {
             @branchHint(.unlikely);
@@ -325,7 +325,7 @@ pub const Future = extern struct {
         // ensure `flag_waiters` is set on `self.raw`.
         var raw = self.loadRaw(.acquire);
         while (true) {
-            if (stateFieldRaw(raw) != @intFromEnum(FutureState.evaluating)) {
+            if (stateFieldRaw(raw) != @backingInt(FutureState.evaluating)) {
                 bucket.mu.unlock();
                 return false;
             }
@@ -349,7 +349,7 @@ pub const Future = extern struct {
     inline fn transitionAndWakeWithFlags(self: *Future, new_state: FutureState, extra_flags: u64) void {
         var cur = self.loadRaw(.monotonic);
         while (true) {
-            const next = (cur & preserve_mask) | (@as(u64, @intFromEnum(new_state)) << state_shift) | extra_flags;
+            const next = (cur & preserve_mask) | (@as(u64, @backingInt(new_state)) << state_shift) | extra_flags;
             if (@cmpxchgWeak(u64, &self.raw, cur, next, .acq_rel, .monotonic)) |actual| {
                 cur = actual;
                 continue;
@@ -384,7 +384,7 @@ pub const Future = extern struct {
     pub fn rearmQuiescent(self: *Future) void {
         const raw = self.loadRaw(.monotonic);
         std.debug.assert(raw & flag_waiters == 0);
-        const next = (raw & (tag_mask | flag_kind_mask)) | (@as(u64, @intFromEnum(FutureState.unresolved)) << state_shift);
+        const next = (raw & (tag_mask | flag_kind_mask)) | (@as(u64, @backingInt(FutureState.unresolved)) << state_shift);
         @atomicStore(u64, &self.raw, next, .release);
     }
 

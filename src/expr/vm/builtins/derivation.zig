@@ -504,7 +504,13 @@ fn normalizeDerivation(self: *VM, attrs_id: ObjectId, drv_name: []const u8, outp
     errdefer env.deinit(self.allocator);
     const original_attrs = try self.heap.materializeAttrs(attrs_id);
     if (structured) {
-        const json = try structuredAttrsJson(self, attrs_id, original_attrs.values, output_names.names, output_names.explicit, ignore_nulls, &inputs, &owned_strings);
+        // Nix reserves `__json` for the serialized structured attrs, so a
+        // user-supplied one would be silently overwritten; reject it instead.
+        if (try self.heap.getAttrValueOpt(attrs_id, try self.intern.intern("__json")) != null) {
+            try vm_trace.setErrorMessage(self, "a `__json` attribute cannot be passed to builtins.derivationStrict when structured attributes are enabled");
+            return error.InvalidDerivation;
+        }
+        const json = try structuredAttrsJson(self, attrs_id, original_attrs.values, output_names.explicit, ignore_nulls, &inputs, &owned_strings);
         try owned_strings.append(self.allocator, json);
         try env.append(self.allocator, .{ .name = "__json", .value = json });
     } else {
@@ -734,7 +740,6 @@ fn structuredAttrsJson(
     self: *VM,
     attrs_id: ObjectId,
     raw_values: []const Value,
-    outputs: []const InternId,
     explicit_outputs: bool,
     ignore_nulls: bool,
     inputs: *DerivationInputs,
@@ -758,7 +763,6 @@ fn structuredAttrsJson(
     for (entries) |entry| {
         if (entry.name == structured_id or entry.name == ignore_nulls_id or entry.name == args_id) continue;
         if (entry.name == outputs_id and !explicit_outputs) continue;
-        if (std.mem.indexOfScalar(InternId, outputs, entry.name) != null) continue;
         if (ignore_nulls and (try vm_force.forceValue(self, entry.value)).isNull()) continue;
         if (!first) try out.append(self.allocator, ',');
         first = false;

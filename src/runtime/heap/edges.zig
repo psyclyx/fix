@@ -125,7 +125,7 @@ fn walkThunk(
         return;
     }
 
-    switch (@as(FutureState, @enumFromInt(future_mod.stateFieldRaw(raw_state)))) {
+    switch (@as(FutureState, @fromBackingInt(@intCast(future_mod.stateFieldRaw(raw_state))))) {
         .resolved => {
             try sink.value(heap, thunk.payload.result);
             try walkRetainedTarget(Sink, sink, heap, id, thunk);

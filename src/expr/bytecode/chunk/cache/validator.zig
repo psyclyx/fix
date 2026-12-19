@@ -73,7 +73,7 @@ pub fn validateAndRemapInterns(
     while (ip < code.len) {
         const op_byte = code[ip];
         if (op_byte >= opcode_mod.count) return corruptAt(@src(), debug);
-        const op: opcode_mod.OpCode = @enumFromInt(op_byte);
+        const op: opcode_mod.OpCode = @fromBackingInt(@intCast(op_byte));
         switch (op) {
             inline else => |comptime_op| {
                 @setEvalBranchQuota(20_000);
@@ -146,6 +146,7 @@ pub fn validateAndRemapInterns(
                                 sortAttrPos(attr_pos[pos_start .. pos_start + pos_count]);
                             }
                         },
+                        .attrs_new_dyn_pos => try boundedRange(encoding.readU32(code, ip + 1), 1, attr_pos.len, debug),
                         .thunk_defer => {
                             const capture_count: u32 = encoding.readU16(code, ip + 9);
                             const capture_start = encoding.readU32(code, ip + 5);
@@ -161,6 +162,7 @@ pub fn validateAndRemapInterns(
                             comptime_op != .attrs_new_named and
                             comptime_op != .attrs_new_named_pos_srt and
                             comptime_op != .attrs_new_named_pos and
+                            comptime_op != .attrs_new_dyn_pos and
                             comptime_op != .thunk_defer);
                     }
                     var off = ip + 1;
@@ -309,7 +311,7 @@ fn fixNamedSortedOrder(code: []u8, ip: usize, unsorted_op: opcode_mod.OpCode, na
     var i: usize = 1;
     while (i < names.len) : (i += 1) {
         if (names[i - 1] >= names[i]) {
-            code[ip] = @intFromEnum(unsorted_op);
+            code[ip] = @backingInt(unsorted_op);
             return;
         }
     }

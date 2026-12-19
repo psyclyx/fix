@@ -272,7 +272,7 @@ fn maybeSiblingSweep(self: *VM, obj_id: types.ObjectId, member: Value) void {
     if (self.speculation.active) return;
     if (!member.isThunk()) return;
     const th = self.heap.getThunkAssumeValid(member.asObjectId());
-    if (@intFromEnum(th.future.stateField(.monotonic)) != @intFromEnum(future_mod.FutureState.unresolved)) return;
+    if (@backingInt(th.future.stateField(.monotonic)) != @backingInt(future_mod.FutureState.unresolved)) return;
     const workers = self.workers;
     if (!self.heap.trySiblingSweep(obj_id, workers.siblingMin(), workers.siblingMax())) return;
     const ok = workers.submitSiblingSweep(obj_id, workers.siblingUrgent(), self.workerId());
@@ -403,14 +403,14 @@ pub fn getAttrPathMixedOrValue(self: *VM, attrs_val: Value, dynamic_names: []con
         const tag = encoded_segments[offset];
         offset += 1;
         const name_id: InternId = switch (tag) {
-            @intFromEnum(bytecode_mod.MixedAttrSegmentTag.static) => name: {
+            @backingInt(bytecode_mod.MixedAttrSegmentTag.static) => name: {
                 const id = readU32(encoded_segments, offset);
                 offset += 4;
                 current = try forceForAttrProj(self, current, id);
                 if (!current.isAttrs()) return force.forceValue(self, default_val);
                 break :name id;
             },
-            @intFromEnum(bytecode_mod.MixedAttrSegmentTag.dynamic) => name: {
+            @backingInt(bytecode_mod.MixedAttrSegmentTag.dynamic) => name: {
                 const dyn_pending: ?PendingAttrEdge = if (self.incremental != null) blk: {
                     if (current.isThunk()) {
                         const tid = current.asObjectId();
@@ -483,14 +483,14 @@ pub fn hasAttrPathMixed(self: *VM, attrs_val: Value, dynamic_names: []const Valu
         const tag = encoded_segments[offset];
         offset += 1;
         const name_id: InternId = switch (tag) {
-            @intFromEnum(bytecode_mod.MixedAttrSegmentTag.static) => name: {
+            @backingInt(bytecode_mod.MixedAttrSegmentTag.static) => name: {
                 const id = readU32(encoded_segments, offset);
                 offset += 4;
                 current = try forceForAttrProj(self, current, id);
                 if (!current.isAttrs()) return false;
                 break :name id;
             },
-            @intFromEnum(bytecode_mod.MixedAttrSegmentTag.dynamic) => name: {
+            @backingInt(bytecode_mod.MixedAttrSegmentTag.dynamic) => name: {
                 const dyn_pending: ?PendingAttrEdge = if (self.incremental != null) blk: {
                     if (current.isThunk()) {
                         const tid = current.asObjectId();

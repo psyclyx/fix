@@ -42,6 +42,25 @@ pub fn buildAttrs(self: *VM, count: u16) !void {
     try stack.push(self, Value.attrs(id));
 }
 
+/// `attrs_new_dyn_pos`: one dynamic-key pair whose entry keeps `pos` for
+/// `unsafeGetAttrPos`. A null key gives `{ }`.
+pub fn buildDynamicAttr(self: *VM, pos: heap_mod.SourcePos) !void {
+    const start = self.sp - 2;
+    const key = self.stack[start];
+    try vm_strings.rejectContext(self, key);
+    if (key.isHeapString()) self.stack[start] = Value.string(try vm_strings.stringNameId(self, key));
+    var position = [_]heap_mod.AttrPosEntry{.{ .name = undefined, .pos = pos }};
+    const keyed = self.stack[start].kind() == .string;
+    if (keyed) position[0].name = self.stack[start].asInternId();
+    const id = try self.heap.addAttrsFromStackPairsSorted(self.stack[start..self.sp], if (keyed) &position else &.{});
+    if (comptime prof.enabled) {
+        prof_census.ctxInc(&prof_math.shapes.created_dynamic_lit, 1);
+        prof_census.ctxInc(&prof_math.shapes.entries_dynamic_lit, 1);
+    }
+    self.sp = start;
+    try stack.push(self, Value.attrs(id));
+}
+
 inline fn lookupOrBuildMergePlan(self: *VM, left_shape: types.ShapeId, right_shape: types.ShapeId) !?u32 {
     if (self.heap.lookupMergePlanL1(left_shape, right_shape)) |plan_id| return plan_id;
     return lookupOrBuildMergePlanCold(self, left_shape, right_shape);

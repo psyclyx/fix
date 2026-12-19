@@ -68,7 +68,7 @@ pub fn main(init: std.process.Init) !void {
     // `std.start` hands ReleaseSafe builds a leak-reporting DebugAllocator.
     const release_gpa = if (builtin.link_libc) std.heap.c_allocator else std.heap.smp_allocator;
     var large = process_support.LargeAllocator.init(release_gpa);
-    const allocator = if (comptime builtin.mode == .Debug) debug_gpa.allocator() else large.allocator();
+    const allocator = if (comptime builtin.mode == .debug) debug_gpa.allocator() else large.allocator();
     const process: cli.ProcessContext = .{
         .allocator = allocator,
         .memory_backing = large.hugePolicy(),

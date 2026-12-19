@@ -291,8 +291,8 @@ pub const Thunk = extern struct {
         var f = future_cell;
         const raw = f.loadRaw(.monotonic);
         f.raw = (raw & ~future.tag_mask) |
-            @as(u64, @intFromEnum(types.ObjectTag.thunk)) |
-            (@as(u64, @intFromEnum(kind)) << future.flag_kind_shift);
+            @as(u64, @backingInt(types.ObjectTag.thunk)) |
+            (@as(u64, @backingInt(kind)) << future.flag_kind_shift);
         return .{
             .future = f,
             .payload = payload,
@@ -465,7 +465,7 @@ pub const Thunk = extern struct {
     /// `payload.result` after publication across worker threads.
     pub inline fn peekResolvedEffectFree(self: *const Thunk) ?Value {
         const raw = self.future.loadRaw(.acquire);
-        if (future.stateFieldRaw(raw) != @intFromEnum(FutureState.resolved)) return null;
+        if (future.stateFieldRaw(raw) != @backingInt(FutureState.resolved)) return null;
         if ((raw & (future.flag_has_effects | future.flag_footprint)) != 0) return null;
         return self.payload.result;
     }
@@ -475,7 +475,7 @@ pub const Thunk = extern struct {
     }
 
     pub inline fn targetKind(self: *const Thunk) TargetKind {
-        return @enumFromInt((self.future.loadRaw(.monotonic) & future.flag_kind_mask) >> future.flag_kind_shift);
+        return @fromBackingInt(@intCast((self.future.loadRaw(.monotonic) & future.flag_kind_mask) >> future.flag_kind_shift));
     }
 
     pub inline fn noteSpecSubmitted(self: *Thunk, admitted: bool) void {

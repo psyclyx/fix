@@ -26,7 +26,7 @@ const shapes_mod = @import("shapes.zig");
 /// slot's alloc-bit is set — so a collection that frees a still-live object
 /// traps at the first stale read with a stack trace, instead of a
 /// nondeterministic segfault much later. Off in ReleaseFast (production).
-pub const gc_debug = builtin.mode == .ReleaseSafe;
+pub const gc_debug = builtin.mode == .safe;
 const segments = @import("base").segments;
 const hugetlb = @import("base").hugetlb;
 const sync = @import("base").sync;
@@ -701,7 +701,7 @@ pub const Object = extern union {
     }
 
     pub inline fn tag(self: *const Object) ObjectTag {
-        return @enumFromInt(@as(u8, @truncate(@atomicLoad(u64, &self.raw.header, .monotonic))));
+        return @fromBackingInt(@intCast(@as(u8, @truncate(@atomicLoad(u64, &self.raw.header, .monotonic)))));
     }
 
     pub inline fn isThunk(self: *const Object) bool {
@@ -784,7 +784,7 @@ pub const Object = extern union {
     }
 
     pub inline fn initThunk(thunk: Thunk) Object {
-        std.debug.assert(@as(u8, @truncate(thunk.future.raw)) == @intFromEnum(ObjectTag.thunk));
+        std.debug.assert(@as(u8, @truncate(thunk.future.raw)) == @backingInt(ObjectTag.thunk));
         return .{ .thunk = thunk };
     }
 
@@ -1819,7 +1819,7 @@ pub const ObjectHeap = struct {
         if (t.targetKind() != new.targetKind()) return false;
         const raw = t.future.loadRaw(.acquire);
         if (future_mod.isPoisonedRaw(raw)) return false;
-        switch (@as(future_mod.FutureState, @enumFromInt(future_mod.stateFieldRaw(raw)))) {
+        switch (@as(future_mod.FutureState, @fromBackingInt(@intCast(future_mod.stateFieldRaw(raw))))) {
             .unresolved => {
                 // Take the slot (a racing force parks until the reset).
                 if (!t.future.tryClaimExpected(raw, future_mod.invalid_claimer)) return false;
@@ -1943,7 +1943,7 @@ pub const ObjectHeap = struct {
         if (incremental.Tables.testBit(inc.updated, id) or inc.reclaimed_unresolved.contains(id)) return null;
         const raw = t.future.loadRaw(.acquire);
         if (future_mod.isPoisonedRaw(raw)) return null;
-        switch (@as(future_mod.FutureState, @enumFromInt(future_mod.stateFieldRaw(raw)))) {
+        switch (@as(future_mod.FutureState, @fromBackingInt(@intCast(future_mod.stateFieldRaw(raw))))) {
             .unresolved => {
                 if (!t.future.tryClaimExpected(raw, claimer)) return null;
                 inc.reclaimed_unresolved.put(self.allocator, id, {}) catch {};

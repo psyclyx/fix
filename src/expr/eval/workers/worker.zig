@@ -242,11 +242,11 @@ pub const WorkerFiber = struct {
     }
 
     pub fn lifecycle(self: *const WorkerFiber) FiberState {
-        return @enumFromInt(self.state.load(.acquire));
+        return @fromBackingInt(@intCast(self.state.load(.acquire)));
     }
 
     fn setLifecycle(self: *WorkerFiber, state: FiberState) void {
-        self.state.store(@intFromEnum(state), .release);
+        self.state.store(@backingInt(state), .release);
     }
 
     /// The one stack-switching suspension seam for worker fibers. Keeping the
@@ -978,7 +978,7 @@ pub const Worker = struct {
             // demand-role fields start (and recycle back to) cleared.
             .ctx = .{ .claimer_id = future_mod.makeClaimer(fiber_id) },
             .scratch = scratch_alloc_mod.ScratchAllocator.init(self.allocator),
-            .state = .init(@intFromEnum(FiberState.free)),
+            .state = .init(@backingInt(FiberState.free)),
             .in_runfiber = .init(0),
             .run_mu = .{},
             .current_task = null,
@@ -1180,7 +1180,7 @@ const SpecRootDecision = enum { run_unbudgeted, run_budgeted, skip_stale, skip_c
 
 fn classifySpecRoot(f: *WorkerFiber, thunk_id: types.ObjectId, adaptive: bool) SpecRootDecision {
     const th = f.vm.heap.getThunkAssumeValid(thunk_id);
-    if (@intFromEnum(th.future.stateField(.monotonic)) != @intFromEnum(future_mod.FutureState.unresolved)) {
+    if (@backingInt(th.future.stateField(.monotonic)) != @backingInt(future_mod.FutureState.unresolved)) {
         return if (adaptive) .skip_stale else .run_unbudgeted;
     }
     if (th.targetKind() != .bytecode) return .run_unbudgeted;
