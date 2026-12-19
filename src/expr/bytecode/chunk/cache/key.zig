@@ -17,11 +17,15 @@ pub fn selfBuildId(buf: []u8) ?[]const u8 {
     const Ctx = struct {
         buf: []u8,
         out: ?[]const u8 = null,
+        first: bool = true,
 
         fn callback(info: *std.posix.dl_phdr_info, size: usize, ctx: *@This()) error{Found}!void {
             _ = size;
-            // The main executable is the entry with an empty name.
-            if (info.name != null and info.name.?[0] != 0) return;
+            // The main executable is the first entry. Its name is not a
+            // reliable marker: glibc reports it as "", but Zig's own walk of a
+            // static executable (no libc) names it after AT_EXECFN.
+            if (!ctx.first) return;
+            ctx.first = false;
             const phdrs = info.phdr[0..info.phnum];
             for (phdrs) |phdr| {
                 if (phdr.type != .NOTE) continue;
