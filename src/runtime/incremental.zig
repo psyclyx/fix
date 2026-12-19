@@ -238,10 +238,10 @@ pub const Naming = struct {
     /// this scope (1-in-2^40 false collision rate). Prevents a newly compiled
     /// chunk id in an edited file from colliding mod 32 with an unchanged
     /// callee's chunk id and shifting its nominal names.
-    slots: [32]u64 = [_]u64{0} ** 32,
+    slots: [32]u64 = @splat(0),
     /// Fallback buckets for scopes that instantiate more than 26 distinct
     /// `code`s, keeping those loops isolated from the inline table.
-    overflow: [16]u32 = [_]u32{0} ** 16,
+    overflow: [16]u32 = @splat(0),
     used: u8 = 0,
     /// Whether this computation may update the previous revision's objects
     /// in place (Adapton's nominal update; see `Tables.in_place`). A

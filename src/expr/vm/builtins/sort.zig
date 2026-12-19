@@ -40,7 +40,7 @@ const ComparatorKind = union(enum) {
 
 fn classifyComparator(self: *VM, cmp: Value) !ComparatorKind {
     if (cmp.isBuiltin()) {
-        if (cmp.asBuiltinId() == @intFromEnum(rt_builtins.BuiltinId.lessThan)) return .less_than;
+        if (cmp.asBuiltinId() == @backingInt(rt_builtins.BuiltinId.lessThan)) return .less_than;
         return .generic;
     }
     if (cmp.isFunction()) {
@@ -51,14 +51,14 @@ fn classifyComparator(self: *VM, cmp: Value) !ComparatorKind {
             // `a: b: a < b` / `a: b: b < a` / `a: b: a > b` (7 bytes):
             //   loc_get #p0; loc_get #p1; cmp_lt|cmp_gt; ret; halt
             if (code.len == 7 and
-                @as(OpCode, @enumFromInt(code[0])) == .loc_get and
-                @as(OpCode, @enumFromInt(code[2])) == .loc_get and
-                @as(OpCode, @enumFromInt(code[5])) == .ret and
-                @as(OpCode, @enumFromInt(code[6])) == .halt)
+                @as(OpCode, @fromBackingInt(@intCast(code[0]))) == .loc_get and
+                @as(OpCode, @fromBackingInt(@intCast(code[2]))) == .loc_get and
+                @as(OpCode, @fromBackingInt(@intCast(code[5]))) == .ret and
+                @as(OpCode, @fromBackingInt(@intCast(code[6]))) == .halt)
             {
                 const p0 = code[1];
                 const p1 = code[3];
-                const cmp_op: OpCode = @enumFromInt(code[4]);
+                const cmp_op: OpCode = @fromBackingInt(@intCast(code[4]));
                 if (p0 == 0 and p1 == 1 and cmp_op == .cmp_lt) return .less_than;
                 if (p0 == 1 and p1 == 0 and cmp_op == .cmp_lt) return .greater_than_swap;
                 if (p0 == 0 and p1 == 1 and cmp_op == .cmp_gt) return .greater_than_op;
@@ -66,11 +66,11 @@ fn classifyComparator(self: *VM, cmp: Value) !ComparatorKind {
             // `a: b: a.k < b.k` (narrow 11 bytes):
             //   loc_get_attr #0 K(2); loc_get_attr #1 K(2); cmp_lt; ret; halt
             if (code.len == 11 and
-                @as(OpCode, @enumFromInt(code[0])) == .loc_get_attr and code[1] == 0 and
-                @as(OpCode, @enumFromInt(code[4])) == .loc_get_attr and code[5] == 1 and
-                @as(OpCode, @enumFromInt(code[8])) == .cmp_lt and
-                @as(OpCode, @enumFromInt(code[9])) == .ret and
-                @as(OpCode, @enumFromInt(code[10])) == .halt)
+                @as(OpCode, @fromBackingInt(@intCast(code[0]))) == .loc_get_attr and code[1] == 0 and
+                @as(OpCode, @fromBackingInt(@intCast(code[4]))) == .loc_get_attr and code[5] == 1 and
+                @as(OpCode, @fromBackingInt(@intCast(code[8]))) == .cmp_lt and
+                @as(OpCode, @fromBackingInt(@intCast(code[9]))) == .ret and
+                @as(OpCode, @fromBackingInt(@intCast(code[10]))) == .halt)
             {
                 const k0 = std.mem.readInt(u16, code[2..4], .little);
                 const k1 = std.mem.readInt(u16, code[6..8], .little);
@@ -79,11 +79,11 @@ fn classifyComparator(self: *VM, cmp: Value) !ComparatorKind {
             // `a: b: a.k < b.k` (wide 15 bytes):
             //   loc_get_attr_w #0 K(4); loc_get_attr_w #1 K(4); cmp_lt; ret; halt
             if (code.len == 15 and
-                @as(OpCode, @enumFromInt(code[0])) == .loc_get_attr_w and code[1] == 0 and
-                @as(OpCode, @enumFromInt(code[6])) == .loc_get_attr_w and code[7] == 1 and
-                @as(OpCode, @enumFromInt(code[12])) == .cmp_lt and
-                @as(OpCode, @enumFromInt(code[13])) == .ret and
-                @as(OpCode, @enumFromInt(code[14])) == .halt)
+                @as(OpCode, @fromBackingInt(@intCast(code[0]))) == .loc_get_attr_w and code[1] == 0 and
+                @as(OpCode, @fromBackingInt(@intCast(code[6]))) == .loc_get_attr_w and code[7] == 1 and
+                @as(OpCode, @fromBackingInt(@intCast(code[12]))) == .cmp_lt and
+                @as(OpCode, @fromBackingInt(@intCast(code[13]))) == .ret and
+                @as(OpCode, @fromBackingInt(@intCast(code[14]))) == .halt)
             {
                 const k0 = std.mem.readInt(u32, code[2..6], .little);
                 const k1 = std.mem.readInt(u32, code[8..12], .little);

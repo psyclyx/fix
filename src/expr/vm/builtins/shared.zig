@@ -41,7 +41,7 @@ pub fn jsonFloatText(buf: []u8, v: f64) []const u8 {
 // escape-free spans instead of switching byte-by-byte.
 const json_vec_len: comptime_int = std.simd.suggestVectorLength(u8) orelse 0;
 const JsonVec = @Vector(json_vec_len, u8);
-const JsonMask = std.meta.Int(.unsigned, if (json_vec_len == 0) 1 else json_vec_len);
+const JsonMask = @Int(.unsigned, if (json_vec_len == 0) 1 else json_vec_len);
 
 inline fn nextJsonEscape(text: []const u8, start: usize) usize {
     var i = start;
@@ -246,7 +246,7 @@ pub fn isParallelizableMapFunc(self: *VM, func: Value) bool {
         return pa.args.len + 1 == ch.arity and ch.code.len >= parallel_map_min_code_bytes;
     }
     if (func.isBuiltin()) {
-        return @import("../force_speculate.zig").isExpensiveBuiltin(@enumFromInt(func.asBuiltinId()));
+        return @import("../force_speculate.zig").isExpensiveBuiltin(@fromBackingInt(@intCast(func.asBuiltinId())));
     }
     return false;
 }

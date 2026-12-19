@@ -81,16 +81,16 @@ pub const LoadedDelta = struct {
 };
 
 fn formatDeltaPath(buf: *[std.fs.max_path_bytes]u8, path: []const u8) ![:0]const u8 {
-    return std.fmt.bufPrintZ(buf, "{s}.delta", .{path}) catch return error.ImageWriteFailed;
+    return std.mem.printSentinel(buf, "{s}.delta", .{path}, 0) catch return error.ImageWriteFailed;
 }
 
 fn formatDeltaTmpPath(buf: *[std.fs.max_path_bytes]u8, path: []const u8, rand: *const [8]u8) ![:0]const u8 {
-    return std.fmt.bufPrintZ(buf, "{s}.delta.tmp-{s}", .{ path, std.fmt.bytesToHex(rand.*, .lower) }) catch return error.ImageWriteFailed;
+    return std.mem.printSentinel(buf, "{s}.delta.tmp-{s}", .{ path, std.fmt.bytesToHex(rand.*, .lower) }, 0) catch return error.ImageWriteFailed;
 }
 
 pub fn unlinkDelta(path: []const u8) void {
     var buf: [std.fs.max_path_bytes]u8 = undefined;
-    const dp = std.fmt.bufPrintZ(&buf, "{s}.delta", .{path}) catch return;
+    const dp = std.mem.printSentinel(&buf, "{s}.delta", .{path}, 0) catch return;
     _ = image.sys.unlink(dp.ptr);
 }
 
@@ -101,7 +101,7 @@ pub fn unlinkDelta(path: []const u8) void {
 /// back cleanly to loading the base image alone.
 pub fn openVerifiedDelta(allocator: std.mem.Allocator, io: std.Io, path: []const u8, base_cookie: u64, key_text: []const u8) ?LoadedDelta {
     var path_buf: [std.fs.max_path_bytes]u8 = undefined;
-    const delta_path = std.fmt.bufPrintZ(&path_buf, "{s}.delta", .{path}) catch return null;
+    const delta_path = std.mem.printSentinel(&path_buf, "{s}.delta", .{path}, 0) catch return null;
     const raw = std.Io.Dir.cwd().readFileAlloc(io, delta_path, allocator, .limited(delta_compact_bytes + (4 << 20))) catch return null;
     var ok = false;
     defer if (!ok) allocator.free(raw);
@@ -360,7 +360,7 @@ fn normalizeOneObject(allocator: std.mem.Allocator, heap: *ObjectHeap, inc: *inc
             const t = &object.thunk;
             const raw = t.future.loadRaw(.monotonic);
             if (future_mod.isPoisonedRaw(raw)) return true;
-            const state: future_mod.FutureState = @enumFromInt(future_mod.stateFieldRaw(raw));
+            const state: future_mod.FutureState = @fromBackingInt(@intCast(future_mod.stateFieldRaw(raw)));
             const uncommitted_effects = state == .resolved and
                 (raw & future_mod.flag_has_effects != 0) and
                 (raw & future_mod.flag_demanded == 0);
@@ -564,7 +564,7 @@ fn writeDeferredDelta(
         for (entry.scope) |cap| {
             try out.bytes(cap.name);
             try out.u32_(cap.name_id);
-            try out.u8_(@intFromEnum(cap.kind));
+            try out.u8_(@backingInt(cap.kind));
             try out.int(u16, cap.index);
         }
     }
@@ -614,7 +614,7 @@ fn applyDeferredDelta(engine: *Engine, in: *image.MetaIn) !void {
             caps_buf.appendAssumeCapacity(.{
                 .name = cname,
                 .name_id = cname_id,
-                .kind = @enumFromInt(ckind),
+                .kind = @fromBackingInt(@intCast(ckind)),
                 .index = cidx,
             });
         }

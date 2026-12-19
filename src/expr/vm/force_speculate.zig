@@ -232,7 +232,7 @@ pub fn effectiveChunkId(self: *VM, thunk: *const Thunk) ?ChunkId {
             }
             if (cv.isBuiltinClosure()) {
                 const bc = self.heap.getBuiltinClosure(cv.asObjectId()) catch break :blk null;
-                switch (@as(BuiltinId, @enumFromInt(bc.builtin_id))) {
+                switch (@as(BuiltinId, @fromBackingInt(@intCast(bc.builtin_id)))) {
                     .mapValue, .mapAttrValue, .zipAttrsValue => {
                         if (bc.args.len == 0 or !bc.args[0].isNixClosure()) break :blk null;
                         const cl = @import("closures.zig").closureRef(self, bc.args[0]) catch break :blk null;

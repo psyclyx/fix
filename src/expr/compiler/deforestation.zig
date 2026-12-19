@@ -243,7 +243,7 @@ fn isTrivialGenListLambda(source: []const u8, node_raw: *const Node) bool {
 }
 
 fn emitSingleArgBuiltin(self: *Compiler, id: BuiltinId, arg: *const Node, op: OpCode) !void {
-    try self.builder.emitConstant(self.allocator, Value.builtin(@intFromEnum(id)));
+    try self.builder.emitConstant(self.allocator, Value.builtin(@backingInt(id)));
     if (lambda.isCompactEagerArg(self.source, arg)) {
         try self.compileNode(arg);
     } else {
@@ -299,7 +299,7 @@ fn emitFusedCall(
         if (!builtin_strictness.exprProducesWhnf(self.source, self.intern, args[idx], self)) break;
     }
 
-    try self.builder.emitConstant(self.allocator, Value.builtin(@intFromEnum(id)));
+    try self.builder.emitConstant(self.allocator, Value.builtin(@backingInt(id)));
     for (0..args.len) |idx| {
         if ((eager_mask & (@as(u8, 1) << @as(u3, @intCast(idx)))) != 0) {
             try self.compileNode(args[idx]);

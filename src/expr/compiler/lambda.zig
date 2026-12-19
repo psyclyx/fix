@@ -326,7 +326,7 @@ fn compileSaturatedStrictBuiltin(
     }
 
     if (!builtin_strictness.keepExplicitBuiltinsHead(resolved.id)) {
-        try self.builder.emitConstant(self.allocator, Value.builtin(@intFromEnum(resolved.id)));
+        try self.builder.emitConstant(self.allocator, Value.builtin(@backingInt(resolved.id)));
     } else {
         try self.compileNode(head);
     }

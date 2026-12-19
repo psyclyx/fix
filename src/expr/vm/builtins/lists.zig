@@ -377,21 +377,21 @@ fn classifyTrivialFunc1(self: *const VM, func: Value) ?TrivialFunc1 {
         const slot = self.registry.slot(func.asFunctionChunkId()) orelse return null;
         const ch = slot.ptr;
         if (ch.arity != 1 or ch.code.len < 3) return null;
-        const op0: opcode_mod.OpCode = @enumFromInt(ch.code[0]);
+        const op0: opcode_mod.OpCode = @fromBackingInt(@intCast(ch.code[0]));
         if (op0 == .loc_get_ret and ch.code.len == 3 and ch.code[1] == 0 and
-            @as(opcode_mod.OpCode, @enumFromInt(ch.code[2])) == .halt)
+            @as(opcode_mod.OpCode, @fromBackingInt(@intCast(ch.code[2]))) == .halt)
         {
             return .identity;
         }
         if (op0 == .push_const_ret and ch.code.len == 4 and
-            @as(opcode_mod.OpCode, @enumFromInt(ch.code[3])) == .halt)
+            @as(opcode_mod.OpCode, @fromBackingInt(@intCast(ch.code[3]))) == .halt)
         {
             const idx = std.mem.readInt(u16, ch.code[1..3], .little);
             if (idx < ch.constants.len) return .{ .constant = ch.constants[idx] };
         }
         if ((op0 == .push_null or op0 == .push_true or op0 == .push_false) and ch.code.len == 3 and
-            @as(opcode_mod.OpCode, @enumFromInt(ch.code[1])) == .ret and
-            @as(opcode_mod.OpCode, @enumFromInt(ch.code[2])) == .halt)
+            @as(opcode_mod.OpCode, @fromBackingInt(@intCast(ch.code[1]))) == .ret and
+            @as(opcode_mod.OpCode, @fromBackingInt(@intCast(ch.code[2]))) == .halt)
         {
             return .{ .constant = switch (op0) {
                 .push_null => Value.null_val,
@@ -407,8 +407,8 @@ fn classifyTrivialFunc1(self: *const VM, func: Value) ?TrivialFunc1 {
         const slot = self.registry.slot(cl.chunk_id) orelse return null;
         const ch = slot.ptr;
         if (ch.arity == 1 and ch.code.len == 4 and
-            @as(opcode_mod.OpCode, @enumFromInt(ch.code[0])) == .up_get_ret and
-            @as(opcode_mod.OpCode, @enumFromInt(ch.code[3])) == .halt)
+            @as(opcode_mod.OpCode, @fromBackingInt(@intCast(ch.code[0]))) == .up_get_ret and
+            @as(opcode_mod.OpCode, @fromBackingInt(@intCast(ch.code[3]))) == .halt)
         {
             const idx = std.mem.readInt(u16, ch.code[1..3], .little);
             if (idx < cl.upvalues.len and !cl.upvalues[idx].isThunk()) {
@@ -531,7 +531,7 @@ pub fn predForcesArg(hp: HoistedPred) bool {
 
 pub fn hoistPred(self: *VM, pred: Value) !HoistedPred {
     if (pred.isBuiltin()) {
-        return switch (@as(rt_builtins.BuiltinId, @enumFromInt(pred.asBuiltinId()))) {
+        return switch (@as(rt_builtins.BuiltinId, @fromBackingInt(@intCast(pred.asBuiltinId())))) {
             .isAttrs => .is_attrs,
             .isList => .is_list,
             .isString => .is_string,

@@ -41,7 +41,7 @@ pub const Aspect = enum(u3) {
         };
     }
 };
-const aspect_count = @typeInfo(Aspect).@"enum".fields.len;
+const aspect_count = @typeInfo(Aspect).@"enum".field_names.len;
 
 pub const Input = struct {
     path: []u8,
@@ -53,17 +53,17 @@ pub const Input = struct {
     fingerprints: [aspect_count]u64 = @splat(0),
 
     fn has(self: *const Input, aspect: Aspect) bool {
-        return self.observed & (@as(u8, 1) << @intFromEnum(aspect)) != 0;
+        return self.observed & (@as(u8, 1) << @backingInt(aspect)) != 0;
     }
 };
 
 /// Fingerprint an observation. Distinct observations hash differently with
 /// overwhelming probability; equal ones always hash equal.
 pub fn fingerprint(observation: FileCache.Observation) u64 {
-    var h = std.hash.Wyhash.init(@intFromEnum(Aspect.of(observation)));
+    var h = std.hash.Wyhash.init(@backingInt(Aspect.of(observation)));
     switch (observation) {
         .exists => |e| h.update(&.{@intFromBool(e)}),
-        .kind => |k| h.update(&.{if (k) |kind| @as(u8, @intFromEnum(kind)) + 1 else 0}),
+        .kind => |k| h.update(&.{if (k) |kind| @as(u8, @backingInt(kind)) + 1 else 0}),
         .directory_following => |d| h.update(&.{@intFromBool(d)}),
         .contents => |c| if (c) |bytes| {
             h.update(&.{1});
@@ -74,7 +74,7 @@ pub fn fingerprint(observation: FileCache.Observation) u64 {
             // Listings are unordered; hash a sorted projection.
             var acc: u64 = 0;
             for (entries) |entry| {
-                var eh = std.hash.Wyhash.init(@intFromEnum(entry.kind));
+                var eh = std.hash.Wyhash.init(@backingInt(entry.kind));
                 eh.update(entry.name);
                 acc +%= eh.final();
             }
@@ -151,8 +151,8 @@ pub const Inputs = struct {
             break :blk created;
         };
         if (!input.has(aspect)) {
-            input.fingerprints[@intFromEnum(aspect)] = fingerprint(observation);
-            input.observed |= @as(u8, 1) << @intFromEnum(aspect);
+            input.fingerprints[@backingInt(aspect)] = fingerprint(observation);
+            input.observed |= @as(u8, 1) << @backingInt(aspect);
         }
         return .{ .bit = input.bit, .index = input.index };
     }
@@ -193,12 +193,12 @@ pub const Inputs = struct {
         var mask: Footprint = 0;
         for (self.list.items) |input| {
             var differs = false;
-            inline for (@typeInfo(Aspect).@"enum".fields) |field| {
-                const aspect: Aspect = @enumFromInt(field.value);
+            inline for (@typeInfo(Aspect).@"enum".field_values) |field_value| {
+                const aspect: Aspect = @fromBackingInt(@intCast(field_value));
                 if (input.has(aspect)) {
                     const now = try freshFingerprint(io, scratch, input.path, aspect);
-                    if (now != input.fingerprints[field.value]) {
-                        input.fingerprints[field.value] = now;
+                    if (now != input.fingerprints[field_value]) {
+                        input.fingerprints[field_value] = now;
                         differs = true;
                     }
                 }

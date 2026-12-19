@@ -182,7 +182,7 @@ fn treeOid(allocator: std.mem.Allocator, format: ziggit.Format, items: []const T
             try body.appendSlice(allocator, sub.slice());
             i = j;
         } else {
-            try body.print(allocator, "{o} {s}\x00", .{ @intFromEnum(items[i].mode), rest });
+            try body.print(allocator, "{o} {s}\x00", .{ @backingInt(items[i].mode), rest });
             try body.appendSlice(allocator, items[i].oid.slice());
             i += 1;
         }

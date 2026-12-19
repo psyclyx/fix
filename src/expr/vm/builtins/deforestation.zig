@@ -89,7 +89,7 @@ fn classifyPureStreamChunk(ch: *const Chunk) enum { none, pure_all, pure_no_str_
     var has_int_add = false;
     var pc: usize = 0;
     while (pc < ch.code.len) {
-        const op: opcode_mod.OpCode = @enumFromInt(ch.code[pc]);
+        const op: opcode_mod.OpCode = @fromBackingInt(@intCast(ch.code[pc]));
         switch (op) {
             .push_const,
             .push_null,
@@ -513,7 +513,7 @@ fn hoistFoldOp(self: *VM, op: Value) !HoistedFoldOp {
             return .{ .closure1 = .{ .closure = closure, .chunk = ch } };
         }
     } else if (op.isBuiltin()) {
-        const bid: rt_builtins.BuiltinId = @enumFromInt(op.asBuiltinId());
+        const bid: rt_builtins.BuiltinId = @fromBackingInt(@intCast(op.asBuiltinId()));
         switch (bid) {
             .add, .sub, .mul, .div, .bitAnd, .bitOr, .bitXor => return .{ .builtin_strict2 = bid },
             else => {},

@@ -156,7 +156,7 @@ pub const ScratchAllocator = struct {
             const next = node.next;
             const user_addr = @intFromPtr(node) + @sizeOf(LargeNode);
             const raw_ptr: [*]u8 = @ptrFromInt(user_addr - node.header_bytes);
-            const alloc_align: Alignment = @enumFromInt(node.align_log2);
+            const alloc_align: Alignment = @fromBackingInt(@intCast(node.align_log2));
             self.child_allocator.rawFree(raw_ptr[0..node.alloc_len], alloc_align, ra);
             it = next;
         }
@@ -229,7 +229,7 @@ pub const ScratchAllocator = struct {
             .next = self.large_head,
             .alloc_len = total,
             .header_bytes = @intCast(header_bytes),
-            .align_log2 = @intFromEnum(alloc_align),
+            .align_log2 = @backingInt(alloc_align),
         };
         if (self.large_head) |head| head.prev = node;
         self.large_head = node;
@@ -266,7 +266,7 @@ pub const ScratchAllocator = struct {
         if (isSmall(new_len, alignment)) return false;
         const node: *LargeNode = @ptrFromInt(@intFromPtr(buf.ptr) - @sizeOf(LargeNode));
         const raw_ptr: [*]u8 = @ptrFromInt(@intFromPtr(buf.ptr) - node.header_bytes);
-        const alloc_align: Alignment = @enumFromInt(node.align_log2);
+        const alloc_align: Alignment = @fromBackingInt(@intCast(node.align_log2));
         const new_total = std.math.add(usize, node.header_bytes, new_len) catch return false;
         if (self.child_allocator.rawResize(raw_ptr[0..node.alloc_len], alloc_align, new_total, ra)) {
             node.alloc_len = new_total;
@@ -292,7 +292,7 @@ pub const ScratchAllocator = struct {
         const node: *LargeNode = @ptrFromInt(@intFromPtr(buf.ptr) - @sizeOf(LargeNode));
         self.unlinkLarge(node);
         const raw_ptr: [*]u8 = @ptrFromInt(@intFromPtr(buf.ptr) - node.header_bytes);
-        const alloc_align: Alignment = @enumFromInt(node.align_log2);
+        const alloc_align: Alignment = @fromBackingInt(@intCast(node.align_log2));
         self.child_allocator.rawFree(raw_ptr[0..node.alloc_len], alloc_align, ra);
     }
 

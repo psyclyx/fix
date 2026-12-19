@@ -444,7 +444,7 @@ pub const ShapeTable = struct {
                 const v = slot.val.load(.monotonic);
                 return .{
                     .shape_id = @intCast(v & 0xFF_FFFF),
-                    .kind = @enumFromInt(@as(u2, @truncate(v >> 24))),
+                    .kind = @fromBackingInt(@intCast(@as(u2, @truncate(v >> 24)))),
                     .payload = @truncate(v >> 26),
                 };
             }
@@ -470,7 +470,7 @@ pub const ShapeTable = struct {
             break :blk try self.ensureCache(allocator, &self.site_cache, site_cache_len);
         };
         const key = siteCacheKey(chunk_id, ip);
-        const val = (@as(u64, payload) << 26) | (@as(u64, @intFromEnum(kind)) << 24) | @as(u64, shape_id);
+        const val = (@as(u64, payload) << 26) | (@as(u64, @backingInt(kind)) << 24) | @as(u64, shape_id);
         const start = siteCacheIndex(chunk_id, ip);
         var p: usize = 0;
         while (p < cache_max_probes) : (p += 1) {

@@ -291,7 +291,7 @@ fn writeContextExample(self: *VM, context: heap_mod.AttrsView, writer: *std.Io.W
         };
         for (candidates) |candidate| {
             const kind = candidate orelse continue;
-            if (best == null or @intFromEnum(kind) < @intFromEnum(best.?.kind) or
+            if (best == null or @backingInt(kind) < @backingInt(best.?.kind) or
                 (kind == best.?.kind and std.mem.lessThan(u8, name, best.?.name)))
                 best = .{ .kind = kind, .name = name, .output = "" };
         }

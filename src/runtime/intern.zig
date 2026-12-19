@@ -246,7 +246,7 @@ pub const InternTable = struct {
     };
 
     const WellKnown = struct {
-        ids: [@typeInfo(WellKnownKey).@"enum".fields.len]std.atomic.Value(InternId) = @splat(.init(0)),
+        ids: [@typeInfo(WellKnownKey).@"enum".field_names.len]std.atomic.Value(InternId) = @splat(.init(0)),
     };
 
     inline fn wellKnownText(comptime key: WellKnownKey) []const u8 {
@@ -275,7 +275,7 @@ pub const InternTable = struct {
     }
 
     pub inline fn wellKnown(self: *InternTable, comptime key: WellKnownKey) !InternId {
-        const slot = &self.well_known.ids[@intFromEnum(key)];
+        const slot = &self.well_known.ids[@backingInt(key)];
         const cached = slot.load(.monotonic);
         if (cached != 0) return cached;
         return self.resolveWellKnown(key);
@@ -283,7 +283,7 @@ pub const InternTable = struct {
 
     noinline fn resolveWellKnown(self: *InternTable, comptime key: WellKnownKey) !InternId {
         const id = try self.intern(comptime wellKnownText(key));
-        self.well_known.ids[@intFromEnum(key)].store(id, .monotonic);
+        self.well_known.ids[@backingInt(key)].store(id, .monotonic);
         return id;
     }
     pub fn init(allocator: std.mem.Allocator) !InternTable {
@@ -318,7 +318,7 @@ pub const InternTable = struct {
             .allocator = allocator,
             .entries = .empty,
             .data = .empty,
-            .shards = [_]Shard{.{}} ** shard_count,
+            .shards = @splat(.{}),
             .token = next_table_token.fetchAdd(1, .monotonic),
         };
         const n: u32 = @intCast(strings.len);
@@ -402,7 +402,7 @@ pub const InternTable = struct {
             .allocator = allocator,
             .entries = .empty,
             .data = .empty,
-            .shards = [_]Shard{.{}} ** shard_count,
+            .shards = @splat(.{}),
             .base_lookup = base_lookup,
             .base_mask = base_lookup.len - 1,
             .base_count = base_count,

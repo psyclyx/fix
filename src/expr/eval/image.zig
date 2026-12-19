@@ -132,7 +132,7 @@ comptime {
 /// mapping the file (used under the exclusive lock before writing a delta).
 pub fn readHeaderCookie(path: []const u8) ?u64 {
     var path_buf: [std.fs.max_path_bytes]u8 = undefined;
-    const path_z = std.fmt.bufPrintZ(&path_buf, "{s}", .{path}) catch return null;
+    const path_z = std.mem.printSentinel(&path_buf, "{s}", .{path}, 0) catch return null;
     const fd = sys.open(path_z.ptr, @bitCast(std.posix.O{ .ACCMODE = .RDONLY, .CLOEXEC = true }), @as(c_uint, 0));
     if (fd < 0) return null;
     defer _ = sys.close(fd);
@@ -497,9 +497,9 @@ pub fn save(engine: *Engine, io: std.Io, path: []const u8, key_text: []const u8,
     std.Io.random(io, &random);
     const cookie = std.mem.readInt(u64, random[8..16], .little);
     var tmp_buf: [std.fs.max_path_bytes]u8 = undefined;
-    const tmp_path = try std.fmt.bufPrintZ(&tmp_buf, "{s}.tmp-{s}", .{ path, std.fmt.bytesToHex(random[0..8], .lower) });
+    const tmp_path = try std.mem.printSentinel(&tmp_buf, "{s}.tmp-{s}", .{ path, std.fmt.bytesToHex(random[0..8], .lower) }, 0);
     var path_buf: [std.fs.max_path_bytes]u8 = undefined;
-    const path_z = try std.fmt.bufPrintZ(&path_buf, "{s}", .{path});
+    const path_z = try std.mem.printSentinel(&path_buf, "{s}", .{path}, 0);
 
     // Hugetlb mappings carry MADV_DONTFORK and disappear in a forked child;
     // fall back to synchronous save if any huge pages are active.
@@ -590,7 +590,7 @@ const LockMode = enum { shared, exclusive };
 
 fn lockImage(path: []const u8, mode: LockMode) !c_int {
     var buf: [std.fs.max_path_bytes]u8 = undefined;
-    const lock_path = try std.fmt.bufPrintZ(&buf, "{s}.lock", .{path});
+    const lock_path = try std.mem.printSentinel(&buf, "{s}.lock", .{path}, 0);
     const fd = sys.open(lock_path.ptr, @bitCast(std.posix.O{ .ACCMODE = .RDWR, .CREAT = true, .CLOEXEC = true }), @as(c_uint, 0o644));
     if (fd < 0) return error.ImageLockFailed;
     const op: c_int = if (mode == .exclusive) 2 else 1; // LOCK_EX / LOCK_SH
@@ -776,7 +776,7 @@ fn normalizeForSave(engine: *Engine) !void {
                     const t = &object.thunk;
                     const raw = t.future.loadRaw(.monotonic);
                     if (future_mod.isPoisonedRaw(raw)) continue;
-                    const state: future_mod.FutureState = @enumFromInt(future_mod.stateFieldRaw(raw));
+                    const state: future_mod.FutureState = @fromBackingInt(@intCast(future_mod.stateFieldRaw(raw)));
                     const uncommitted_effects = state == .resolved and
                         (raw & future_mod.flag_has_effects != 0) and
                         (raw & future_mod.flag_demanded == 0);
@@ -1077,7 +1077,7 @@ fn writeDeferred(engine: *Engine, sw: *SectionWriter, meta: *MetaOut) !void {
                     .name_off = name_off,
                     .name_len = @intCast(cap.name.len),
                     .name_id = cap.name_id,
-                    .kind = @intFromEnum(cap.kind),
+                    .kind = @backingInt(cap.kind),
                     .index = cap.index,
                 });
             }

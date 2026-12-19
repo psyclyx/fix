@@ -303,8 +303,8 @@ pub fn classifyTrivialBody(code: []const u8, constants: []const Value, local_cou
         // `up_get_attr_w U N(4); ret; halt` — 1 + 2 + 4 + 1 + 1 = 9 bytes.
         .up_get_attr_w => {
             if (code.len != 9) return .none;
-            if (@as(OpCode, @enumFromInt(code[7])) != .ret) return .none;
-            if (@as(OpCode, @enumFromInt(code[8])) != .halt) return .none;
+            if (@as(OpCode, @fromBackingInt(@intCast(code[7]))) != .ret) return .none;
+            if (@as(OpCode, @fromBackingInt(@intCast(code[8]))) != .halt) return .none;
             return .{ .attr_access = .{
                 .upvalue_index = readU16Inline(code, 1),
                 .name = readU32Inline(code, 3),

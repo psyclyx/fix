@@ -292,8 +292,8 @@ pub fn gitResultValue(self: *VM, name: []const u8, url: []const u8, result: Fetc
         try appendStringAttr(self, &entries, "dirtyRev", dirty_rev);
         try appendStringAttr(self, &entries, "dirtyShortRev", dirty_short_rev);
         if (empty_rev_fallback) {
-            const zero = "0" ** 40;
-            try appendStringAttr(self, &entries, "rev", zero);
+            const zero: [40]u8 = @splat('0');
+            try appendStringAttr(self, &entries, "rev", &zero);
             try appendStringAttr(self, &entries, "shortRev", zero[0..7]);
             try entries.append(self.allocator, .{ .name = try self.intern.intern("revCount"), .value = Value.int(0) });
         }

@@ -440,7 +440,7 @@ pub const Table = struct {
             dst.* = .{
                 .name = self.image_data.cap_names_blob[@intCast(cr.name_off)..][0..cr.name_len],
                 .name_id = cr.name_id,
-                .kind = @enumFromInt(cr.kind),
+                .kind = @fromBackingInt(@intCast(cr.kind)),
                 .index = @intCast(cr.index),
             };
         }
