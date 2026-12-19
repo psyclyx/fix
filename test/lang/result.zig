@@ -1,9 +1,10 @@
 //! The shared verdict type for both conformance suites. Mirrors run.py's
-//! `Result`: every case is attempted and ends as pass / fail / blocked.
+//! `Result`: every case is attempted and ends as pass / fail / blocked, or, for
+//! a listed snix case whose golden is not what real Nix does, divergent.
 
 const std = @import("std");
 
-pub const Status = enum { pass, fail, blocked };
+pub const Status = enum { pass, fail, blocked, divergent };
 
 pub const Result = struct {
     suite: []const u8,
@@ -21,5 +22,8 @@ pub const Result = struct {
     }
     pub fn blocked(suite: []const u8, ident: []const u8, detail: []const u8) Result {
         return .{ .suite = suite, .ident = ident, .status = .blocked, .detail = detail };
+    }
+    pub fn divergent(suite: []const u8, ident: []const u8, detail: []const u8) Result {
+        return .{ .suite = suite, .ident = ident, .status = .divergent, .detail = detail };
     }
 };

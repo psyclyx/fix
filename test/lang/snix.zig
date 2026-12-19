@@ -40,7 +40,9 @@ fn errorKindSubs(kind: []const u8) ?[]const []const u8 {
         .{ "InfiniteRecursion", &[_][]const u8{"infinite recursion"} },
         .{ "VariableAlreadyDefined", &[_][]const u8{"already defined"} },
         .{ "DuplicateAttrsKey", &[_][]const u8{ "already defined", "duplicate" } },
-        .{ "UnexpectedContext", &[_][]const u8{ "may not reference derivations", "has a context" } },
+        .{ "UnexpectedContext", &[_][]const u8{ "may not reference derivations", "has a context", "cannot be appended to a path" } },
+        .{ "AttributeNotFound", &[_][]const u8{"' missing"} },
+        .{ "NotCallable", &[_][]const u8{"attempt to call something which is not a function"} },
         .{ "Abort", &[_][]const u8{"evaluation aborted"} },
     };
     inline for (map) |entry| {
@@ -217,7 +219,40 @@ fn shellQuote(arena: std.mem.Allocator, s: []const u8) ![]const u8 {
     return out.items;
 }
 
+/// snix cases whose golden is not what real Nix does. fix follows Nix, so
+/// each is reported as a known divergence (printed with its evidence, never a
+/// pass, never a build failure) as long as fix keeps disagreeing with the
+/// golden. An entry whose case starts passing fails the run, so a stale entry
+/// cannot linger. Only list a case after checking it against Lix and CppNix;
+/// a case where the golden is Nix's behaviour is a fix bug, not an entry here.
+const KnownDivergence = struct { ident: []const u8, reason: []const u8 };
+const known_divergences = [_]KnownDivergence{
+    .{
+        .ident = "builtins/parseFlakeRef/unknown-query-param",
+        .reason = "snix expects an unknown query parameter to be ignored; Lix 2.95 rejects it " ++
+            "(\"unsupported input attribute 'foo' for the 'github' scheme\") and so does CppNix 2.35 " ++
+            "(\"flake reference ... is not an absolute path\"). fix rejects it too.",
+    },
+};
+
+fn knownDivergence(ident: []const u8) ?KnownDivergence {
+    for (known_divergences) |d| {
+        if (std.mem.eql(u8, d.ident, ident)) return d;
+    }
+    return null;
+}
+
 pub fn runCase(ctx: Ctx, c: Case, arena: std.mem.Allocator) !Result {
+    const r = try runCaseAgainstGolden(ctx, c, arena);
+    const d = knownDivergence(c.ident) orelse return r;
+    return switch (r.status) {
+        .fail => Result.divergent("snix", c.ident, try std.fmt.allocPrint(arena, "{s}\nfix vs golden:\n{s}", .{ d.reason, r.detail })),
+        .pass => Result.fail("snix", c.ident, "listed as a known divergence but now matches the golden; remove it from `known_divergences`"),
+        .blocked, .divergent => r,
+    };
+}
+
+fn runCaseAgainstGolden(ctx: Ctx, c: Case, arena: std.mem.Allocator) !Result {
     const gpa = ctx.gpa;
     const io = ctx.io;
 

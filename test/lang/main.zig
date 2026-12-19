@@ -163,12 +163,14 @@ fn report(suite: []const u8, results: []const Result) usize {
     var n_pass: usize = 0;
     var n_fail: usize = 0;
     var n_block: usize = 0;
+    var n_divergent: usize = 0;
     for (results) |r| switch (r.status) {
         .pass => n_pass += 1,
         .fail => n_fail += 1,
         .blocked => n_block += 1,
+        .divergent => n_divergent += 1,
     };
-    std.debug.print("[{s}] {d} pass, {d} fail, {d} blocked\n", .{ suite, n_pass, n_fail, n_block });
+    std.debug.print("[{s}] {d} pass, {d} fail, {d} blocked, {d} known divergence\n", .{ suite, n_pass, n_fail, n_block, n_divergent });
 
     // Deterministic order for diffing against the oracle.
     var idx: std.ArrayListUnmanaged(usize) = .empty;
@@ -186,6 +188,11 @@ fn report(suite: []const u8, results: []const Result) usize {
     for (idx.items) |i| {
         if (results[i].status != .blocked) continue;
         std.debug.print("  BLOCKED {s} ({s})\n", .{ results[i].ident, results[i].detail });
+    }
+    for (idx.items) |i| {
+        if (results[i].status != .divergent) continue;
+        std.debug.print("  DIVERGENT {s}\n", .{results[i].ident});
+        printIndented(results[i].detail);
     }
     return n_fail;
 }

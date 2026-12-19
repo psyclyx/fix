@@ -8,9 +8,10 @@ Each case is a tiny Nix program with golden output; the runner drives it through
 This is a **differential** suite, separate from `zig build test`. The runner
 discovers the pinned corpora and attempts each discovered case. A divergence,
 an unsupported case, or an unrecognised custom test directory is a `FAIL`, and
-any failure makes the command exit non-zero. There is no known-failures list.
-The runner reports every attempted case, so the command output is the source of
-truth for a pin's conformance status.
+any failure makes the command exit non-zero. The only exception is a short,
+explicit list of snix cases fix knowingly disagrees with (see *Known
+divergences*). The runner reports every attempted case, so the command output
+is the source of truth for a pin's conformance status.
 
 ## Running
 
@@ -28,7 +29,7 @@ dependency.
 
 ## Status model
 
-Every case ends in exactly one of three states:
+Every case ends in exactly one of four states:
 
 - **pass** — fix matches the reference evaluator.
 - **fail** — a real conformance gap, *or* a case the harness cannot honestly
@@ -42,8 +43,22 @@ Every case ends in exactly one of three states:
   device fixture. `blocked` is **always printed** with its reason, is **never**
   counted as a pass, and does **not** fail the build.
 
+- **known divergence** — a snix case listed in `known_divergences`
+  (`snix.zig`) that still disagrees with its golden. It is **always printed**
+  with the evidence for the entry, is **never** counted as a pass, and does
+  **not** fail the build. A listed case that starts matching its golden is a
+  `fail`, so the list cannot go stale.
+
 There is no `skip`. Anything that "can't be driven" for a reason *within* fix's
 control (unsupported feature, malformed case) is a `fail`, not `blocked`.
+
+## Known divergences
+
+snix's goldens are almost always what Nix does, but not always. When a golden
+disagrees with real Nix (checked against both Lix and CppNix), fix keeps Nix's
+behaviour and the case goes on `known_divergences` in `snix.zig` with that
+evidence. A case whose golden *is* Nix's behaviour is a fix bug and never goes
+on the list. The Lix suite has no such list.
 
 ## Where the corpora come from
 
@@ -63,8 +78,8 @@ with `npins update lix snix`.
 
 ## Inventory guard
 
-Discovery (`lix.zig`, `snix.zig`) attempts every case and does not carry a
-known-failures list, so drift shows up rather than hiding: a missing input or
+Discovery (`lix.zig`, `snix.zig`) attempts every case, so drift shows up
+rather than hiding: a missing input or
 golden makes the case a visible `FAIL`, and a python-backed dir the adapter
 dispatch (`lix_custom.zig`) does not recognise is reported as a `FAIL` (pin
 drift) instead of being dropped.
