@@ -651,12 +651,13 @@ pub fn load(bytes: []const u8, deps: LoadDeps) Error!LoadResult {
     var pos = r.pos;
 
     for (names, slabs.chunks) |*name_out, *chunk_out| {
-        if (bytes.len - pos < 10) return r.corrupt(@src());
-        const flags = encoding.readU16(bytes, pos);
-        const name_id = try validateName(encoding.readU32(bytes, pos + 2), name_node_count, r.debug);
-        const local_count = encoding.readU16(bytes, pos + 6);
-        const code_len_small = encoding.readU16(bytes, pos + 8);
-        pos += 10;
+        if (bytes.len - pos < 12) return r.corrupt(@src());
+        const flags = encoding.readU32(bytes, pos);
+        if (flags & ~common.chunk_flags_valid_mask != 0) return r.corrupt(@src());
+        const name_id = try validateName(encoding.readU32(bytes, pos + 4), name_node_count, r.debug);
+        const local_count = encoding.readU16(bytes, pos + 8);
+        const code_len_small = encoding.readU16(bytes, pos + 10);
+        pos += 12;
         const code_len: usize = if (code_len_small < 0xFFFF) code_len_small else blk: {
             if (bytes.len - pos < 4) return r.corrupt(@src());
             const v = encoding.readU32(bytes, pos);
@@ -783,6 +784,7 @@ pub fn load(bytes: []const u8, deps: LoadDeps) Error!LoadResult {
                 .strictness = .{ .forced_upvalues = forced, .deep_upvalues = deep },
                 .trivial = .none,
                 .strict_param = (flags & common.chunk_flag_strict_param) != 0,
+                .pinned_thunk = (flags & common.chunk_flag_pinned_thunk) != 0,
                 .strict_via_upvalue = strict_via_upvalue,
             },
             .function_args = function_args,
@@ -909,7 +911,10 @@ pub fn load(bytes: []const u8, deps: LoadDeps) Error!LoadResult {
         // Classify trivial shapes lock-free now that intern operands are
         // remapped; `.closure_zero`/`.closure_captures` still carry unit-local
         // ordinals and get shifted by `first_chunk_id` inside `prepare`.
-        const trivial = builder_mod.classifyTrivialBody(chunk.code, chunk.constants, chunk.local_count);
+        const trivial: model.TrivialBody = if (chunk.scheduling.pinned_thunk)
+            .none
+        else
+            builder_mod.classifyTrivialBody(chunk.code, chunk.constants, chunk.local_count);
         chunk.scheduling.trivial = trivial;
         switch (trivial) {
             .closure_zero, .closure_captures => patches.trivial_closure_chunks.append(scratch, @intCast(i)) catch return error.OutOfMemory,

@@ -112,9 +112,9 @@ fn firstChunkCode(bytes: []u8) Error![]u8 {
     var first_len: usize = 0;
     i = 0;
     while (i < chunk_count) : (i += 1) {
-        const prefix = try r.bytesN(10);
-        const flags = encoding.readU16(prefix, 0);
-        const code_len_small = encoding.readU16(prefix, 8);
+        const prefix = try r.bytesN(12);
+        const flags = encoding.readU32(prefix, 0);
+        const code_len_small = encoding.readU16(prefix, 10);
         const code_len: usize = if (code_len_small < 0xFFFF) code_len_small else try r.u32_();
         if (i == 0) first_len = code_len;
         if ((flags & common.chunk_flag_non_default_arity) != 0) _ = try r.bytesN(3);
@@ -850,4 +850,60 @@ test "non-compact source_map and multi-file attr_pos roundtrip cleanly" {
     if (top_chunk.body_span != null) {
         try testing.expectEqual(@as(u32, 70001), loaded.body_span.?.column);
     }
+}
+
+test "pinned thunks stay pinned across a cache roundtrip" {
+    // `[ (1 + 2) ]` and an absent `a ? 1 + 1` compile to thunks whose bodies
+    // look trivial; they must stay genuine thunks after a reload, or a
+    // non-strict print shows `3` instead of Nix's `<CODE>`.
+    const allocator = testing.allocator;
+    const source = "[ (1 + 2) (({ a ? 1 + 1 }: a) { }) ]";
+
+    var ev1 = try Engine.init(allocator, .{ .worker_count = 0 });
+    defer ev1.deinit();
+    const top1 = try ev1.compileSource(source, "pinned.nix");
+    var ids = try collectUnit(allocator, &ev1, top1);
+    defer ids.deinit(allocator);
+
+    var pinned: usize = 0;
+    for (ids.items) |id| {
+        if (ev1.chunkRegistry().get(id).?.scheduling.pinned_thunk) pinned += 1;
+    }
+    try testing.expect(pinned >= 2);
+
+    const bytes = try serialize(allocator, ev1.chunkRegistry(), &ev1.intern, &ev1.heap, &ev1.compilation.deferred_table, .{
+        .source_path = "pinned.nix",
+        .chunk_ids = ids.items,
+        .deferred_ids = &.{},
+    });
+    defer allocator.free(bytes);
+
+    var ev2 = try Engine.init(allocator, .{ .worker_count = 0 });
+    defer ev2.deinit();
+    var ast_arena = ast.AstArena.init(allocator);
+    defer ast_arena.deinit();
+    const result = try load(bytes, .{
+        .allocator = ev2.allocator,
+        .registry = &ev2.registry,
+        .intern = &ev2.intern,
+        .heap = &ev2.heap,
+        .deferred = &ev2.compilation.deferred_table,
+        .ast_arena = &ast_arena,
+        .source = source,
+        .base_path = null,
+        .source_path = "pinned.nix",
+        .policy = .{},
+    });
+
+    var ids2 = try collectUnit(allocator, &ev2, result.top);
+    defer ids2.deinit(allocator);
+    var reloaded: usize = 0;
+    for (ids2.items) |id| {
+        const ch = ev2.chunkRegistry().get(id).?;
+        if (ch.scheduling.pinned_thunk) {
+            reloaded += 1;
+            try testing.expect(ch.scheduling.trivial == .none);
+        }
+    }
+    try testing.expectEqual(pinned, reloaded);
 }

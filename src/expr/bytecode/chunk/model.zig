@@ -267,4 +267,9 @@ pub const SchedulingHints = struct {
     /// site (it holds the closure's upvalues). `null` when not a simple
     /// forwarder.
     strict_via_upvalue: ?u16 = null,
+    /// The compiler requires this chunk to stay a genuine thunk even though
+    /// its body looks trivial (a list element or formal fallback that Nix
+    /// prints as `<CODE>` when unforced), so `trivial` stays `.none`. Carried
+    /// through the chunk cache so a decoded chunk is not reclassified.
+    pinned_thunk: bool = false,
 };

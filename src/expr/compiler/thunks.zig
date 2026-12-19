@@ -95,10 +95,11 @@ pub fn compileThunk(self: *Compiler, expr: *const Node) !void {
     return compileThunkContext(self, expr);
 }
 
-/// Compile a list element into a genuine, unforced, lazy thunk — never
-/// eager, and (unlike `compileThunk`) never elided to a folded literal.
-/// Nix's `Expr::maybeThunk` wraps every non-trivial list element in a fresh
-/// thunk, so a non-strict print renders it as `<CODE>`. fix's ordinary thunk
+/// Compile a list element (or an absent formal's fallback) into a genuine,
+/// unforced, lazy thunk — never eager, and (unlike `compileThunk`) never
+/// elided to a folded literal. Nix's `Expr::maybeThunk` wraps every
+/// non-trivial list element in a fresh thunk, so a non-strict print renders it
+/// as `<CODE>`. fix's ordinary thunk
 /// path folds/eliminates trivial bodies (e.g. `1 + 1` -> constant `2`), which
 /// would print the value instead. Keeping the thunk unresolved here is what
 /// makes `[ (1 + 1) ]` render `[ <CODE> ]` like Nix. In `--strict` mode the
@@ -128,6 +129,7 @@ pub fn compileListElementThunk(self: *Compiler, expr: *const Node) !void {
         }
     }
     child_chunk.scheduling.trivial = .none;
+    child_chunk.scheduling.pinned_thunk = true;
     const child_id = try child.registerChunk(child_chunk);
     try emit.emitThunkWithCaptures(self, child_id, child.captures.items);
 }

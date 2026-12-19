@@ -10,7 +10,7 @@ const registry = @import("../registry.zig");
 const deferred_table = @import("../../../compiler/deferred_table.zig");
 const LanguagePolicy = @import("../../../policy.zig").LanguagePolicy;
 
-pub const format_version: u32 = 13;
+pub const format_version: u32 = 14;
 pub const checksum_start = 8;
 pub const checksum_end = 16;
 pub const header_size = 80;
@@ -22,22 +22,26 @@ pub const unit_flag_has_default_file: u32 = 1 << 2;
 pub const unit_flags_valid_mask: u32 =
     unit_flag_smap_compact | unit_flag_attr_pos_default_file | unit_flag_has_default_file;
 
-pub const chunk_flag_body_is_substantial: u16 = 1 << 0;
-pub const chunk_flag_spec_band_small: u16 = 1 << 1;
-pub const chunk_flag_strict_param: u16 = 1 << 2;
-pub const chunk_flag_has_strict_via_upvalue: u16 = 1 << 3;
-pub const chunk_flag_has_forced_upvalues: u16 = 1 << 4;
-pub const chunk_flag_deep_differs: u16 = 1 << 5;
+pub const chunk_flag_body_is_substantial: u32 = 1 << 0;
+pub const chunk_flag_spec_band_small: u32 = 1 << 1;
+pub const chunk_flag_strict_param: u32 = 1 << 2;
+pub const chunk_flag_has_strict_via_upvalue: u32 = 1 << 3;
+pub const chunk_flag_has_forced_upvalues: u32 = 1 << 4;
+pub const chunk_flag_deep_differs: u32 = 1 << 5;
 pub const chunk_flag_lp_shift: u4 = 6;
-pub const chunk_flag_lp_mask: u16 = 0b11 << 6;
-pub const chunk_flag_has_body_span: u16 = 1 << 8;
-pub const chunk_flag_body_span_compact: u16 = 1 << 9;
-pub const chunk_flag_non_default_arity: u16 = 1 << 10;
-pub const chunk_flag_has_consts: u16 = 1 << 11;
-pub const chunk_flag_has_attrs: u16 = 1 << 12;
-pub const chunk_flag_has_fargs: u16 = 1 << 13;
-pub const chunk_flag_has_caps: u16 = 1 << 14;
-pub const chunk_flag_has_smap: u16 = 1 << 15;
+pub const chunk_flag_lp_mask: u32 = 0b11 << 6;
+pub const chunk_flag_has_body_span: u32 = 1 << 8;
+pub const chunk_flag_body_span_compact: u32 = 1 << 9;
+pub const chunk_flag_non_default_arity: u32 = 1 << 10;
+pub const chunk_flag_has_consts: u32 = 1 << 11;
+pub const chunk_flag_has_attrs: u32 = 1 << 12;
+pub const chunk_flag_has_fargs: u32 = 1 << 13;
+pub const chunk_flag_has_caps: u32 = 1 << 14;
+pub const chunk_flag_has_smap: u32 = 1 << 15;
+/// The compiler pinned this chunk as a genuine thunk (`SchedulingHints.pinned_thunk`):
+/// the decoder must not reclassify its body as trivial.
+pub const chunk_flag_pinned_thunk: u32 = 1 << 16;
+pub const chunk_flags_valid_mask: u32 = (1 << 17) - 1;
 
 pub const Error = error{ Uncacheable, Corrupt, Stale, Unfit, OutOfMemory };
 
@@ -173,7 +177,7 @@ pub const Reader = struct {
 comptime {
     if (@typeInfo(model.Chunk).@"struct".field_names.len != 14)
         @compileError("Chunk changed shape: update the cache codec and its field guard.");
-    if (@typeInfo(model.SchedulingHints).@"struct".field_names.len != 6)
+    if (@typeInfo(model.SchedulingHints).@"struct".field_names.len != 7)
         @compileError("SchedulingHints changed shape: update the cache codec and its field guard.");
     if (@typeInfo(model.ChunkStrictness).@"struct".field_names.len != 2)
         @compileError("ChunkStrictness changed shape: update the cache codec and its field guard.");

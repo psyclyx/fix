@@ -962,6 +962,17 @@ fn defaultIsTrivialLiteral(self: *Compiler, default: *const Node) bool {
     };
 }
 
+/// Fallbacks `compileAttrParam` compiles through the ordinary (eliding)
+/// thunk path rather than as a genuine thunk.
+fn defaultBindsDirectly(node: *const Node) bool {
+    return switch (node.tag) {
+        .identifier, .lambda, .lambda_attrs => true,
+        .list => node.data.list.items.len == 0,
+        .attr_set => node.data.attr_set.entries.len == 0 and !node.data.attr_set.recursive,
+        else => false,
+    };
+}
+
 /// Emit the value bound to one attrset-pattern formal, leaving it on the stack
 /// for the caller's `loc_set`/`cell_set`. A formal whose default is a trivial
 /// literal binds the argument (unforced) or the literal directly via
@@ -992,7 +1003,18 @@ fn compileAttrParam(self: *Compiler, arg_slot: u16, name_id: InternId, default: 
         const prev_suppress = self.suppress_direct_child_speculation;
         self.suppress_direct_child_speculation = true;
         defer self.suppress_direct_child_speculation = prev_suppress;
-        try thunks.compileThunk(self, default_expr);
+        // Nix binds the fallback with `Expr::maybeThunk`: a variable binds
+        // the value it names (so `foo ? bar` shares `bar`'s thunk), and a
+        // computed fallback gets a fresh thunk even when fix could fold it
+        // (`12 + 1`, `-1`), so an unforced one prints as `<CODE>` in a
+        // non-strict print, as it does in Nix. Empty sets/lists and lambdas
+        // keep the cheaper direct value: they are the common `args ? { }`
+        // fallbacks, and Nix prints `[ ]` for an empty list too.
+        if (defaultBindsDirectly(ast.unwrapParens(default_expr))) {
+            try thunks.compileThunk(self, default_expr);
+        } else {
+            try thunks.compileListElementThunk(self, default_expr);
+        }
         emit.patchJumpAt(self, jump_pos, self.builder.code.items.len);
         self.builder.prologue_code_bytes += @intCast(self.builder.code.items.len - before);
         return;

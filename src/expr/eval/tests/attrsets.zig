@@ -161,3 +161,12 @@ test "inherit accepts constant string names" {
     try std_testing.expectError(error.ParseError, renderForTest("let a = 1; in { inherit ${\"a\" + \"\"}; }"));
     try std_testing.expectError(error.ParseError, renderForTest("let a = 1; b = \"\"; in { inherit \"a${b}\"; }"));
 }
+
+test "an absent formal's computed fallback stays an unforced thunk" {
+    // Nix thunks a computed fallback, so the
+    // non-strict print shows `<CODE>`; `foo ? bar` shares `bar`'s thunk.
+    try expectRender("[ <CODE> ]", "({ foo ? bar, bar ? 12 + 1 }: [ foo ]) { }");
+    try expectRender("[ <CODE> <CODE> [ ] ]", "({ a ? -1, b ? \"a\" + \"b\", c ? [ ] }: [ a b c ]) { }");
+    try expectRender("[ 12 1 ]", "let x = 1; in ({ a ? 12, b ? x }: [ a b ]) { }");
+    try expectRender("[ 3 ]", "({ foo ? bar, bar ? 12 + 1 }: [ foo ]) { bar = 3; }");
+}

@@ -306,14 +306,15 @@ const Writer = struct {
     fn writeChunkSections(self: *Writer, ch: *const Chunk, name: NameId, totals: UnitTotals) Error!void {
         const meta = &self.chunks_meta_buf;
         const sched = ch.scheduling;
-        var flags: u16 = 0;
+        var flags: u32 = 0;
         if (sched.body_is_substantial) flags |= common.chunk_flag_body_is_substantial;
         if (sched.spec_band_small) flags |= common.chunk_flag_spec_band_small;
         if (sched.strict_param) flags |= common.chunk_flag_strict_param;
         if (sched.strict_via_upvalue != null) flags |= common.chunk_flag_has_strict_via_upvalue;
         if (sched.strictness.forced_upvalues != 0) flags |= common.chunk_flag_has_forced_upvalues;
         if (sched.strictness.deep_upvalues != sched.strictness.forced_upvalues) flags |= common.chunk_flag_deep_differs;
-        const lp_tag: u16 = switch (ch.lambda_pattern) {
+        if (sched.pinned_thunk) flags |= common.chunk_flag_pinned_thunk;
+        const lp_tag: u32 = switch (ch.lambda_pattern) {
             .none => 0,
             .var_pat => 1,
             .attrs_pat => 2,
@@ -335,8 +336,8 @@ const Writer = struct {
         if (ch.capture_bytes.len > 0) flags |= common.chunk_flag_has_caps;
         if (ch.source_map.len > 0) flags |= common.chunk_flag_has_smap;
 
-        // Fixed 10-byte chunk prefix.
-        try encoding.writeU16(meta, self.allocator, flags);
+        // Fixed 12-byte chunk prefix.
+        try encoding.writeU32(meta, self.allocator, flags);
         try encoding.writeU32(meta, self.allocator, try self.internName(name));
         try encoding.writeU16(meta, self.allocator, ch.local_count);
         const code_len: u32 = @intCast(ch.code.len);
