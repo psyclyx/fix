@@ -229,6 +229,7 @@ test "concurrency: elastic spawning scales on urgent demand and serializes with 
     defer sched.deinit();
 
     const Ctx = struct {
+        queued: std.atomic.Value(bool) = .init(false),
         hold: std.atomic.Value(bool) = .init(true),
         claimed: std.atomic.Value(u32) = .init(0),
         done: std.atomic.Value(u32) = .init(0),
@@ -239,6 +240,15 @@ test "concurrency: elastic spawning scales on urgent demand and serializes with 
         fn run(worker_id: u8, s: *Scheduler, c: *Ctx) void {
             while (!s.isShutdown()) {
                 if (s.gcStopRequested()) s.gcSafepointPark(worker_id);
+                // Claim nothing until the whole batch is queued: the ramp
+                // cascades from steals that observe backlog, and these tasks
+                // never finish, so a helper that stole before the rest were
+                // pushed would never cascade (and late submits past the
+                // burst-nudge window deliberately do not spawn).
+                if (!c.queued.load(.acquire)) {
+                    std.Thread.yield() catch {};
+                    continue;
+                }
                 if (s.pop(worker_id) orelse s.stealAny(worker_id)) |_| {
                     _ = c.claimed.fetchAdd(1, .acq_rel);
                     while (c.hold.load(.acquire) and !s.isShutdown()) {
@@ -264,6 +274,7 @@ test "concurrency: elastic spawning scales on urgent demand and serializes with 
     while (i < 7) : (i += 1) {
         try std.testing.expect(sched.submitUrgent(.{ .force_thunk = i }, 0));
     }
+    ctx.queued.store(true, .release);
     try waitFor(&ctx.claimed, 7);
     try std.testing.expectEqual(@as(u8, 8), sched.activeWorkerCount());
 
@@ -285,6 +296,7 @@ test "concurrency: Tier-2 wide demand expands past spec_helper_cap in graduated 
     sched.configure(.{ .spec_helper_cap = 2 }); // Tier-1 = 3 workers (main + helpers 1..2)
 
     const Ctx = struct {
+        queued: std.atomic.Value(bool) = .init(false),
         hold: std.atomic.Value(bool) = .init(true),
         sustained: std.atomic.Value(bool) = .init(false),
         claimed: std.atomic.Value(u32) = .init(0),
@@ -295,6 +307,11 @@ test "concurrency: Tier-2 wide demand expands past spec_helper_cap in graduated 
     const Worker = struct {
         fn run(worker_id: u8, s: *Scheduler, c: *Ctx) void {
             while (!s.isShutdown()) {
+                // Same batch gate as the elastic-spawning test.
+                if (!c.queued.load(.acquire)) {
+                    std.Thread.yield() catch {};
+                    continue;
+                }
                 if (s.pop(worker_id) orelse s.stealAny(worker_id)) |_| {
                     _ = c.claimed.fetchAdd(1, .acq_rel);
                     // Wait until both Tier-1 helpers are busy before simulating a
@@ -327,6 +344,7 @@ test "concurrency: Tier-2 wide demand expands past spec_helper_cap in graduated 
     // One wave expands by at most `wide_spawn_step` past Tier-1 (3 -> 7),
     // instead of dumping all remaining threads on a single transient stall.
     const expected_first_wave: u8 = 3 + scheduler_mod.wide_spawn_step;
+    ctx.queued.store(true, .release);
     try waitFor(&ctx.claimed, expected_first_wave - 1);
     try std.testing.expectEqual(expected_first_wave, sched.activeWorkerCount());
 

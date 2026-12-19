@@ -737,15 +737,8 @@ pub const Scheduler = struct {
         if (!self.gc_barrier.isIdle()) return active;
         const fn_ptr = self.controls.helper_fn orelse return active;
         const ctx = self.controls.helper_ctx orelse return active;
-        while (active < want) {
-            _ = self.controls.booting_helpers.fetchAdd(1, .acq_rel);
-            const t = std.Thread.spawn(.{}, runHelperEntry, .{ fn_ptr, active, self, ctx }) catch {
-                _ = self.controls.booting_helpers.fetchSub(1, .release);
-                break;
-            };
-            self.resources.threads[active - 1] = t;
-            active += 1;
-            self.controls.active_workers.store(active, .release);
+        while (active < want) : (active += 1) {
+            if (!self.spawnHelperLocked(fn_ptr, ctx, active)) break;
         }
         return active;
     }
@@ -1391,8 +1384,38 @@ pub const Scheduler = struct {
         self.maybeSpawnHelpers(tier1, want_new, false);
     }
 
+    /// Spawn helper `worker_id` (== the current `active_workers`). Caller holds
+    /// `spawn_mu`. `active_workers` is published BEFORE the thread exists: the
+    /// helper can run (steal, claim, cascade) before `std.Thread.spawn` even
+    /// returns, and it must never observe — or be observed in — a count that
+    /// excludes it. On spawn failure the count is rolled back; every reader
+    /// that needs an exact count (GC, shutdown) holds `spawn_mu`, so none can
+    /// see the transient value.
+    fn spawnHelperLocked(self: *Scheduler, fn_ptr: HelperFn, ctx: *anyopaque, worker_id: u8) bool {
+        std.debug.assert(self.controls.active_workers.load(.monotonic) == worker_id);
+        _ = self.controls.booting_helpers.fetchAdd(1, .acq_rel);
+        self.controls.active_workers.store(worker_id + 1, .release);
+        const t = std.Thread.spawn(.{}, runHelperEntry, .{ fn_ptr, worker_id, self, ctx }) catch {
+            self.controls.active_workers.store(worker_id, .release);
+            _ = self.controls.booting_helpers.fetchSub(1, .release);
+            return false;
+        };
+        self.resources.threads[worker_id - 1] = t;
+        return true;
+    }
+
     noinline fn maybeSpawnHelpers(self: *Scheduler, max_allowed: u8, count: u8, is_wide: bool) void {
-        if (!self.controls.spawn_mu.tryLock()) return;
+        // A blocking lock, not `tryLock`: every `spawn_mu` holder only spawns
+        // threads or flips flags and never waits on a worker, so the wait is
+        // short and deadlock-free. Dropping the request on contention lost
+        // ramp-up steps outright: a helper that boots while its spawner still
+        // holds the lock steals, cascades, fails the `tryLock`, and nothing
+        // re-requests the spawn — the remaining submits are rate-limited or
+        // past the burst-nudge window, so the crew stalls below its cap with
+        // work queued. Callers already gate on `active < cap`, so contention
+        // happens only during ramp-up; the checks below re-validate the request
+        // against whatever the previous holder did.
+        self.controls.spawn_mu.lock();
         defer self.controls.spawn_mu.unlock();
         if (self.controls.shutdown_flag.load(.acquire) or !self.controls.started.load(.acquire)) return;
         if (!self.gc_barrier.isIdle()) return;
@@ -1411,15 +1434,11 @@ pub const Scheduler = struct {
         const ctx = self.controls.helper_ctx orelse return;
         var active = self.controls.active_workers.load(.monotonic);
         var spawned: u8 = 0;
-        while (spawned < count and active < max_allowed and active < self.worker_count) : (spawned += 1) {
-            _ = self.controls.booting_helpers.fetchAdd(1, .acq_rel);
-            const t = std.Thread.spawn(.{}, runHelperEntry, .{ fn_ptr, active, self, ctx }) catch {
-                _ = self.controls.booting_helpers.fetchSub(1, .release);
-                break;
-            };
-            self.resources.threads[active - 1] = t;
+        while (spawned < count and active < max_allowed and active < self.worker_count) : ({
+            spawned += 1;
             active += 1;
-            self.controls.active_workers.store(active, .release);
+        }) {
+            if (!self.spawnHelperLocked(fn_ptr, ctx, active)) break;
         }
         if (spawned != 0) {
             const now = monotonicNs();
