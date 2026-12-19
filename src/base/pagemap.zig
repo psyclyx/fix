@@ -17,6 +17,11 @@
 //! and a page that is resident nowhere in the chain over a vnode reports
 //! `EXTERNAL` alone. `COPIED` is not used: it is only set for pages in the
 //! top object, so it misses pages written before a `fork()` added a shadow.
+//! The predicate can over-report, never under-report: the copy-delay copy
+//! object at the bottom of the internal chain also receives file pages that
+//! XNU pushes out of the vnode object when it modifies them. Closing the
+//! descriptor right after `mmap` does this to a sparse file's hole pages.
+//! Extra pages only make a delta larger.
 //!
 //! Elsewhere, or in restricted environments, `open()` returns
 //! `error.Unsupported` so the caller can fall back to a full save.
@@ -395,37 +400,58 @@ const test_sys = if (builtin.os.tag == .linux) struct {
 
 const n_test_pages = 8;
 
-/// Map an 8-page file `MAP_PRIVATE`: pages 0..3 hold data, 4..7 are a sparse
-/// hole. Then touch them as 0: untouched data, 1: read data, 2: COW written
-/// different, 3: COW written same, 4: untouched hole, 5: read hole, 6: COW
-/// hole nonzero, 7: COW hole zero. COW dirty pages are exactly 2, 3, 6, 7.
-fn mapTestFile(dir: std.Io.Dir, name: []const u8) ![]align(std.heap.page_size_min) u8 {
-    const io = std.testing.io;
-    var file = try dir.createFile(io, name, .{ .read = true, .truncate = true });
-    defer file.close(io);
-    var page_buf: [page_size]u8 = undefined;
-    for (0..4) |p| {
-        @memset(&page_buf, @intCast('A' + p));
-        try file.writePositionalAll(io, &page_buf, p * page_size);
-    }
-    try file.setLength(io, n_test_pages * page_size);
+/// An 8-page file mapped `MAP_PRIVATE`: pages 0..3 hold data, 4..7 are a
+/// sparse hole. `init` touches them as 0: untouched data, 1: read data, 2: COW
+/// written different, 3: COW written same, 4: untouched hole, 5: read hole,
+/// 6: COW hole nonzero, 7: COW hole zero. COW dirty pages are exactly 2, 3, 6, 7.
+const TestMapping = struct {
+    file: ?std.Io.File,
+    mapped: []align(std.heap.page_size_min) u8,
 
-    const mapped = try std.posix.mmap(
-        null,
-        n_test_pages * page_size,
-        .{ .READ = true, .WRITE = true },
-        .{ .TYPE = .PRIVATE },
-        file.handle,
-        0,
-    );
-    readPage(mapped, 1);
-    mapped[2 * page_size] = 'X';
-    mapped[3 * page_size] = 'D';
-    readPage(mapped, 5);
-    mapped[6 * page_size] = 'Y';
-    mapped[7 * page_size] = 0;
-    return mapped;
-}
+    /// `close_file` closes the descriptor right after mapping, as image
+    /// loading does; the file stays open otherwise.
+    fn init(dir: std.Io.Dir, name: []const u8, close_file: bool) !TestMapping {
+        const io = std.testing.io;
+        var file = try dir.createFile(io, name, .{ .read = true, .truncate = true });
+        errdefer file.close(io);
+        var page_buf: [page_size]u8 = undefined;
+        for (0..4) |p| {
+            @memset(&page_buf, @intCast('A' + p));
+            try file.writePositionalAll(io, &page_buf, p * page_size);
+        }
+        try file.setLength(io, n_test_pages * page_size);
+
+        const mapped = try std.posix.mmap(
+            null,
+            n_test_pages * page_size,
+            .{ .READ = true, .WRITE = true },
+            .{ .TYPE = .PRIVATE },
+            file.handle,
+            0,
+        );
+        var self: TestMapping = .{ .file = file, .mapped = mapped };
+        if (close_file) self.closeFile();
+        readPage(mapped, 1);
+        mapped[2 * page_size] = 'X';
+        mapped[3 * page_size] = 'D';
+        readPage(mapped, 5);
+        mapped[6 * page_size] = 'Y';
+        mapped[7 * page_size] = 0;
+        return self;
+    }
+
+    fn closeFile(self: *TestMapping) void {
+        if (self.file) |f| f.close(std.testing.io);
+        self.file = null;
+    }
+
+    fn deinit(self: *TestMapping) void {
+        std.posix.munmap(self.mapped);
+        self.closeFile();
+    }
+};
+
+const test_dirty = [_]PageRange{ .{ .start_page = 2, .end_page = 4 }, .{ .start_page = 6, .end_page = 8 } };
 
 fn readPage(mapped: []u8, page: usize) void {
     // Touch every byte so each VM page under a larger `page_size` faults too.
@@ -463,13 +489,14 @@ test "pagemap scanner distinguishes clean, sparse hole, and COW dirty pages" {
 
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
-    const mapped = try mapTestFile(tmp.dir, "sparse.bin");
-    defer std.posix.munmap(mapped);
+    var tm = try TestMapping.init(tmp.dir, "sparse.bin", false);
+    defer tm.deinit();
+    const mapped = tm.mapped;
 
     var scanner = try openTestScanner();
     defer scanner.close();
 
-    const dirty = [_]PageRange{ .{ .start_page = 2, .end_page = 4 }, .{ .start_page = 6, .end_page = 8 } };
+    const dirty = test_dirty;
     try expectRanges(&scanner, mapped, true, &dirty);
 
     switch (comptime backend) {
@@ -492,8 +519,9 @@ test "pagemap scanner keeps COW dirty pages across fork" {
 
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
-    const mapped = try mapTestFile(tmp.dir, "fork.bin");
-    defer std.posix.munmap(mapped);
+    var tm = try TestMapping.init(tmp.dir, "fork.bin", false);
+    defer tm.deinit();
+    const mapped = tm.mapped;
 
     var scanner = try openTestScanner();
     defer scanner.close();
@@ -512,7 +540,7 @@ test "pagemap scanner keeps COW dirty pages across fork" {
             var fba: std.heap.FixedBufferAllocator = .init(&fba_buf);
             const a = fba.allocator();
             child_scanner.scanDirtyCowPages(a, mapped.ptr, mapped.len, &out) catch break :blk 11;
-            if (!rangesEql(out.items, &.{ .{ .start_page = 2, .end_page = 4 }, .{ .start_page = 6, .end_page = 8 } })) break :blk 12;
+            if (!rangesEql(out.items, &test_dirty)) break :blk 12;
             // A child write lands in the child's own new shadow.
             mapped[0] = 'Z';
             out.clearRetainingCapacity();
@@ -527,7 +555,7 @@ test "pagemap scanner keeps COW dirty pages across fork" {
     // The parent keeps its pre-fork writes, does not see the child's, and a
     // post-fork write (new shadow over the shared one) adds page 5.
     try std.testing.expectEqual(@as(u8, 'A'), mapped[0]);
-    try expectRanges(&scanner, mapped, true, &.{ .{ .start_page = 2, .end_page = 4 }, .{ .start_page = 6, .end_page = 8 } });
+    try expectRanges(&scanner, mapped, true, &test_dirty);
     mapped[5 * page_size + 1] = 'W';
     try expectRanges(&scanner, mapped, true, &.{ .{ .start_page = 2, .end_page = 4 }, .{ .start_page = 5, .end_page = 8 } });
     // Rewriting an already-private page keeps it reported.
@@ -554,4 +582,66 @@ test "pagemap scanner reports touched anonymous noreserve pages as present" {
     var scanner = try openTestScanner();
     defer scanner.close();
     try expectRanges(&scanner, mapped, false, &.{ .{ .start_page = 1, .end_page = 3 }, .{ .start_page = 6, .end_page = 7 } });
+}
+
+fn coversPage(ranges: []const PageRange, page: usize) bool {
+    for (ranges) |r| {
+        if (page >= r.start_page and page < r.end_page) return true;
+    }
+    return false;
+}
+
+/// Every written page is reported and nothing outside the region is.
+fn coversWritten(ranges: []const PageRange, written: []const usize) bool {
+    for (written) |p| if (!coversPage(ranges, p)) return false;
+    for (ranges) |r| if (r.end_page > n_test_pages or r.start_page >= r.end_page) return false;
+    return true;
+}
+
+test "pagemap scanner never drops COW dirty pages when the file is closed after mapping" {
+    if (comptime backend == .none) return error.SkipZigTest;
+
+    // Image loading closes the descriptor right after `mmap`. On Darwin that
+    // pushes the file's sparse-hole pages into the mapping's copy-delay copy
+    // object (internal, so reported dirty although never written). Extra
+    // pages only grow a delta; a missing one would corrupt it.
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var tm = try TestMapping.init(tmp.dir, "closed.bin", true);
+    defer tm.deinit();
+    const mapped = tm.mapped;
+
+    var scanner = try openTestScanner();
+    defer scanner.close();
+    var out: std.ArrayListUnmanaged(PageRange) = .empty;
+    defer out.deinit(std.testing.allocator);
+    try scanner.scanDirtyCowPages(std.testing.allocator, mapped.ptr, mapped.len, &out);
+    try std.testing.expect(coversWritten(out.items, &.{ 2, 3, 6, 7 }));
+
+    const pid = test_sys.fork();
+    try std.testing.expect(pid >= 0);
+    if (pid == 0) {
+        const code: u8 = blk: {
+            var child_scanner = Scanner.open() catch break :blk 10;
+            defer child_scanner.close();
+            var buf: [16]PageRange = undefined;
+            var child_out: std.ArrayListUnmanaged(PageRange) = .initBuffer(&buf);
+            var fba_buf: [256]u8 = undefined;
+            var fba: std.heap.FixedBufferAllocator = .init(&fba_buf);
+            child_scanner.scanDirtyCowPages(fba.allocator(), mapped.ptr, mapped.len, &child_out) catch break :blk 11;
+            if (!coversWritten(child_out.items, &.{ 2, 3, 6, 7 })) break :blk 12;
+            mapped[1 * page_size + 3] = 'Z';
+            child_out.clearRetainingCapacity();
+            child_scanner.scanDirtyCowPages(fba.allocator(), mapped.ptr, mapped.len, &child_out) catch break :blk 13;
+            if (!coversWritten(child_out.items, &.{ 1, 2, 3, 6, 7 })) break :blk 14;
+            break :blk 0;
+        };
+        test_sys.exit(code);
+    }
+    try std.testing.expectEqual(@as(?u8, 0), test_sys.waitExit(pid));
+
+    mapped[0] = 'W';
+    out.clearRetainingCapacity();
+    try scanner.scanDirtyCowPages(std.testing.allocator, mapped.ptr, mapped.len, &out);
+    try std.testing.expect(coversWritten(out.items, &.{ 0, 2, 3, 6, 7 }));
 }
