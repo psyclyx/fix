@@ -464,6 +464,21 @@ test "deeply nested derivation argument values evaluate" {
     _ = try ev.evaluate(source.items);
 }
 
+test "a derivation's outputs are one cyclic structure, as in Nix's derivation.nix" {
+    const prefix = "let d = builtins.derivation { name = \"a\"; system = \"x\"; builder = \"/b\"; ";
+    // Deep forcing terminates: `d.out` is `d` again, not a fresh attrset.
+    const deep = try renderStrictForTest(prefix ++ "}; in builtins.deepSeq d d.out.out.out.outputName");
+    defer std.testing.allocator.free(deep);
+    try std.testing.expectEqualStrings("\"out\"", deep);
+    const multi = try renderStrictForTest(prefix ++ "outputs = [ \"out\" \"dev\" ]; }; in builtins.deepSeq d [ d.dev.out.dev.outputName (map (o: o.outputName) d.dev.all) (d.dev.out.outPath == d.outPath) ]");
+    defer std.testing.allocator.free(multi);
+    try std.testing.expectEqualStrings("[ \"dev\" [ \"out\" \"dev\" ] true ]", multi);
+    // Neither selecting an output nor listing `all` computes the derivation.
+    const lazy = try renderStrictForTest(prefix ++ "outputs = [ \"out\" \"dev\" ]; env = throw \"no\"; }; in [ (builtins.length d.all) d.dev.type d.out.dev.outputName ]");
+    defer std.testing.allocator.free(lazy);
+    try std.testing.expectEqualStrings("[ 2 \"derivation\" \"dev\" ]", lazy);
+}
+
 test "derivation builtin rejects self-referential argument values" {
     var list_ev = try Engine.init(std.testing.allocator, .{ .worker_count = 0 });
     defer list_ev.deinit();

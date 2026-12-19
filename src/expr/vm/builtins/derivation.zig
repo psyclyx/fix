@@ -64,12 +64,16 @@ pub fn builtinDerivation(self: *VM, arg: Value, mode: DerivationMode) !Value {
 
 /// Internal thunk-name prefix: `<prefix><output>` requests the outPath of
 /// one named output (used by lazy per-output values, see
-/// `buildLazyOutputValue`). `\x00` keeps it out of the user-visible
+/// `buildLazyValueForOutput`). `\x00` keeps it out of the user-visible
 /// attr namespace.
 const lazy_output_path_prefix = "\x00derivationOutputPath:";
 /// Internal thunk-name prefix: `<prefix><output>` is the `outPath` of a
 /// declared output the `.drv` doesn't have, which fails when forced.
 const missing_output_prefix = "\x00derivationMissingOutput:";
+/// Internal thunk-name prefix: `<prefix><output>` builds the value of a
+/// non-default output. Its attrs argument is the `OutputShare` attrset, not
+/// the derivation attrs (see `buildLazyDerivationValue`).
+const lazy_output_value_prefix = "\x00derivationOutputValue:";
 
 pub fn builtinDerivationLazyAttr(self: *VM, attrs_arg: Value, name_arg: Value) !Value {
     const attrs = try vm_force.forceValue(self, attrs_arg);
@@ -87,27 +91,17 @@ pub fn builtinDerivationLazyAttr(self: *VM, attrs_arg: Value, name_arg: Value) !
         return error.MissingAttribute;
     }
 
+    if (std.mem.startsWith(u8, name_text, lazy_output_value_prefix)) {
+        const output_id = try self.intern.intern(name_text[lazy_output_value_prefix.len..]);
+        return buildSharedOutputValue(self, attrs_id, output_id);
+    }
+
     if (std.mem.startsWith(u8, name_text, lazy_output_path_prefix)) {
         const output_id = try self.intern.intern(name_text[lazy_output_path_prefix.len..]);
         const forced = try forcedDerivationValueCached(self, attrs_id);
         const output_value = try self.heap.getAttrValue(forced.asObjectId(), output_id);
         if (!output_value.isAttrs()) return error.InvalidDerivationOutput;
         return self.heap.getAttrValue(output_value.asObjectId(), try self.intern.wellKnown(.out_path));
-    }
-
-    // Selecting a named output (`drv.out`, `drv.dev`, …) must NOT compute
-    // the derivation: in Nix's corelib `derivation`, each output value is an
-    // ordinary attrset whose outPath/drvPath alone defer to derivationStrict.
-    // (Real-world dependence: lib.extendDerivation inherits type/outputName
-    // through `drv.${outputName}`, so an eager compute here would make a
-    // mere `.type` check evaluate the full env — observably strict when an
-    // env attr throws, e.g. python packages disabled for the interpreter.)
-    {
-        const output_names = try derivationOutputNames(self, attrs_id);
-        defer output_names.deinit(self.allocator);
-        for (output_names.names) |output| {
-            if (output == name_id) return buildLazyOutputValue(self, attrs_id, name_id, output_names);
-        }
     }
 
     const value = try forcedDerivationValueCached(self, attrs_id);
@@ -130,29 +124,109 @@ fn forcedDerivationValueCached(self: *VM, attrs_id: ObjectId) !Value {
     return built;
 }
 
+/// The lazy `derivation` value, shaped like Nix's corelib `derivation.nix`:
+/// one attrset per declared output (`commonAttrs // { outPath; outputName; … }`)
+/// where every output's attribute (`drv.out`, `drv.dev`, …) and `all` refer
+/// to those same per-output values. So `drv.out` IS `drv` for the default
+/// output, `drv.dev.out` is `drv` again, and the structure is a genuine cycle
+/// that deep forcing (`deepSeq`, `--strict`) recognises as already visited —
+/// rather than a fresh attrset per selection, an endless chain of new objects.
+///
+/// Recursion goes through binding cells, as a recursive `let` does: the
+/// per-output cells exist before the values that mention them, then each is
+/// published. The default output's value is built here; the others, and
+/// every `outPath`/`drvPath`, stay lazy, so selecting an output computes
+/// nothing. (Real-world dependence: lib.extendDerivation inherits
+/// type/outputName through `drv.${outputName}`, so an eager compute there
+/// would make a mere `.type` check evaluate the full env — observably strict
+/// when an env attr throws, e.g. python packages disabled for the
+/// interpreter.)
 fn buildLazyDerivationValue(self: *VM, attrs_id: ObjectId) !Value {
     const output_names = try derivationOutputNames(self, attrs_id);
     defer output_names.deinit(self.allocator);
-    return buildLazyValueForOutput(self, attrs_id, output_names.names[0], output_names, false);
+    const names = output_names.names;
+
+    const cells = try self.allocator.alloc(Value, names.len);
+    defer self.allocator.free(cells);
+    for (cells) |*cell| cell.* = try vm_force.makeBindingCell(self);
+
+    // `all` lists the outputs as declared (Nix maps over `outputs`).
+    const all_items = try self.allocator.alloc(Value, output_names.all.len);
+    defer self.allocator.free(all_items);
+    for (output_names.all, all_items) |declared, *item| {
+        item.* = cells[std.mem.indexOfScalar(InternId, names, declared).?];
+    }
+    const all = Value.list(try self.heap.addList(all_items));
+
+    const root = try buildLazyValueForOutput(self, attrs_id, 0, names, cells, all);
+    publishOutputCell(self, cells[0], root);
+    if (names.len > 1) {
+        const share = try OutputShare.make(self, attrs_id, cells, all);
+        for (names[1..], cells[1..]) |name, cell| {
+            const mangled = try std.fmt.allocPrint(self.allocator, "{s}{s}", .{ lazy_output_value_prefix, self.intern.get(name) });
+            defer self.allocator.free(mangled);
+            const args = [_]Value{ share, Value.string(try self.intern.intern(mangled)) };
+            publishOutputCell(self, cell, try makeBuiltinThunk(self, .derivationLazyAttr, &args));
+        }
+    }
+    return root;
 }
 
-/// Lazy per-output value (`drv.out`, `drv.dev`, …): the root lazy shape with
-/// `outputName` fixed to the selected output and `outPath` resolving to that
-/// output's path. Selecting an output stays free of derivation computation.
-fn buildLazyOutputValue(self: *VM, attrs_id: ObjectId, output: InternId, output_names: DerivationOutputNames) !Value {
-    return buildLazyValueForOutput(self, attrs_id, output, output_names, true);
+fn publishOutputCell(self: *VM, cell: Value, value: Value) void {
+    const thunk = self.heap.getThunkAssumeValid(cell.asObjectId());
+    if (self.solo) thunk.publishCellBindingSolo(value) else thunk.publishCellBinding(value);
+    self.heap.gcRecordEdge(cell.asObjectId(), value);
 }
 
+/// What a non-default output's value is built from, carried as the attrs
+/// argument of its `derivationLazyAttr` thunk (never user-visible): the
+/// derivation attrs, the per-output cells (in `derivationOutputNames.names`
+/// order) and the `all` list.
+const OutputShare = struct {
+    fn make(self: *VM, attrs_id: ObjectId, cells: []const Value, all: Value) !Value {
+        const entries = [_]heap_mod.AttrEntry{
+            .{ .name = try self.intern.wellKnown(.drv_attrs), .value = Value.attrs(attrs_id) },
+            .{ .name = try self.intern.wellKnown(.outputs), .value = Value.list(try self.heap.addList(cells)) },
+            .{ .name = try self.intern.wellKnown(.all), .value = all },
+        };
+        return Value.attrs(try self.heap.addAttrs(&entries));
+    }
+};
+
+/// Value of non-default output `output`, from its `OutputShare`.
+fn buildSharedOutputValue(self: *VM, share_id: ObjectId, output: InternId) !Value {
+    const attrs = try self.heap.getAttrValue(share_id, try self.intern.wellKnown(.drv_attrs));
+    const cells_list = try self.heap.getAttrValue(share_id, try self.intern.wellKnown(.outputs));
+    const all = try self.heap.getAttrValue(share_id, try self.intern.wellKnown(.all));
+    const attrs_id = attrs.asObjectId();
+
+    const output_names = try derivationOutputNames(self, attrs_id);
+    defer output_names.deinit(self.allocator);
+    const names = output_names.names;
+    const index = std.mem.indexOfScalar(InternId, names, output) orelse return error.InvalidDerivationOutput;
+
+    const cells = try self.allocator.alloc(Value, names.len);
+    defer self.allocator.free(cells);
+    const list_id = cells_list.asObjectId();
+    for (cells, 0..) |*cell, i| cell.* = try self.heap.getListItem(list_id, i);
+    return buildLazyValueForOutput(self, attrs_id, index, names, cells, all);
+}
+
+/// One output's lazy value: the derivation attrs (minus the synthetic
+/// names), `type`/`outputName`/`drvAttrs`, lazy `drvPath`/`outPath`, every
+/// output name bound to its shared cell, and the shared `all`.
 fn buildLazyValueForOutput(
     self: *VM,
     attrs_id: ObjectId,
-    selected: InternId,
-    output_names: DerivationOutputNames,
-    selected_out_path: bool,
+    selected_index: usize,
+    names: []const InternId,
+    cells: []const Value,
+    all: Value,
 ) !Value {
-    const outputs = try self.allocator.alloc(derivation.ValueOutput, output_names.names.len);
+    const selected = names[selected_index];
+    const outputs = try self.allocator.alloc(derivation.ValueOutput, names.len);
     defer self.allocator.free(outputs);
-    for (output_names.names, outputs) |output_name, *output| {
+    for (names, outputs) |output_name, *output| {
         output.* = .{ .name = output_name, .out_path = output_name };
     }
 
@@ -179,7 +253,7 @@ fn buildLazyValueForOutput(
     });
 
     try appendLazyDerivationAttrId(self, &entries, attrs_id, try self.intern.wellKnown(.drv_path));
-    if (selected_out_path) {
+    if (selected_index != 0) {
         // Non-default output: `outPath` must resolve to the SELECTED output's
         // path. Route through the internal `\x00`-prefixed thunk name.
         const mangled = try std.fmt.allocPrint(self.allocator, "{s}{s}", .{
@@ -195,10 +269,10 @@ fn buildLazyValueForOutput(
     } else {
         try appendLazyDerivationAttrId(self, &entries, attrs_id, try self.intern.wellKnown(.out_path));
     }
-    for (output_names.names) |output_name| {
-        try appendLazyDerivationAttrId(self, &entries, attrs_id, output_name);
+    for (names, cells) |output_name, cell| {
+        try entries.append(self.allocator, .{ .name = output_name, .value = cell });
     }
-    try appendLazyDerivationAttrId(self, &entries, attrs_id, try self.intern.wellKnown(.all));
+    try entries.append(self.allocator, .{ .name = try self.intern.wellKnown(.all), .value = all });
 
     return Value.attrs(try self.heap.addAttrs(entries.items));
 }
