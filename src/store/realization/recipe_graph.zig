@@ -6,6 +6,7 @@ const sync = @import("base").sync;
 const owned_strings = @import("base").owned_strings;
 const runtime = @import("runtime");
 const FileCache = @import("../file_cache.zig").FileCache;
+const nar = @import("../nar.zig");
 
 pub const RootClaimHook = struct {
     ctx: *anyopaque,
@@ -46,6 +47,9 @@ pub const Recipe = struct {
     pub const Payload = union(enum) {
         text: TextPayload,
         nar: []u8,
+        /// A source tree whose NAR was too big to keep: serialized again,
+        /// straight into the store, when it is realized.
+        replay: *nar.Replay,
         flat: FileCache.ImmutableBytes,
     };
 
@@ -56,6 +60,10 @@ pub const Recipe = struct {
                 owned_strings.free(allocator, text.references);
             },
             .nar => |nar_bytes| allocator.free(nar_bytes),
+            .replay => |replay| {
+                replay.deinit();
+                allocator.destroy(replay);
+            },
             .flat => |*bytes| bytes.release(),
         }
         allocator.destroy(self);
@@ -98,6 +106,7 @@ pub const Recipe = struct {
         return switch (self.payload) {
             .text => |text| @intFromPtr(text.bytes.ptr),
             .nar => |bytes| @intFromPtr(bytes.ptr),
+            .replay => |replay| @intFromPtr(replay),
             .flat => |bytes| @intFromPtr(bytes.bytes().ptr),
         };
     }
@@ -131,7 +140,7 @@ pub const Claim = struct {
     }
 };
 
-pub const RecipeKind = enum { text, nar, flat };
+pub const RecipeKind = enum { text, nar, replay, flat };
 
 pub const Graph = struct {
     allocator: std.mem.Allocator,
@@ -245,7 +254,8 @@ pub const Graph = struct {
         defer self.mu.unlock();
         if (self.recipes.get(store_path)) |recipe| {
             defer self.allocator.free(nar_bytes);
-            if (recipe.narMatches(nar_bytes)) return;
+            // A replay of the same content-addressed path is the same tree.
+            if (recipe.payload == .replay or recipe.narMatches(nar_bytes)) return;
             return error.RecipeConflict;
         }
         errdefer self.allocator.free(nar_bytes);
@@ -255,6 +265,32 @@ pub const Graph = struct {
         const key = try self.allocator.dupe(u8, store_path);
         errdefer self.allocator.free(key);
         try self.recipes.put(self.allocator, key, recipe);
+        self.has_deferred.store(true, .release);
+    }
+
+    /// Record a re-serializable source tree (`replay` is heap-allocated with
+    /// this graph's allocator; consumed on success and error). A store path
+    /// is content-addressed, so an existing NAR recipe for it is the same
+    /// tree and is kept.
+    pub fn recordOwnedReplay(self: *Graph, store_path: []const u8, replay: *nar.Replay) !void {
+        var owned = true;
+        defer if (owned) {
+            replay.deinit();
+            self.allocator.destroy(replay);
+        };
+        self.mu.lock();
+        defer self.mu.unlock();
+        if (self.recipes.get(store_path)) |recipe| switch (recipe.payload) {
+            .nar, .replay => return,
+            else => return error.RecipeConflict,
+        };
+        const recipe = try self.allocator.create(Recipe);
+        errdefer self.allocator.destroy(recipe);
+        recipe.* = .{ .payload = .{ .replay = replay }, .report_progress = true };
+        const key = try self.allocator.dupe(u8, store_path);
+        errdefer self.allocator.free(key);
+        try self.recipes.put(self.allocator, key, recipe);
+        owned = false;
         self.has_deferred.store(true, .release);
     }
 

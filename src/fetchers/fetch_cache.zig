@@ -87,7 +87,6 @@ pub const FetchCache = struct {
     pub const Reporter = fetch_types.Reporter;
     pub const Failure = fetch_types.Failure;
     pub const UrlResult = fetch_types.UrlResult;
-    pub const TarballNar = fetch_types.TarballNar;
     pub const TarballResult = fetch_types.TarballResult;
     pub const ForgeMetadata = fetch_types.ForgeMetadata;
     pub const GitResult = fetch_types.GitResult;
@@ -397,16 +396,10 @@ pub const FetchCache = struct {
             metadata.last_modified_date = try formatTimestamp(self.allocator, last_modified);
         }
 
-        const nar_payload: ?TarballNar = if (spec.serialize_nar) payload: {
-            const bytes = try nar.serialize(self.allocator, files, out_path, null);
-            errdefer self.allocator.free(bytes);
-            var digest: [std.crypto.hash.sha2.Sha256.digest_length]u8 = undefined;
-            @import("base").sha256.Sha256.hash(bytes, &digest, .{});
-            break :payload .{ .bytes = bytes, .digest = digest };
-        } else null;
+        const nar_digest = if (spec.hash_nar) try nar.hashPathDigest(self.allocator, files, out_path) else null;
         return .{
             .path = out_path,
-            .nar_payload = nar_payload,
+            .nar_digest = nar_digest,
             .forge_metadata = forge_metadata,
             .last_modified = last_modified,
             .cached = all_cached and archive.cached,
@@ -1571,14 +1564,16 @@ test "fetchTarball only serializes NAR when requested" {
     defer testing.allocator.free(url);
     const unhashed = try fc.fetchTarball(&files, .{ .url = url, .name = "src" }, null);
     defer unhashed.deinit(testing.allocator);
-    try testing.expect(unhashed.nar_payload == null);
+    try testing.expect(unhashed.nar_digest == null);
 
-    const hashed = try fc.fetchTarball(&files, .{ .url = url, .name = "src", .serialize_nar = true }, null);
+    const hashed = try fc.fetchTarball(&files, .{ .url = url, .name = "src", .hash_nar = true }, null);
     defer hashed.deinit(testing.allocator);
-    const payload = hashed.nar_payload orelse return error.MissingNarPayload;
+    const digest = hashed.nar_digest orelse return error.MissingNarDigest;
+    const serialized = try nar.serialize(testing.allocator, &files, hashed.path, null);
+    defer testing.allocator.free(serialized);
     var independently_hashed: [std.crypto.hash.sha2.Sha256.digest_length]u8 = undefined;
-    std.crypto.hash.sha2.Sha256.hash(payload.bytes, &independently_hashed, .{});
-    try testing.expectEqualSlices(u8, &independently_hashed, &payload.digest);
+    std.crypto.hash.sha2.Sha256.hash(serialized, &independently_hashed, .{});
+    try testing.expectEqualSlices(u8, &independently_hashed, &digest);
 }
 
 test "URL metadata cheaply reuses immutable files and verifies legacy entries" {

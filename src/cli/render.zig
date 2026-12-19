@@ -114,6 +114,8 @@ fn describeError(err: anyerror) ?[]const u8 {
         error.ConnectionResetByPeer => "connection reset by peer",
         error.CurrentWorkingDirectoryUnlinked => "the current working directory no longer exists",
         error.StoreUnavailable => "cannot reach the nix-daemon",
+        error.SourceChangedWhileAdding => "a source changed after it was hashed, before it could be added to the store",
+        error.FileChangedWhileReading => "a file changed while it was being read",
         error.Unexpected => "unexpected system error",
         else => null,
     };

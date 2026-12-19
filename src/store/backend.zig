@@ -50,7 +50,7 @@ pub const AddObject = union(enum) {
     nar: struct {
         expected_path: []const u8,
         name: []const u8,
-        bytes: []const u8,
+        contents: NarContents,
     },
     flat: struct {
         expected_path: []const u8,
@@ -63,6 +63,28 @@ pub const AddObject = union(enum) {
             inline else => |object| object.expected_path,
         };
     }
+};
+
+/// A NAR to add: held whole (small trees), or produced on demand into the
+/// backend's sink, so adding a tree never needs it in memory.
+pub const NarContents = union(enum) {
+    bytes: []const u8,
+    stream: NarStream,
+
+    /// Write the whole archive to `writer`, without flushing it. A stream
+    /// may fail after writing part of the archive (it re-checks the tree it
+    /// reads); a backend must then abandon the object.
+    pub fn writeTo(self: NarContents, writer: *std.Io.Writer) !void {
+        switch (self) {
+            .bytes => |bytes| try writer.writeAll(bytes),
+            .stream => |stream| try stream.write(stream.context, writer),
+        }
+    }
+};
+
+pub const NarStream = struct {
+    context: *const anyopaque,
+    write: *const fn (context: *const anyopaque, writer: *std.Io.Writer) anyerror!void,
 };
 
 pub const VTable = struct {

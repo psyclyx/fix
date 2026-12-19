@@ -72,8 +72,9 @@ pub const Ingested = struct {
 pub const FilterKey = struct { object_id: u32, token: u64 };
 
 /// Compute the store path + NAR hash for `path` (serialized under `filter`)
-/// and, when a daemon is attached, add the content to the store. Serializing to
-/// hash is what the hasher already did, so the add costs only the socket write.
+/// and, when a daemon is attached, add the content to the store. The NAR is
+/// hashed as it is produced; a small one is kept for the add (which then
+/// costs only the socket write), a big one is serialized again to add it.
 ///
 /// `filter_key` names the predicate's identity so a repeated identical filter is
 /// memoized; pass `null` for unfiltered ingests or predicates without a stable
@@ -158,19 +159,33 @@ fn recordIngest(
     defer if (ingest_lock) |l| l.unlock();
 
     const payload_allocator = realization.allocator;
-    const nar_bytes = try nar.serializeReport(payload_allocator, files, path, filter, unsupported);
-    var nar_owned = true;
-    defer if (nar_owned) payload_allocator.free(nar_bytes);
+    // A filtered tree too big to keep is re-serialized to add it, without
+    // re-running the predicate: remember what it turned down.
+    var reject_log: ?nar.RejectLog = if (filter) |f| .{ .allocator = payload_allocator, .inner = f } else null;
+    defer if (reject_log) |*log| log.deinit();
+    const hashed = try nar.ingest(
+        payload_allocator,
+        files,
+        path,
+        if (reject_log) |*log| log.filter() else null,
+        unsupported,
+        realization.source_retain_limit,
+    );
+    var nar_bytes = hashed.bytes;
+    defer if (nar_bytes) |bytes| payload_allocator.free(bytes);
 
-    var digest: [std.crypto.hash.sha2.Sha256.digest_length]u8 = undefined;
-    @import("base").sha256.Sha256.hash(nar_bytes, &digest, .{});
-    const hex = std.fmt.bytesToHex(digest, .lower);
+    const hex = std.fmt.bytesToHex(hashed.digest, .lower);
     const store_path = try drv_paths.sourcePath(allocator, realization.store_dir, name, hex[0..]);
     errdefer allocator.free(store_path);
-    const nar_hash = try sriHash(allocator, &digest);
+    const nar_hash = try sriHash(allocator, &hashed.digest);
     errdefer allocator.free(nar_hash);
-    nar_owned = false; // recordOwnedNarRecipe consumes on success and error.
-    try realization.recordOwnedNarRecipe(store_path, nar_bytes);
+    if (nar_bytes) |bytes| {
+        nar_bytes = null; // recordOwnedNarRecipe consumes on success and error.
+        try realization.recordOwnedNarRecipe(store_path, bytes);
+    } else {
+        const rejected: ?std.StringHashMapUnmanaged(void) = if (reject_log) |*log| log.take() else null;
+        try realization.recordOwnedReplayRecipe(store_path, try newReplay(realization, files, path, rejected, hashed.digest));
+    }
     // Memoize the result so later coercions of this source skip the serialize +
     // hash above. A memo-insert failure is non-fatal — worst case a future
     // coercion recomputes. `token` is only consulted for filtered entries; pass
@@ -181,20 +196,46 @@ fn recordIngest(
     return .{ .store_path = store_path, .nar_hash = nar_hash };
 }
 
-/// Ingest an already serialized and SHA-256-hashed NAR without repeating
-/// either operation. The NAR bytes and digest are borrowed for the duration of
-/// the synchronous daemon operation; the returned paths remain caller-owned.
-pub fn ingestSerializedNar(
+/// A heap `nar.Replay` for a recipe (consumes `rejected` on success and
+/// error).
+fn newReplay(
+    realization: *RealizationStore,
+    files: *FileCache,
+    path: []const u8,
+    rejected_init: ?std.StringHashMapUnmanaged(void),
+    digest: nar.Digest,
+) !*nar.Replay {
+    var rejected = rejected_init;
+    errdefer if (rejected) |*set| {
+        var keys = set.keyIterator();
+        while (keys.next()) |key| realization.allocator.free(key.*);
+        set.deinit(realization.allocator);
+    };
+    const replay = try realization.allocator.create(nar.Replay);
+    errdefer realization.allocator.destroy(replay);
+    replay.* = try nar.Replay.init(realization.allocator, files, path, rejected, digest);
+    rejected = null;
+    return replay;
+}
+
+/// Add an unfiltered tree whose NAR hash is already known (a fetched tarball
+/// checked against its pinned hash) without hashing it again here: it is
+/// serialized straight from `path` into the store, and the write fails if
+/// the tree no longer has that hash. The returned paths are caller-owned.
+pub fn ingestHashedTree(
     allocator: std.mem.Allocator,
     realization: *RealizationStore,
+    files: *FileCache,
+    path: []const u8,
     name: []const u8,
-    nar_bytes: []const u8,
-    digest: *const [std.crypto.hash.sha2.Sha256.digest_length]u8,
+    digest: *const nar.Digest,
 ) !Ingested {
     const hex = std.fmt.bytesToHex(digest.*, .lower);
     const store_path = try drv_paths.sourcePath(allocator, realization.store_dir, name, hex[0..]);
     errdefer allocator.free(store_path);
-    try realization.instantiatePath(store_path, nar_bytes);
+    var replay = try nar.Replay.init(realization.allocator, files, path, null, digest.*);
+    defer replay.deinit();
+    try realization.instantiateReplay(store_path, &replay);
 
     return .{ .store_path = store_path, .nar_hash = try sriHash(allocator, digest) };
 }
@@ -284,17 +325,201 @@ pub fn isStoreRootPath(path: []const u8, store_dir: []const u8) bool {
     return std.mem.indexOfScalar(u8, path[store_dir.len + 1 ..], '/') == null;
 }
 
-test "ingestSerializedNar uses the supplied digest without rehashing" {
+test "ingestHashedTree uses the supplied digest without rehashing" {
     const testing = std.testing;
     var realization = RealizationStore.init(testing.allocator);
     defer realization.deinit();
+    var files = FileCache.init(testing.allocator);
+    defer files.deinit();
+    files.setIo(testing.io);
 
-    const digest: [std.crypto.hash.sha2.Sha256.digest_length]u8 = @splat(0x5a);
-    const ingested = try ingestSerializedNar(testing.allocator, &realization, "source", "borrowed NAR bytes", &digest);
+    // No store writes: nothing reads the (absent) tree.
+    const digest: nar.Digest = @splat(0x5a);
+    const ingested = try ingestHashedTree(testing.allocator, &realization, &files, "/nonexistent/tree", "source", &digest);
     defer ingested.deinit(testing.allocator);
 
     const hex = std.fmt.bytesToHex(digest, .lower);
     const expected_path = try drv_paths.sourcePath(testing.allocator, realization.store_dir, "source", &hex);
     defer testing.allocator.free(expected_path);
     try testing.expectEqualStrings(expected_path, ingested.store_path);
+}
+
+/// Live and peak bytes through an allocator: the engine-level measure of
+/// what ingestion holds (the process RSS would also count the page cache
+/// and the test runner).
+const PeakAllocator = struct {
+    child: std.mem.Allocator,
+    live: usize = 0,
+    peak: usize = 0,
+
+    fn allocator(self: *PeakAllocator) std.mem.Allocator {
+        return .{ .ptr = self, .vtable = &.{ .alloc = alloc, .resize = resize, .remap = remap, .free = free } };
+    }
+
+    fn grew(self: *PeakAllocator, old: usize, new: usize) void {
+        self.live = self.live - old + new;
+        self.peak = @max(self.peak, self.live);
+    }
+
+    fn alloc(ctx: *anyopaque, len: usize, alignment: std.mem.Alignment, ret_addr: usize) ?[*]u8 {
+        const self: *PeakAllocator = @ptrCast(@alignCast(ctx));
+        const ptr = self.child.rawAlloc(len, alignment, ret_addr) orelse return null;
+        self.grew(0, len);
+        return ptr;
+    }
+
+    fn resize(ctx: *anyopaque, memory: []u8, alignment: std.mem.Alignment, new_len: usize, ret_addr: usize) bool {
+        const self: *PeakAllocator = @ptrCast(@alignCast(ctx));
+        if (!self.child.rawResize(memory, alignment, new_len, ret_addr)) return false;
+        self.grew(memory.len, new_len);
+        return true;
+    }
+
+    fn remap(ctx: *anyopaque, memory: []u8, alignment: std.mem.Alignment, new_len: usize, ret_addr: usize) ?[*]u8 {
+        const self: *PeakAllocator = @ptrCast(@alignCast(ctx));
+        const ptr = self.child.rawRemap(memory, alignment, new_len, ret_addr) orelse return null;
+        self.grew(memory.len, new_len);
+        return ptr;
+    }
+
+    fn free(ctx: *anyopaque, memory: []u8, alignment: std.mem.Alignment, ret_addr: usize) void {
+        const self: *PeakAllocator = @ptrCast(@alignCast(ctx));
+        self.child.rawFree(memory, alignment, ret_addr);
+        self.grew(memory.len, 0);
+    }
+};
+
+const RejectNamed = struct {
+    name: []const u8,
+
+    fn accept(context: *anyopaque, path: []const u8, _: FileCache.FileKind) anyerror!bool {
+        const self: *RejectNamed = @ptrCast(@alignCast(context));
+        return !std.mem.eql(u8, path_ops.baseName(path), self.name);
+    }
+};
+
+test "ingesting a tree far bigger than its memory bound keeps nothing of it" {
+    const testing = std.testing;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    // ~300 MiB of sparse files: 200 of 1.5 MiB (each under the streaming
+    // threshold, so only the ingest cache budget keeps them out of memory)
+    // and one past it; plus a directory the filtered ingest turns down.
+    const file_count = 200;
+    const file_bytes = 3 * 512 * 1024;
+    var name_buf: [64]u8 = undefined;
+    for (0..file_count) |i| {
+        const sub_path = try std.fmt.bufPrint(&name_buf, "tree/d{d}/f{d}", .{ i % 10, i });
+        try tmp.dir.createDirPath(testing.io, std.fs.path.dirname(sub_path).?);
+        var file = try tmp.dir.createFile(testing.io, sub_path, .{});
+        defer file.close(testing.io);
+        try file.setLength(testing.io, file_bytes);
+        try file.writePositionalAll(testing.io, sub_path, file_bytes - sub_path.len);
+    }
+    {
+        var file = try tmp.dir.createFile(testing.io, "tree/big", .{});
+        defer file.close(testing.io);
+        try file.setLength(testing.io, FileCache.stream_min_bytes + 4096);
+    }
+    try tmp.dir.createDirPath(testing.io, "tree/skip");
+    try tmp.dir.writeFile(testing.io, .{ .sub_path = "tree/skip/x", .data = "turned down" });
+    const tmp_root = try tmp.dir.realPathFileAlloc(testing.io, ".", testing.allocator);
+    defer testing.allocator.free(tmp_root);
+    const root = try std.fs.path.join(testing.allocator, &.{ tmp_root, "tree" });
+    defer testing.allocator.free(root);
+
+    var peak: PeakAllocator = .{ .child = testing.allocator };
+    const counted = peak.allocator();
+    var realization = RealizationStore.init(counted);
+    defer realization.deinit();
+    var files = FileCache.init(counted);
+    defer files.deinit();
+    files.setIo(testing.io);
+
+    // Everything ingestion may hold at once: the ingest cache budget, the
+    // largest NAR kept whole, and streaming scratch.
+    const bound = files.ingest_cache_budget + realization.source_retain_limit + 8 * 1024 * 1024;
+    const tree_bytes = file_count * file_bytes;
+    try testing.expect(tree_bytes > 6 * bound);
+
+    const ingested = try ingest(testing.allocator, &realization, &files, root, "tree", null, null);
+    defer ingested.deinit(testing.allocator);
+    try testing.expect(peak.peak < bound);
+    try testing.expectEqual(RealizationStore.TestAccess.RecipeKind.replay, realization.testAccess().recipeKind(ingested.store_path).?);
+
+    var reject: RejectNamed = .{ .name = "skip" };
+    const filter: nar.Filter = .{ .context = &reject, .accept = RejectNamed.accept };
+    const filtered = try ingest(testing.allocator, &realization, &files, root, "tree", filter, null);
+    defer filtered.deinit(testing.allocator);
+    try testing.expect(peak.peak < bound);
+    try testing.expect(!std.mem.eql(u8, ingested.store_path, filtered.store_path));
+
+    // The store path is the NAR hash the plain hasher computes.
+    const digest = try nar.hashPathDigest(testing.allocator, &files, root);
+    const hex = std.fmt.bytesToHex(digest, .lower);
+    const expected_path = try drv_paths.sourcePath(testing.allocator, realization.store_dir, "tree", &hex);
+    defer testing.allocator.free(expected_path);
+    try testing.expectEqualStrings(expected_path, ingested.store_path);
+
+    // Adding it serializes it again from the host, still within the bound,
+    // and checks it against the hash (the replay recipe does exactly this).
+    peak.peak = peak.live;
+    var replay = try nar.Replay.init(counted, &files, root, null, digest);
+    defer replay.deinit();
+    var sink: std.Io.Writer.Discarding = .init(&.{});
+    try replay.write(&sink.writer);
+    try testing.expect(sink.fullCount() > tree_bytes);
+    try testing.expect(peak.peak - peak.live < 8 * 1024 * 1024);
+}
+
+test "a source too big to keep is added by serializing it again, and must not change" {
+    const testing = std.testing;
+    const DummyStore = @import("../testing/dummy_store.zig").DummyStore;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.createDirPath(testing.io, "src/skip");
+    try tmp.dir.writeFile(testing.io, .{ .sub_path = "src/a", .data = "alpha" });
+    try tmp.dir.writeFile(testing.io, .{ .sub_path = "src/skip/b", .data = "beta" });
+    const tmp_root = try tmp.dir.realPathFileAlloc(testing.io, ".", testing.allocator);
+    defer testing.allocator.free(tmp_root);
+    const root = try std.fs.path.join(testing.allocator, &.{ tmp_root, "src" });
+    defer testing.allocator.free(root);
+
+    var dummy = DummyStore.init(testing.allocator);
+    defer dummy.deinit();
+    var realization = RealizationStore.init(testing.allocator);
+    defer realization.deinit();
+    try realization.setBackend(dummy.driver());
+    realization.source_retain_limit = 0;
+    var files = FileCache.init(testing.allocator);
+    defer files.deinit();
+    files.setIo(testing.io);
+    // Nothing cached, so a re-serialization reads the host again.
+    files.ingest_cache_budget = 0;
+
+    var reject: RejectNamed = .{ .name = "skip" };
+    const filter: nar.Filter = .{ .context = &reject, .accept = RejectNamed.accept };
+    const ingested = try ingest(testing.allocator, &realization, &files, root, "src", filter, null);
+    defer ingested.deinit(testing.allocator);
+    try testing.expectEqual(RealizationStore.TestAccess.RecipeKind.replay, realization.testAccess().recipeKind(ingested.store_path).?);
+
+    // The filter is not called again: its rejections were recorded.
+    reject.name = "a";
+    realization.enableStoreWrites();
+    try realization.ensureClosure(ingested.store_path);
+    reject.name = "skip";
+    const expected = try nar.serialize(testing.allocator, &files, root, filter);
+    defer testing.allocator.free(expected);
+    const added = dummy.effectAt(dummy.effectsLen() - 1).?;
+    try testing.expectEqual(DummyStore.Kind.nar, added.kind);
+    try testing.expectEqualStrings(ingested.store_path, added.subject);
+    try testing.expectEqualSlices(u8, expected, added.payload);
+
+    // Changed between hashing and adding: the add fails rather than storing
+    // other content under the path.
+    const second = try ingest(testing.allocator, &realization, &files, root, "src2", null, null);
+    defer second.deinit(testing.allocator);
+    try tmp.dir.writeFile(testing.io, .{ .sub_path = "src/a", .data = "ALPHA!" });
+    try testing.expectError(error.SourceChangedWhileAdding, realization.ensureClosure(second.store_path));
+    try testing.expect(!dummy.contains(second.store_path));
 }

@@ -285,10 +285,11 @@ pub const DaemonStore = struct {
 
     /// Add a NAR-serialized tree to the store under `name`, content-addressed
     /// recursively (`nar:sha256`) — the addressing `builtins.path`/`filterSource`
-    /// and fetched sources use. `nar_bytes` is a `nix-archive-1` stream (see
-    /// `store.nar.serialize`). Returns the resulting store path (owned by
-    /// `allocator`). Idempotent.
-    pub fn addPath(self: *DaemonStore, allocator: std.mem.Allocator, name: []const u8, nar_bytes: []const u8, references: []const []const u8) ![]u8 {
+    /// and fetched sources use. `contents` is a `nix-archive-1` stream (see
+    /// `store.nar`), held or produced straight into the framed sink as it is
+    /// sent, so a tree of any size is added in bounded memory. Returns the
+    /// resulting store path (owned by `allocator`). Idempotent.
+    pub fn addPath(self: *DaemonStore, allocator: std.mem.Allocator, name: []const u8, contents: backend.NarContents, references: []const []const u8) ![]u8 {
         errdefer self.broken = true; // framed: see `usable`
         try self.beginOp(.add_to_store);
         try wire.writeString(self.w(), name);
@@ -298,10 +299,61 @@ pub const DaemonStore = struct {
         try wire.writeString(self.w(), "fixed:r:sha256");
         try wire.writeStrings(self.w(), references);
         try wire.writeBool(self.w(), false); // repair
-        try self.writeFramed(nar_bytes);
+        switch (contents) {
+            .bytes => |bytes| try self.writeFramed(bytes),
+            .stream => {
+                const buffer = try allocator.alloc(u8, FramedSink.frame_bytes);
+                defer allocator.free(buffer);
+                var sink: FramedSink = .{ .out = self.w(), .writer = .{ .buffer = buffer, .vtable = &.{ .drain = FramedSink.drain } } };
+                // A producer that fails (the tree changed since it was hashed)
+                // returns before its buffered tail is sent: the daemon never
+                // receives the whole archive, and the connection is dropped.
+                try contents.writeTo(&sink.writer);
+                try sink.writer.flush();
+                try wire.writeInt(self.w(), 0);
+            },
+        }
         try self.flushAndDrain();
         return try self.readValidPathInfo(allocator);
     }
+
+    /// A `Writer` that sends what it is given as worker-protocol frames
+    /// (`[u64 len][bytes]`, raw, unpadded) through `out`. Small writes gather
+    /// in its buffer into one frame; a write bigger than the buffer goes out
+    /// as its own frame. The caller writes the zero-length terminator.
+    const FramedSink = struct {
+        out: *std.Io.Writer,
+        writer: std.Io.Writer,
+
+        const frame_bytes = 64 * 1024;
+
+        fn drain(sink: *std.Io.Writer, data: []const []const u8, splat: usize) std.Io.Writer.Error!usize {
+            const self: *FramedSink = @alignCast(@fieldParentPtr("writer", sink));
+            if (sink.end != 0) {
+                try self.frame(sink.buffered());
+                sink.end = 0;
+                // Let the writer retry into the emptied buffer, so the tail of
+                // the archive stays buffered until the producer is done.
+                return 0;
+            }
+            var n: usize = 0;
+            for (data[0 .. data.len - 1]) |slice| {
+                try self.frame(slice);
+                n += slice.len;
+            }
+            const pattern = data[data.len - 1];
+            for (0..splat) |_| try self.frame(pattern);
+            return n + pattern.len * splat;
+        }
+
+        fn frame(self: *FramedSink, bytes: []const u8) std.Io.Writer.Error!void {
+            if (bytes.len == 0) return;
+            var len: [8]u8 = undefined;
+            std.mem.writeInt(u64, &len, bytes.len, .little);
+            try self.out.writeAll(&len);
+            try self.out.writeAll(bytes);
+        }
+    };
 
     /// Read an `AddToStore` response — a `ValidPathInfo` — returning its path
     /// (owned by `allocator`) and consuming the rest so the connection stays in

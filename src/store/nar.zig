@@ -23,43 +23,295 @@ pub const Unsupported = struct {
 };
 
 /// Serialize `path` to a NAR byte stream (`nix-archive-1` format), applying
-/// `filter` to directory descent. Caller owns the returned buffer. This is the
-/// dump the daemon's `AddToStore` (recursive/NAR ingestion) reads.
+/// `filter` to directory descent. Caller owns the returned buffer. The whole
+/// archive is held, so this is for tests and small known trees; ingestion
+/// uses `ingest`, which keeps the bytes only up to a limit.
 pub fn serialize(allocator: std.mem.Allocator, files: *FileCache, path: []const u8, filter: ?Filter) ![]u8 {
-    return serializeReport(allocator, files, path, filter, null);
-}
-
-/// `serialize`, but records the offending path into `unsupported` (when
-/// non-null) on `error.UnsupportedPathType`.
-pub fn serializeReport(
-    allocator: std.mem.Allocator,
-    files: *FileCache,
-    path: []const u8,
-    filter: ?Filter,
-    unsupported: ?*Unsupported,
-) ![]u8 {
     var out: std.Io.Writer.Allocating = .init(allocator);
     errdefer out.deinit();
-    try writeArchive(allocator, files, &out.writer, path, filter, unsupported);
+    try writeArchive(.{ .allocator = allocator, .files = files, .filter = filter }, &out.writer, path);
     return out.toOwnedSlice();
 }
 
-fn writeArchive(
+const Sha256 = @import("base").sha256.Sha256;
+pub const Digest = [Sha256.digest_length]u8;
+
+/// One NAR walk: where it reads from and how. `chunk` is scratch for files
+/// streamed through (allocated on the first one, freed by `writeArchive`).
+const Walk = struct {
     allocator: std.mem.Allocator,
     files: *FileCache,
-    writer: *std.Io.Writer,
-    path: []const u8,
-    filter: ?Filter,
-    unsupported: ?*Unsupported,
-) !void {
+    filter: ?Filter = null,
+    unsupported: ?*Unsupported = null,
+    contents: FileCache.ContentsPolicy = .cache,
+    chunk: ?[]u8 = null,
+
+    fn streamChunk(self: *Walk) ![]u8 {
+        if (self.chunk) |chunk| return chunk;
+        // Heap, not stack: walks run on fibers' small stacks.
+        const chunk = try self.allocator.alloc(u8, FileCache.stream_chunk_bytes);
+        self.chunk = chunk;
+        return chunk;
+    }
+};
+
+fn writeArchive(walk_init: Walk, writer: *std.Io.Writer, path: []const u8) !void {
+    var walk = walk_init;
+    defer if (walk.chunk) |chunk| walk.allocator.free(chunk);
     try writeString(writer, "nix-archive-1");
     // Nix resolves the *root* source object before serializing: a top-level
     // symlink is followed to its target, which is then dumped as that target's
     // type (e.g. a directory). Only the root is resolved — symlinks encountered
     // as directory entries are still serialized as symlink nodes (below).
-    const root = try resolveRootSymlink(allocator, files, path);
-    defer allocator.free(root);
-    try writeNode(allocator, files, writer, root, filter, unsupported);
+    const root = try resolveRootSymlink(walk.allocator, walk.files, path);
+    defer walk.allocator.free(root);
+    try writeNode(&walk, writer, root);
+}
+
+/// A source tree's NAR hash, and the NAR itself when it was small enough to
+/// keep (`retain_limit`). The archive is hashed as it is produced, so a tree
+/// of any size costs at most `retain_limit` plus the walk's scratch.
+pub const Ingested = struct {
+    digest: Digest,
+    /// The whole archive, when it was at most `retain_limit` bytes; owned by
+    /// the allocator given to `ingest`.
+    bytes: ?[]u8,
+    size: u64,
+};
+
+/// Hash `path`'s NAR under `filter`, keeping the archive only while it stays
+/// within `retain_limit` bytes. Records the offending path into
+/// `unsupported` (when non-null) on `error.UnsupportedPathType`.
+pub fn ingest(
+    allocator: std.mem.Allocator,
+    files: *FileCache,
+    path: []const u8,
+    filter: ?Filter,
+    unsupported: ?*Unsupported,
+    retain_limit: usize,
+) !Ingested {
+    var sink: RetainingHasher = .{ .allocator = allocator, .limit = retain_limit };
+    defer sink.deinit();
+    writeArchive(.{ .allocator = allocator, .files = files, .filter = filter, .unsupported = unsupported }, &sink.writer, path) catch |err| switch (err) {
+        error.WriteFailed => return error.OutOfMemory, // the only way the sink fails
+        else => |e| return e,
+    };
+    return sink.finish();
+}
+
+/// A `Writer` that SHA-256s everything written and keeps it in one growing
+/// buffer until it would pass `limit`; from then on it hashes through a
+/// fixed buffer and keeps nothing. A kept archive is hashed once at the end,
+/// as one contiguous slice, which keeps small-tree ingestion as cheap as
+/// serializing then hashing.
+const RetainingHasher = struct {
+    allocator: std.mem.Allocator,
+    limit: usize,
+    hasher: Sha256 = .init(.{}),
+    spilled: bool = false,
+    /// Bytes already hashed (and dropped) since spilling.
+    hashed: u64 = 0,
+    writer: std.Io.Writer = .{ .buffer = &.{}, .vtable = &.{ .drain = drain } },
+
+    const spill_buffer_bytes = 64 * 1024;
+
+    fn deinit(self: *RetainingHasher) void {
+        if (self.writer.buffer.len != 0) self.allocator.free(self.writer.buffer);
+        self.writer.buffer = &.{};
+    }
+
+    fn drain(w: *std.Io.Writer, data: []const []const u8, splat: usize) std.Io.Writer.Error!usize {
+        const self: *RetainingHasher = @alignCast(@fieldParentPtr("writer", w));
+        if (!self.spilled) {
+            var want: usize = w.end;
+            for (data[0 .. data.len - 1]) |slice| want += slice.len;
+            want += data[data.len - 1].len * splat;
+            if (want <= self.limit) {
+                // Grow (amortized) and let the writer copy into the space.
+                const capacity = @min(self.limit, @max(want, w.buffer.len * 2, 4096));
+                self.grow(capacity) catch return error.WriteFailed;
+                return 0;
+            }
+            // Past the limit: hash what was kept, then keep nothing.
+            self.hasher.update(w.buffered());
+            self.hashed = w.end;
+            w.end = 0;
+            self.spilled = true;
+            if (w.buffer.len < spill_buffer_bytes) self.grow(spill_buffer_bytes) catch return error.WriteFailed;
+            return 0;
+        }
+        self.hasher.update(w.buffered());
+        self.hashed += w.end;
+        w.end = 0;
+        var n: usize = 0;
+        for (data[0 .. data.len - 1]) |slice| {
+            self.hasher.update(slice);
+            n += slice.len;
+        }
+        const pattern = data[data.len - 1];
+        for (0..splat) |_| self.hasher.update(pattern);
+        n += pattern.len * splat;
+        self.hashed += n;
+        return n;
+    }
+
+    fn grow(self: *RetainingHasher, capacity: usize) !void {
+        const w = &self.writer;
+        if (capacity <= w.buffer.len) return;
+        if (w.buffer.len == 0) {
+            w.buffer = try self.allocator.alloc(u8, capacity);
+            return;
+        }
+        if (self.allocator.remap(w.buffer, capacity)) |grown| {
+            w.buffer = grown;
+            return;
+        }
+        const grown = try self.allocator.alloc(u8, capacity);
+        @memcpy(grown[0..w.end], w.buffer[0..w.end]);
+        self.allocator.free(w.buffer);
+        w.buffer = grown;
+    }
+
+    fn finish(self: *RetainingHasher) !Ingested {
+        const w = &self.writer;
+        var digest: Digest = undefined;
+        if (self.spilled) {
+            self.hasher.update(w.buffered());
+            const size = self.hashed + w.end;
+            w.end = 0;
+            self.hasher.final(&digest);
+            return .{ .digest = digest, .bytes = null, .size = size };
+        }
+        const kept = w.buffer[0..w.end];
+        Sha256.hash(kept, &digest, .{});
+        // Hand the buffer over, trimmed to the archive (never empty: it
+        // starts with the `nix-archive-1` magic).
+        std.debug.assert(kept.len > 0);
+        const owned: []u8 = if (kept.len == w.buffer.len)
+            w.buffer
+        else if (self.allocator.remap(w.buffer, kept.len)) |trimmed|
+            trimmed
+        else blk: {
+            const copy = try self.allocator.dupe(u8, kept);
+            self.allocator.free(w.buffer);
+            break :blk copy;
+        };
+        w.buffer = &.{};
+        w.end = 0;
+        return .{ .digest = digest, .bytes = owned, .size = owned.len };
+    }
+};
+
+/// What it takes to serialize an ingested tree again, to add it to the store
+/// when its NAR was too big to keep: the root, the entries its filter turned
+/// down (a Nix predicate can't be re-run from a store worker, and its
+/// verdicts are part of what was hashed), and the NAR hash it must still
+/// have. Nix's addToStore likewise dumps the path to the daemon's sink a
+/// second time.
+pub const Replay = struct {
+    allocator: std.mem.Allocator,
+    files: *FileCache,
+    root: []u8,
+    /// Absolute paths the ingest filter rejected; null for an unfiltered tree.
+    rejected: ?std.StringHashMapUnmanaged(void),
+    digest: Digest,
+
+    /// Takes ownership of `rejected` (keys included) on success.
+    pub fn init(
+        allocator: std.mem.Allocator,
+        files: *FileCache,
+        root: []const u8,
+        rejected: ?std.StringHashMapUnmanaged(void),
+        digest: Digest,
+    ) !Replay {
+        return .{
+            .allocator = allocator,
+            .files = files,
+            .root = try allocator.dupe(u8, root),
+            .rejected = rejected,
+            .digest = digest,
+        };
+    }
+
+    pub fn deinit(self: *Replay) void {
+        self.allocator.free(self.root);
+        if (self.rejected) |*rejected| freeRejected(self.allocator, rejected);
+        self.* = undefined;
+    }
+
+    /// Serialize the tree to `writer` again, straight from the host (nothing
+    /// is cached or noted for incremental evaluation: it was observed when it
+    /// was hashed). Fails with `error.SourceChangedWhileAdding` when the NAR
+    /// no longer has the hash it was ingested with, before `writer` is
+    /// flushed: a buffered consumer that holds its tail back until the
+    /// producer returns never delivers the changed archive whole.
+    pub fn write(self: *const Replay, writer: *std.Io.Writer) !void {
+        const previous = FileCache.suppressObservation();
+        defer FileCache.restoreObservation(previous);
+        var hashed = writer.hashed(Sha256.init(.{}), &.{});
+        var context: RejectedContext = .{ .rejected = if (self.rejected) |*r| r else null };
+        const filter: ?Filter = if (self.rejected != null) .{ .context = &context, .accept = RejectedContext.accept } else null;
+        try writeArchive(.{
+            .allocator = self.allocator,
+            .files = self.files,
+            .filter = filter,
+            .contents = .transient,
+        }, &hashed.writer, self.root);
+        try hashed.writer.flush();
+        var digest: Digest = undefined;
+        hashed.hasher.final(&digest);
+        if (!std.mem.eql(u8, &digest, &self.digest)) return error.SourceChangedWhileAdding;
+    }
+
+    const RejectedContext = struct {
+        rejected: ?*const std.StringHashMapUnmanaged(void),
+
+        fn accept(context: *anyopaque, path: []const u8, _: FileCache.FileKind) anyerror!bool {
+            const self: *RejectedContext = @ptrCast(@alignCast(context));
+            return !self.rejected.?.contains(path);
+        }
+    };
+};
+
+/// Wraps an ingest filter to remember what it rejected, for a `Replay`.
+pub const RejectLog = struct {
+    allocator: std.mem.Allocator,
+    inner: Filter,
+    rejected: std.StringHashMapUnmanaged(void) = .empty,
+
+    pub fn filter(self: *RejectLog) Filter {
+        return .{ .context = self, .accept = accept };
+    }
+
+    /// Hand the recorded set over (the log is left empty).
+    pub fn take(self: *RejectLog) std.StringHashMapUnmanaged(void) {
+        const taken = self.rejected;
+        self.rejected = .empty;
+        return taken;
+    }
+
+    pub fn deinit(self: *RejectLog) void {
+        freeRejected(self.allocator, &self.rejected);
+    }
+
+    fn accept(context: *anyopaque, path: []const u8, kind: FileCache.FileKind) anyerror!bool {
+        const self: *RejectLog = @ptrCast(@alignCast(context));
+        if (try self.inner.accept(self.inner.context, path, kind)) return true;
+        const slot = try self.rejected.getOrPut(self.allocator, path);
+        if (!slot.found_existing) {
+            slot.key_ptr.* = self.allocator.dupe(u8, path) catch |err| {
+                _ = self.rejected.remove(path);
+                return err;
+            };
+        }
+        return false;
+    }
+};
+
+fn freeRejected(allocator: std.mem.Allocator, rejected: *std.StringHashMapUnmanaged(void)) void {
+    var keys = rejected.keyIterator();
+    while (keys.next()) |key| allocator.free(key.*);
+    rejected.deinit(allocator);
 }
 
 /// Follow a chain of symlinks at the *root* of a source path, returning the
@@ -120,25 +372,26 @@ pub fn hashPathDigestFiltered(
     files: *FileCache,
     path: []const u8,
     filter: ?Filter,
-) ![std.crypto.hash.sha2.Sha256.digest_length]u8 {
-    const Sha256 = @import("base").sha256.Sha256;
-    var hashing: std.Io.Writer.Hashing(Sha256) = .init(&.{});
-    try writeArchive(allocator, files, &hashing.writer, path, filter, null);
+) !Digest {
+    var hashing: std.Io.Writer.Hashing(Sha256) = .initHasher(.init(.{}), &.{});
+    try writeArchive(.{ .allocator = allocator, .files = files, .filter = filter }, &hashing.writer, path);
     try hashing.writer.flush();
-    var digest: [Sha256.digest_length]u8 = undefined;
+    var digest: Digest = undefined;
     hashing.hasher.final(&digest);
     return digest;
 }
 
 /// Hex sha256 of an already-serialized NAR byte stream (caller owns result).
 pub fn hashSerialized(allocator: std.mem.Allocator, nar_bytes: []const u8) ![]u8 {
-    var digest: [std.crypto.hash.sha2.Sha256.digest_length]u8 = undefined;
-    @import("base").sha256.Sha256.hash(nar_bytes, &digest, .{});
+    var digest: Digest = undefined;
+    Sha256.hash(nar_bytes, &digest, .{});
     const encoded = std.fmt.bytesToHex(digest, .lower);
     return allocator.dupe(u8, &encoded);
 }
 
-fn writeNode(allocator: std.mem.Allocator, files: *FileCache, writer: *std.Io.Writer, path: []const u8, filter: ?Filter, unsupported: ?*Unsupported) !void {
+fn writeNode(walk: *Walk, writer: *std.Io.Writer, path: []const u8) !void {
+    const allocator = walk.allocator;
+    const files = walk.files;
     try writeString(writer, "(");
     switch (try files.fileType(path)) {
         .regular => {
@@ -149,14 +402,15 @@ fn writeNode(allocator: std.mem.Allocator, files: *FileCache, writer: *std.Io.Wr
                 try writeString(writer, "");
             }
             try writeString(writer, "contents");
-            switch (try files.openContents(path)) {
+            switch (try files.openContents(path, walk.contents)) {
                 .bytes => |bytes| try writeString(writer, bytes),
-                // Past `FileCache.stream_min_bytes`: copied through in
-                // chunks, never held whole, so no file is too big to ingest.
+                // Past `FileCache.stream_min_bytes` (or the ingest cache
+                // budget): copied through in chunks, never held whole, so no
+                // file or tree is too big to ingest.
                 .stream => |stream| {
                     defer stream.close(files.io.?);
                     try writeLength(writer, stream.size);
-                    try files.streamContents(path, stream, writer);
+                    try files.streamContents(path, stream, writer, try walk.streamChunk());
                     try writePadding(writer, stream.size);
                 },
             }
@@ -169,7 +423,7 @@ fn writeNode(allocator: std.mem.Allocator, files: *FileCache, writer: *std.Io.Wr
             for (entries) |entry| {
                 const child = try std.fs.path.join(allocator, &.{ path, entry.name });
                 defer allocator.free(child);
-                if (filter) |f| {
+                if (walk.filter) |f| {
                     // Use the stat-accurate type (like Nix's lstat), not the
                     // readdir d_type — they can disagree (DT_UNKNOWN on some
                     // filesystems, or a bind-mounted node), and the type handed
@@ -182,7 +436,7 @@ fn writeNode(allocator: std.mem.Allocator, files: *FileCache, writer: *std.Io.Wr
                 try writeString(writer, "name");
                 try writeString(writer, entry.name);
                 try writeString(writer, "node");
-                try writeNode(allocator, files, writer, child, filter, unsupported);
+                try writeNode(walk, writer, child);
                 try writeString(writer, ")");
             }
         },
@@ -195,7 +449,7 @@ fn writeNode(allocator: std.mem.Allocator, files: *FileCache, writer: *std.Io.Wr
             try writeString(writer, target);
         },
         .unknown => {
-            if (unsupported) |u| {
+            if (walk.unsupported) |u| {
                 if (u.path == null) u.path = try allocator.dupe(u8, path);
             }
             return error.UnsupportedPathType;

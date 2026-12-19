@@ -31,7 +31,8 @@ pub const TarballSpec = struct {
     metadata_head_url: ?[]const u8 = null,
     resolved_rev: ?[]const u8 = null,
     resolved_url_template: ?[]const u8 = null,
-    serialize_nar: bool = false,
+    /// Also NAR-hash the unpacked tree (streamed; nothing is kept).
+    hash_nar: bool = false,
 };
 
 pub const MercurialSpec = struct {
@@ -84,11 +85,6 @@ pub const UrlResult = struct {
     }
 };
 
-pub const TarballNar = struct {
-    bytes: []u8,
-    digest: [std.crypto.hash.sha2.Sha256.digest_length]u8,
-};
-
 pub const ForgeMetadata = struct {
     rev: []u8,
     last_modified: i64,
@@ -102,7 +98,8 @@ pub const ForgeMetadata = struct {
 
 pub const TarballResult = struct {
     path: []u8,
-    nar_payload: ?TarballNar,
+    /// The unpacked tree's NAR SHA-256, when `hash_nar` asked for it.
+    nar_digest: ?[std.crypto.hash.sha2.Sha256.digest_length]u8,
     forge_metadata: ?ForgeMetadata,
     /// The newest mtime of the archive's entries (Nix's `lastModified`).
     last_modified: i64 = 0,
@@ -110,7 +107,6 @@ pub const TarballResult = struct {
 
     pub fn deinit(self: TarballResult, allocator: std.mem.Allocator) void {
         allocator.free(self.path);
-        if (self.nar_payload) |payload| allocator.free(payload.bytes);
         if (self.forge_metadata) |metadata| metadata.deinit(allocator);
     }
 };

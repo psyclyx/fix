@@ -26,7 +26,7 @@ fn addObject(raw: *anyopaque, allocator: std.mem.Allocator, object: backend.AddO
     const store = daemon(raw);
     return switch (object) {
         .text => |text| store.addTextToStore(allocator, text.name, text.bytes, text.references),
-        .nar => |nar| store.addPath(allocator, nar.name, nar.bytes, &.{}),
+        .nar => |nar| store.addPath(allocator, nar.name, nar.contents, &.{}),
         .flat => |flat| store.addFlatFile(allocator, flat.name, flat.bytes, &.{}),
     };
 }

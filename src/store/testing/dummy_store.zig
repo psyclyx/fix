@@ -176,9 +176,18 @@ pub const DummyStore = struct {
             payload: []const u8,
             references: []const []const u8,
         };
+        // A streamed NAR is collected whole: the dummy store records payloads.
+        var streamed: std.Io.Writer.Allocating = .init(self.allocator);
+        defer streamed.deinit();
         const fields: Fields = switch (object) {
             .text => |value| .{ .kind = Kind.text, .path = value.expected_path, .payload = value.bytes, .references = value.references },
-            .nar => |value| .{ .kind = Kind.nar, .path = value.expected_path, .payload = value.bytes, .references = @as([]const []const u8, &.{}) },
+            .nar => |value| .{ .kind = Kind.nar, .path = value.expected_path, .payload = switch (value.contents) {
+                .bytes => |bytes| bytes,
+                .stream => payload: {
+                    try value.contents.writeTo(&streamed.writer);
+                    break :payload streamed.written();
+                },
+            }, .references = @as([]const []const u8, &.{}) },
             .flat => |value| .{ .kind = Kind.flat, .path = value.expected_path, .payload = value.bytes, .references = @as([]const []const u8, &.{}) },
         };
 

@@ -12,6 +12,7 @@ const runtime = @import("runtime");
 const rstore = @import("../daemon.zig");
 const backend = @import("../backend.zig");
 const FileCache = @import("../file_cache.zig").FileCache;
+const nar = @import("../nar.zig");
 const DaemonRuntime = @import("../daemon/runtime.zig").DaemonRuntime;
 const Waiter = runtime.future.Waiter;
 const eval_memo = @import("eval_memo.zig");
@@ -101,6 +102,13 @@ pub const RealizationStore = struct {
     /// derivation immediately. Normal instantiate/build keep this false and
     /// materialize only their requested terminal closure.
     eager_evaluation_writes: bool = false,
+    /// An ingested source whose NAR is at most this many bytes keeps it as
+    /// its recipe (small trees: no second walk to add them); a bigger one
+    /// keeps only what it takes to serialize it again (`nar.Replay`), so
+    /// ingestion memory doesn't grow with the tree.
+    source_retain_limit: usize = default_source_retain_limit,
+
+    pub const default_source_retain_limit = 1024 * 1024;
 
     /// The deliberately narrow test capability. Production users see one
     /// inert declaration instead of a family of `ForTest` methods mixed into
@@ -144,6 +152,7 @@ pub const RealizationStore = struct {
             return switch (recipe.payload) {
                 .text => .text,
                 .nar => .nar,
+                .replay => .replay,
                 .flat => .flat,
             };
         }
@@ -161,6 +170,7 @@ pub const RealizationStore = struct {
             return switch (recipe.payload) {
                 .text => |text| text.bytes,
                 .nar => |bytes| bytes,
+                .replay => null,
                 .flat => |bytes| bytes.bytes(),
             };
         }
@@ -360,6 +370,13 @@ pub const RealizationStore = struct {
     pub fn instantiatePath(self: *RealizationStore, store_path: []const u8, nar_bytes: []const u8) !void {
         if (!self.daemon.writes_enabled) return;
         return self.runStoreOp(.{ .path = .{ .store_path = store_path, .nar_bytes = nar_bytes } }, true);
+    }
+
+    /// `instantiatePath` for a tree too big to hold: serialized again from
+    /// the host straight into the store, and checked against its NAR hash.
+    pub fn instantiateReplay(self: *RealizationStore, store_path: []const u8, replay: *const nar.Replay) !void {
+        if (!self.daemon.writes_enabled) return;
+        return self.runStoreOp(.{ .replay = .{ .store_path = store_path, .replay = replay } }, true);
     }
 
     /// Add a flat file's raw bytes to the store (fetchurl), gated on
@@ -637,6 +654,7 @@ pub const RealizationStore = struct {
     const StoreOp = union(enum) {
         text: struct { store_path: []const u8, text: []const u8, references: []const []const u8 },
         path: struct { store_path: []const u8, nar_bytes: []const u8 },
+        replay: struct { store_path: []const u8, replay: *const nar.Replay },
         flat: struct { store_path: []const u8, bytes: []const u8 },
     };
 
@@ -692,7 +710,12 @@ pub const RealizationStore = struct {
             .path => |o| .{ .nar = .{
                 .expected_path = store_path,
                 .name = daemonStoreName(store_path),
-                .bytes = o.nar_bytes,
+                .contents = .{ .bytes = o.nar_bytes },
+            } },
+            .replay => |o| .{ .nar = .{
+                .expected_path = store_path,
+                .name = daemonStoreName(store_path),
+                .contents = .{ .stream = .{ .context = o.replay, .write = writeReplay } },
             } },
             .flat => |o| .{ .flat = .{
                 .expected_path = store_path,
@@ -708,6 +731,11 @@ pub const RealizationStore = struct {
         if (!std.mem.eql(u8, written, store_path)) return error.StorePathMismatch;
         self.cacheMark(store_path);
         span.finish(.{});
+    }
+
+    fn writeReplay(context: *const anyopaque, writer: *std.Io.Writer) anyerror!void {
+        const replay: *const nar.Replay = @ptrCast(@alignCast(context));
+        return replay.write(writer);
     }
 
     /// Is `store_path` known present this run? Guarded read of `instantiated`.
@@ -735,6 +763,12 @@ pub const RealizationStore = struct {
             return err;
         };
         return self.graph.recordOwnedNar(store_path, nar_bytes);
+    }
+
+    /// Record `replay` (allocated with this store's allocator; consumed on
+    /// success and error) as `store_path`'s recipe.
+    pub fn recordOwnedReplayRecipe(self: *RealizationStore, store_path: []const u8, replay: *nar.Replay) !void {
+        return self.graph.recordOwnedReplay(store_path, replay);
     }
 
     pub fn recordFlatRecipe(self: *RealizationStore, store_path: []const u8, handle: FileCache.ImmutableBytes, report_progress: bool) !void {
@@ -945,6 +979,7 @@ pub const RealizationStore = struct {
         switch (recipe.payload) {
             .text => |text| try self.runStoreOp(.{ .text = .{ .store_path = store_path, .text = text.bytes, .references = text.references } }, report_progress),
             .nar => |nar_bytes| try self.runStoreOp(.{ .path = .{ .store_path = store_path, .nar_bytes = nar_bytes } }, report_progress),
+            .replay => |replay| try self.runStoreOp(.{ .replay = .{ .store_path = store_path, .replay = replay } }, report_progress),
             .flat => |bytes| try self.runStoreOp(.{ .flat = .{ .store_path = store_path, .bytes = bytes.bytes() } }, report_progress),
         }
         self.releaseRecipeForPath(store_path);

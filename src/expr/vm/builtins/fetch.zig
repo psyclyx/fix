@@ -638,21 +638,22 @@ pub fn builtinFetchTarball(self: *VM, arg: Value) !Value {
     const result = try offloadFetch(self, .tarball, FetchService.TarballSpec{
         .url = spec.url,
         .name = spec.name,
-        .serialize_nar = expected_hash != null,
+        .hash_nar = expected_hash != null,
     });
     defer result.deinit(self.fetchers.allocator);
 
     if (expected_hash) |expected| {
-        const payload = result.nar_payload orelse unreachable;
-        const actual_hash = std.fmt.bytesToHex(payload.digest, .lower);
+        const digest = result.nar_digest orelse unreachable;
+        const actual_hash = std.fmt.bytesToHex(digest, .lower);
         try validateFetchedSha256(self, "tarball", spec.url, expected, &actual_hash);
         if (self.realization.storeWritesEnabled()) {
-            const ingested = try source_paths.ingestSerializedNar(
+            const ingested = try source_paths.ingestHashedTree(
                 self.allocator,
                 self.realization,
+                self.files,
+                result.path,
                 tree_name,
-                payload.bytes,
-                &payload.digest,
+                &digest,
             );
             defer ingested.deinit(self.allocator);
             return contextStringWithPath(self, try self.intern.intern(ingested.store_path));
@@ -660,7 +661,7 @@ pub fn builtinFetchTarball(self: *VM, arg: Value) !Value {
         // Plain eval: the value text is the readable download-cache path, but
         // its context references the real recursive fixed-output store path, so
         // `builtins.getContext` matches Nix without a store to materialize it.
-        const nar_hex = std.fmt.bytesToHex(payload.digest, .lower);
+        const nar_hex = std.fmt.bytesToHex(digest, .lower);
         const store_path = try derivation.sourcePath(self.allocator, self.realization.store_dir, tree_name, &nar_hex);
         defer self.allocator.free(store_path);
         return string_context.contextStringTextWithPath(self, try self.intern.intern(result.path), try self.intern.intern(store_path));
@@ -690,11 +691,11 @@ pub fn materializePendingFetch(self: *VM, demanded_path: []const u8) !bool {
         const result = try offloadFetch(self, .tarball, FetchService.TarballSpec{
             .url = pending.url,
             .name = pending.name,
-            .serialize_nar = true,
+            .hash_nar = true,
         });
         defer result.deinit(self.fetchers.allocator);
-        const payload = result.nar_payload orelse unreachable;
-        const actual_hash = std.fmt.bytesToHex(payload.digest, .lower);
+        const digest = result.nar_digest orelse unreachable;
+        const actual_hash = std.fmt.bytesToHex(digest, .lower);
         try validateFetchedSha256(self, "tarball", pending.url, pending.hash_hex, &actual_hash);
         // Serve the whole store root from the unpacked tree, as plain eval
         // does for every other fetched tree: the demanded path may be a

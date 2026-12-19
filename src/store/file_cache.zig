@@ -40,6 +40,10 @@ pub const FileCache = struct {
     /// eval gets its real store path without the store being written.
     /// Guarded by `map_mu`.
     mounts: std.ArrayListUnmanaged(Mount) = .empty,
+    /// See `default_ingest_cache_budget`; `ingest_cached` is what
+    /// `openContents` has spent of it.
+    ingest_cache_budget: usize = default_ingest_cache_budget,
+    ingest_cached: std.atomic.Value(usize) = .init(0),
 
     pub const Mount = struct {
         store_path: []u8,
@@ -54,6 +58,24 @@ pub const FileCache = struct {
     /// streamed from the host instead (`openContents`), so a tree with a big
     /// blob costs neither a cache entry for it nor a whole-file buffer.
     pub const stream_min_bytes = 8 * 1024 * 1024;
+
+    /// Total bytes NAR serialization may add to the cache (`openContents`
+    /// with `.cache`). Ingesting a tree reads every file in it, and a tree
+    /// can be far larger than memory, so past this budget files are streamed
+    /// through like big ones instead of being kept: ingestion memory stays
+    /// bounded whatever the tree holds. Files `readFile`/`import` cached
+    /// first are reused either way, and cost nothing here.
+    pub const default_ingest_cache_budget = 32 * 1024 * 1024;
+
+    /// What `openContents` may do on a miss.
+    pub const ContentsPolicy = enum {
+        /// Read a small file whole and cache it, while `ingest_cache_budget`
+        /// lasts (hashing a source as it is ingested).
+        cache,
+        /// Never populate the cache: stream anything not already in it
+        /// (re-serializing an ingested tree to add it to the store).
+        transient,
+    };
 
     /// What one read observed about `path`, in the cache's own semantics
     /// (lstat existence, lstat kind, followed directory test, bytes, listing,
@@ -95,7 +117,27 @@ pub const FileCache = struct {
     };
 
     inline fn note(self: *FileCache, path: []const u8, observation: Observation) void {
-        if (self.observer) |o| self.noteCanonical(o, path, observation);
+        if (self.observer) |o| if (!observation_suppressed) self.noteCanonical(o, path, observation);
+    }
+
+    /// Set while this thread re-reads host state on behalf of the store
+    /// rather than of an evaluation (re-serializing an already ingested tree
+    /// to add it): those reads may run on a store worker with no evaluation
+    /// to charge, and evaluation already observed the same paths when it
+    /// hashed the tree. Thread-local, so callers must not park a fiber while
+    /// it is set; FileCache reads never do.
+    threadlocal var observation_suppressed: bool = false;
+
+    /// Stop noting reads on this thread; returns the previous state for
+    /// `restoreObservation`.
+    pub fn suppressObservation() bool {
+        const previous = observation_suppressed;
+        observation_suppressed = true;
+        return previous;
+    }
+
+    pub fn restoreObservation(previous: bool) void {
+        observation_suppressed = previous;
     }
 
     fn noteCanonical(self: *FileCache, o: Observer, path: []const u8, observation: Observation) void {
@@ -552,8 +594,9 @@ pub const FileCache = struct {
 
     /// A regular file's contents as NAR serialization takes them: the cached
     /// bytes when the file is at most `stream_min_bytes` (read and cached
-    /// here on a miss, exactly as `readFile` would), else an open file for
-    /// `streamContents` to copy out without holding it.
+    /// here on a miss, exactly as `readFile` would, under `.cache` while the
+    /// ingest budget lasts), else an open file for `streamContents` to copy
+    /// out without holding it.
     pub const Contents = union(enum) {
         bytes: []const u8,
         stream: Stream,
@@ -570,8 +613,8 @@ pub const FileCache = struct {
         }
     };
 
-    pub fn openContents(self: *FileCache, path: []const u8) !Contents {
-        const result = self.openContentsImpl(path);
+    pub fn openContents(self: *FileCache, path: []const u8, policy: ContentsPolicy) !Contents {
+        const result = self.openContentsImpl(path, policy);
         // A streamed file is noted once `streamContents` has seen its bytes.
         if (result) |contents| switch (contents) {
             .bytes => |bytes| self.note(path, .{ .contents = bytes }),
@@ -580,7 +623,7 @@ pub const FileCache = struct {
         return result;
     }
 
-    fn openContentsImpl(self: *FileCache, path: []const u8) !Contents {
+    fn openContentsImpl(self: *FileCache, path: []const u8, policy: ContentsPolicy) !Contents {
         const entry = try self.entryFor(path);
         entry.mu.lock();
         defer entry.mu.unlock();
@@ -601,7 +644,7 @@ pub const FileCache = struct {
             entry.is_dir_following = true;
             return error.IsDir;
         }
-        if (stat.kind == .file and stat.size > stream_min_bytes) {
+        if (stat.kind == .file and (stat.size > stream_min_bytes or !self.chargeIngestCache(policy, stat.size))) {
             keep_open = true;
             return .{ .stream = .{ .file = file, .size = stat.size } };
         }
@@ -616,6 +659,18 @@ pub const FileCache = struct {
         entry.contents = handle;
         // See readFile: `kind` stays lstat-only.
         return .{ .bytes = handle.bytes() };
+    }
+
+    /// Reserve `size` bytes of the ingest cache budget for a file about to be
+    /// cached; false (reserving nothing) when the policy or budget forbids it.
+    fn chargeIngestCache(self: *FileCache, policy: ContentsPolicy, size: u64) bool {
+        if (policy == .transient) return false;
+        const len = std.math.cast(usize, size) orelse return false;
+        var spent = self.ingest_cached.load(.monotonic);
+        while (true) {
+            if (len > self.ingest_cache_budget -| spent) return false;
+            spent = self.ingest_cached.cmpxchgWeak(spent, spent + len, .monotonic, .monotonic) orelse return true;
+        }
     }
 
     /// The whole of an already open file: one positional read of its stat
@@ -637,18 +692,18 @@ pub const FileCache = struct {
         };
     }
 
+    /// The chunk size `streamContents` callers should provide.
+    pub const stream_chunk_bytes = 256 * 1024;
+
     /// Copy exactly `stream.size` bytes of `path` (opened by `openContents`)
-    /// to `writer`, then note them as `path`'s contents. A file that is
-    /// shorter or longer than its stat by the end fails with
-    /// `error.FileChangedWhileReading` rather than serializing a NAR whose
-    /// length prefix lies.
-    pub fn streamContents(self: *FileCache, path: []const u8, stream: Stream, writer: *std.Io.Writer) !void {
+    /// to `writer` through `chunk` (caller scratch, reused across files),
+    /// then note them as `path`'s contents. A file that is shorter or longer
+    /// than its stat by the end fails with `error.FileChangedWhileReading`
+    /// rather than serializing a NAR whose length prefix lies.
+    pub fn streamContents(self: *FileCache, path: []const u8, stream: Stream, writer: *std.Io.Writer, chunk: []u8) !void {
+        std.debug.assert(chunk.len > 0);
         const io = self.io orelse return error.FileIoUnavailable;
         var digest: ContentsDigest = .{};
-        // Heap, not stack: this can run on a fiber's small stack, and only
-        // files past `stream_min_bytes` come here.
-        const chunk = try self.allocator.alloc(u8, 256 * 1024);
-        defer self.allocator.free(chunk);
         var offset: u64 = 0;
         while (offset < stream.size) {
             const want: usize = @intCast(@min(chunk.len, stream.size - offset));
@@ -1231,17 +1286,56 @@ test "FileCache openContents caches a small file and streams a big one uncached"
     defer files.deinit();
     files.setIo(testing.io);
 
-    const small_contents = try files.openContents(small);
+    const small_contents = try files.openContents(small, .cache);
     try testing.expectEqualStrings("small", small_contents.bytes);
     // The same cached allocation `readFile` serves.
     try testing.expectEqual(small_contents.bytes.ptr, (try files.readFile(small)).ptr);
 
-    const big_contents = try files.openContents(big);
+    const big_contents = try files.openContents(big, .cache);
     const stream = big_contents.stream;
     defer stream.close(testing.io);
     try testing.expectEqual(@as(u64, FileCache.stream_min_bytes + 1), stream.size);
     var sink: std.Io.Writer.Discarding = .init(&.{});
-    try files.streamContents(big, stream, &sink.writer);
+    var chunk: [4096]u8 = undefined;
+    try files.streamContents(big, stream, &sink.writer, &chunk);
     try testing.expectEqual(@as(u64, FileCache.stream_min_bytes + 1), sink.fullCount());
     try testing.expect((try files.entryFor(big)).contents == null);
 }
+
+test "FileCache openContents caches within the ingest budget and never when transient" {
+    const testing = std.testing;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.writeFile(testing.io, .{ .sub_path = "a", .data = "aaaa" });
+    try tmp.dir.writeFile(testing.io, .{ .sub_path = "b", .data = "bbbb" });
+    try tmp.dir.writeFile(testing.io, .{ .sub_path = "c", .data = "cccc" });
+    const root = try tmp.dir.realPathFileAlloc(testing.io, ".", testing.allocator);
+    defer testing.allocator.free(root);
+    var paths: [3][]u8 = undefined;
+    for (&paths, [_][]const u8{ "a", "b", "c" }) |*path, name| path.* = try std.fs.path.join(testing.allocator, &.{ root, name });
+    defer for (paths) |path| testing.allocator.free(path);
+
+    var files = FileCache.init(testing.allocator);
+    defer files.deinit();
+    files.setIo(testing.io);
+    files.ingest_cache_budget = 6;
+
+    // Within the budget: read whole and cached.
+    try testing.expectEqualStrings("aaaa", (try files.openContents(paths[0], .cache)).bytes);
+    // Past it: streamed, not cached.
+    var chunk: [3]u8 = undefined;
+    for ([_]ContentsPolicyCase{ .{ .path = paths[1], .policy = .cache }, .{ .path = paths[2], .policy = .transient } }) |case| {
+        const stream = (try files.openContents(case.path, case.policy)).stream;
+        defer stream.close(testing.io);
+        var sink: std.Io.Writer.Allocating = .init(testing.allocator);
+        defer sink.deinit();
+        try files.streamContents(case.path, stream, &sink.writer, &chunk);
+        try testing.expectEqual(@as(usize, 4), sink.written().len);
+        try testing.expect((try files.entryFor(case.path)).contents == null);
+    }
+    // Already cached: served from the cache whatever the policy.
+    try testing.expectEqualStrings("aaaa", (try files.openContents(paths[0], .transient)).bytes);
+    try testing.expectEqual(@as(usize, 4), files.ingest_cached.load(.monotonic));
+}
+
+const ContentsPolicyCase = struct { path: []const u8, policy: FileCache.ContentsPolicy };

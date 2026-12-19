@@ -1092,7 +1092,6 @@ pub const Engine = struct {
             const result = try self.fetchTarball(entry.path);
             self.allocator.free(entry.path);
             entry.path = result.path;
-            if (result.nar_payload) |payload| self.allocator.free(payload.bytes);
         }
     }
 

@@ -621,7 +621,7 @@ test "fake derivation daemon supports the concrete DaemonStore protocol subset" 
     try std.testing.expect(!(try daemon.isValidPath("/nix/store/missing")));
     const text_path = try daemon.addTextToStore(std.testing.allocator, "example", "text payload", &.{});
     defer std.testing.allocator.free(text_path);
-    const nar_path = try daemon.addPath(std.testing.allocator, "nar-example", "nix-archive-1", &.{});
+    const nar_path = try daemon.addPath(std.testing.allocator, "nar-example", .{ .bytes = "nix-archive-1" }, &.{});
     defer std.testing.allocator.free(nar_path);
     const flat_path = try daemon.addFlatFile(std.testing.allocator, "flat-example", "flat payload", &.{});
     defer std.testing.allocator.free(flat_path);
@@ -637,4 +637,45 @@ test "fake derivation daemon supports the concrete DaemonStore protocol subset" 
     const materialized = try std.Io.Dir.cwd().readFileAlloc(std.testing.io, output_file, std.testing.allocator, .limited(1024));
     defer std.testing.allocator.free(materialized);
     try std.testing.expectEqualStrings("built payload", materialized);
+}
+
+test "fake daemon receives a streamed NAR as the same framed payload" {
+    var fake = try FakeDaemon.start(std.testing.allocator, std.testing.io);
+    defer fake.deinit();
+    const daemon = try runtime_store.DaemonStore.connect(std.testing.allocator, std.testing.io, fake.socketPath());
+    defer daemon.deinit();
+
+    // Mixed write sizes: small ones gather into frames, one bigger than a
+    // frame goes out on its own, and the tail stays buffered to the end.
+    const big = try std.testing.allocator.alloc(u8, 200 * 1024);
+    defer std.testing.allocator.free(big);
+    for (big, 0..) |*byte, i| byte.* = @truncate(i *% 31);
+    const Producer = struct {
+        big: []const u8,
+        fail: bool,
+
+        fn write(context: *const anyopaque, writer: *std.Io.Writer) anyerror!void {
+            const self: *const @This() = @ptrCast(@alignCast(context));
+            try writer.writeAll("head");
+            try writer.splatByteAll('x', 70 * 1024);
+            try writer.writeAll(self.big);
+            try writer.writeAll("tail");
+            if (self.fail) return error.SourceChangedWhileAdding;
+        }
+    };
+    var expected: std.Io.Writer.Allocating = .init(std.testing.allocator);
+    defer expected.deinit();
+    const ok: Producer = .{ .big = big, .fail = false };
+    try Producer.write(&ok, &expected.writer);
+
+    const path = try daemon.addPath(std.testing.allocator, "streamed", .{ .stream = .{ .context = &ok, .write = Producer.write } }, &.{});
+    defer std.testing.allocator.free(path);
+    try std.testing.expectEqual(@as(usize, 1), fake.count(.nar));
+    try std.testing.expect(fake.nthPayloadEquals(.nar, 0, expected.written()));
+
+    // A producer that fails abandons the add and the connection with it.
+    const bad: Producer = .{ .big = big, .fail = true };
+    try std.testing.expectError(error.SourceChangedWhileAdding, daemon.addPath(std.testing.allocator, "streamed", .{ .stream = .{ .context = &bad, .write = Producer.write } }, &.{}));
+    try std.testing.expect(!daemon.usable());
+    try std.testing.expectEqual(@as(usize, 1), fake.count(.nar));
 }
