@@ -215,7 +215,8 @@ fn skipToCandidate(compiled: *const nfa.CompiledNfa, text: []const u8, pos: usiz
 }
 
 /// Build the immutable bounded `FullDfa`, returning `null` if the state or table
-/// budget is exceeded (callers then fall back cleanly to the linear-time Pike VM).
+/// budget is exceeded (callers then fall back to the leftmost-start NFA search and
+/// the backtracking executor).
 pub fn buildFull(
     out_alloc: std.mem.Allocator,
     scratch: std.mem.Allocator,

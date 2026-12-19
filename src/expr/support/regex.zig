@@ -3,13 +3,17 @@
 //! Architecture:
 //! 1. `regex/parser.zig`: POSIX ERE parser preserving Nix bracket/interval/error semantics.
 //! 2. `regex/nfa.zig`: Flat immutable Thompson/Pike NFA instruction array (`[]const Inst`)
-//!    with AST depth annotations, byte equivalence classes, literal prefix, and empty-match flags.
+//!    with byte equivalence classes, literal prefix, and empty-match flags.
 //! 3. `regex/dfa.zig`: Immutable bounded DFAs (`FullDfa` and unanchored `SearchDfa`, capped at
 //!    256 states / 16 Ki entries) built once at `Pattern.compile` time for zero-allocation O(n)
-//!    matching and fast rejection.
-//! 4. `regex/pike_vm.zig`: Linear-time POSIX leftmost-longest Pike VM (Okui-Suzuki AST-depth
-//!    precedence tracking) for exact submatch capture extraction and DFA-budget fallback, plus
-//!    a linear-time unanchored Leftmost-Start NFA.
+//!    matching and fast rejection, plus a `OnePassDfa` that extracts captures of unambiguous
+//!    patterns in the same pass.
+//! 4. `regex/backtrack.zig`: libstdc++'s depth-first executor replayed over libstdc++'s NFA
+//!    shape, memoized to stay polynomial. Nix's capture groups and `builtins.split`'s match
+//!    ends are whatever that executor reports, which is not POSIX's leftmost-longest
+//!    submatch rule; the automata above decide whether and where a match begins.
+//! 5. `regex/pike_vm.zig`: a linear-time unanchored leftmost-start NFA search for patterns
+//!    over the DFA budget.
 //!
 //! All compiled structures inside `Pattern` are strictly immutable after `Pattern.compile`,
 //! allowing lock-free concurrent sharing across evaluator worker threads via `PatternCache`.
@@ -22,6 +26,7 @@ const parser = @import("regex/parser.zig");
 const nfa = @import("regex/nfa.zig");
 const dfa = @import("regex/dfa.zig");
 const pike_vm = @import("regex/pike_vm.zig");
+const backtrack = @import("regex/backtrack.zig");
 
 pub const Match = struct {
     start: usize,
@@ -39,6 +44,11 @@ pub const Pattern = struct {
     full_dfa: ?dfa.FullDfa,
     search_dfa: ?dfa.SearchDfa,
     onepass_dfa: ?dfa.OnePassDfa,
+    /// libstdc++'s NFA, replayed for captures and `find`'s match ends.
+    program: backtrack.Program,
+    /// Whether libstdc++'s search always ends where the longest match does,
+    /// so a capture-free `find` can take its end from the DFA.
+    search_ends_longest: bool,
     capture_count: usize,
 
     pub fn compile(allocator: std.mem.Allocator, source: []const u8) !Pattern {
@@ -56,6 +66,7 @@ pub const Pattern = struct {
         const full_dfa = try dfa.buildFull(pattern_arena.allocator(), scratch, &compiled);
         const search_dfa = try dfa.buildSearch(pattern_arena.allocator(), scratch, &compiled);
         const onepass_dfa = try dfa.buildOnePass(pattern_arena.allocator(), scratch, &compiled);
+        const program = try backtrack.compile(pattern_arena.allocator(), scratch, parsed.root, parsed.capture_count);
 
         return .{
             .arena = pattern_arena,
@@ -63,6 +74,8 @@ pub const Pattern = struct {
             .full_dfa = full_dfa,
             .search_dfa = search_dfa,
             .onepass_dfa = onepass_dfa,
+            .program = program,
+            .search_ends_longest = parsed.capture_count == 0 and searchEndsLongest(parsed.root),
             .capture_count = parsed.capture_count,
         };
     }
@@ -93,36 +106,60 @@ pub const Pattern = struct {
                     .captures = &.{},
                 };
             }
-            return try self.extractCapturesMatch(allocator, text, 0, text.len);
+            return try self.extractCapturesMatch(allocator, text);
         }
 
-        // Pattern exceeded DFA state budget: run linear-time POSIX Pike VM directly.
-        if (self.capture_count == 0) {
-            var empty_slots: [0]usize = .{};
-            if (!try pike_vm.matchSpanCaptures(allocator, &self.compiled, text, 0, text.len, &empty_slots)) {
-                return null;
-            }
-            return .{
-                .start = 0,
-                .end = text.len,
-                .captures = &.{},
-            };
-        }
-        return try self.extractCapturesMatch(allocator, text, 0, text.len);
+        // Over the DFA state budget: the executor decides alone.
+        return try self.extractCapturesMatch(allocator, text);
     }
 
+    /// `regex_search` from `start`: the leftmost position where some match
+    /// begins, and there the match libstdc++'s executor reports (which need
+    /// not be the longest; see `regex/backtrack.zig`).
     pub fn find(self: *const Pattern, allocator: std.mem.Allocator, text: []const u8, start: usize) !?Match {
         if (start > text.len) return null;
 
-        const span = (try self.findSpan(allocator, text, start)) orelse return null;
-        if (self.capture_count == 0) {
-            return .{
-                .start = span.start,
-                .end = span.end,
-                .captures = &.{},
-            };
+        var from = start;
+        while (from <= text.len) {
+            const span = (try self.findSpan(allocator, text, from)) orelse return null;
+            if (self.search_ends_longest) {
+                return .{ .start = span.start, .end = span.end, .captures = &.{} };
+            }
+            if (try self.searchAt(allocator, text, span.start, false)) |m| return m;
+            // libstdc++ found nothing where a match begins; never expected,
+            // but keep scanning as `_M_search` would.
+            from = span.start + 1;
         }
-        return try self.extractCapturesMatch(allocator, text, span.start, span.end);
+        return null;
+    }
+
+    /// `regex_search` with `match_continuous | match_not_null`: a non-empty
+    /// match beginning exactly at `start`. `regex_iterator` (and so
+    /// `builtins.split`) tries this after an empty match before stepping on.
+    pub fn findNonEmptyAt(self: *const Pattern, allocator: std.mem.Allocator, text: []const u8, start: usize) !?Match {
+        if (start >= text.len) return null;
+        if (self.full_dfa) |*fd| {
+            const longest = fd.longestMatchAt(&self.compiled, text, start) orelse return null;
+            if (longest == start) return null;
+            if (self.search_ends_longest) return .{ .start = start, .end = longest, .captures = &.{} };
+        }
+        return self.searchAt(allocator, text, start, true);
+    }
+
+    fn searchAt(self: *const Pattern, allocator: std.mem.Allocator, text: []const u8, start: usize, not_null: bool) !?Match {
+        const slot_count = self.capture_count * 2;
+        var stack_slots: [32]usize = undefined;
+        const slots = if (slot_count <= stack_slots.len)
+            stack_slots[0..slot_count]
+        else
+            try allocator.alloc(usize, slot_count);
+        defer if (slot_count > stack_slots.len) allocator.free(slots);
+
+        const end = (try backtrack.run(&self.program, allocator, text, start, .{
+            .mode = .prefix,
+            .not_null = not_null,
+        }, slots)) orelse return null;
+        return try self.materializeMatch(allocator, text, start, end, slots);
     }
 
     fn findSpan(self: *const Pattern, allocator: std.mem.Allocator, text: []const u8, start: usize) !?pike_vm.Span {
@@ -176,13 +213,8 @@ pub const Pattern = struct {
         return pike_vm.findSpan(allocator, &self.compiled, text, start);
     }
 
-    fn extractCapturesMatch(
-        self: *const Pattern,
-        allocator: std.mem.Allocator,
-        text: []const u8,
-        start: usize,
-        end: usize,
-    ) !?Match {
+    /// `regex_match`'s captures, from libstdc++'s executor.
+    fn extractCapturesMatch(self: *const Pattern, allocator: std.mem.Allocator, text: []const u8) !?Match {
         const slot_count = self.capture_count * 2;
         var stack_slots: [32]usize = undefined;
         const slots = if (slot_count <= stack_slots.len)
@@ -191,13 +223,8 @@ pub const Pattern = struct {
             try allocator.alloc(usize, slot_count);
         defer if (slot_count > stack_slots.len) allocator.free(slots);
 
-        const matched = if (self.onepass_dfa) |*op|
-            op.matchSpan(&self.compiled, text, start, end, slots)
-        else
-            try pike_vm.matchSpanCaptures(allocator, &self.compiled, text, start, end, slots);
-        if (!matched) return null;
-
-        return try self.materializeMatch(allocator, text, start, end, slots);
+        _ = (try backtrack.run(&self.program, allocator, text, 0, .{ .mode = .exact }, slots)) orelse return null;
+        return try self.materializeMatch(allocator, text, 0, text.len, slots);
     }
 
     fn materializeMatch(
@@ -213,8 +240,8 @@ pub const Pattern = struct {
         for (0..self.capture_count) |g| {
             const s = slots[g * 2];
             const e = slots[g * 2 + 1];
-            std.debug.assert((s == pike_vm.no_offset) == (e == pike_vm.no_offset));
-            out_captures[g] = if (s != pike_vm.no_offset) text[s..e] else null;
+            std.debug.assert((s == backtrack.no_offset) == (e == backtrack.no_offset));
+            out_captures[g] = if (s != backtrack.no_offset) text[s..e] else null;
         }
         return .{
             .start = start,
@@ -223,6 +250,35 @@ pub const Pattern = struct {
         };
     }
 };
+
+/// Whether libstdc++'s search, which stops trying shorter loop exits once
+/// any path has accepted, always ends where the longest match from the same
+/// start does. True for alternatives of fixed atoms ending in at most one
+/// quantified single-byte atom: such a loop runs as far as it can and then
+/// accepts (or, before a `$`, can end in one place only), and every
+/// alternative is explored in full. (Capture-free patterns have no
+/// parentheses, so the AST is no deeper than this.)
+fn searchEndsLongest(root: *parser.Node) bool {
+    const branches: []const *parser.Node = if (root.tag == .alternate) root.children else &.{root};
+    for (branches) |branch| {
+        const terms: []const *parser.Node = if (branch.tag == .sequence) branch.children else &.{branch};
+        for (terms, 0..) |term, i| {
+            switch (term.tag) {
+                .empty, .literal, .dot, .char_class, .anchor_start, .anchor_end => {},
+                .repeat => {
+                    // Only `$` may follow the loop.
+                    for (terms[i + 1 ..]) |rest| if (rest.tag != .anchor_end) return false;
+                    switch (term.child.?.tag) {
+                        .literal, .dot, .char_class => {},
+                        else => return false,
+                    }
+                },
+                else => return false,
+            }
+        }
+    }
+    return true;
+}
 
 /// Compiled-pattern cache for `builtins.match` and `builtins.split`.
 /// Keyed by the pattern text's InternId (the intern table dedupes by content).
@@ -270,6 +326,7 @@ test {
     _ = nfa;
     _ = dfa;
     _ = pike_vm;
+    _ = backtrack;
 }
 
 fn expectMatchCaptures(pattern_src: []const u8, text: []const u8, expected: []const ?[]const u8) !void {
@@ -404,7 +461,11 @@ test "regex char class treats backslash as literal (POSIX ERE)" {
     try expectMatchCaptures(unit_pat, "sshd.service", &.{"service"});
 }
 
-test "POSIX leftmost-longest alternation and submatch disambiguation" {
+// Nix's overall match is leftmost-longest, but its captures come from the
+// first path libstdc++'s depth-first executor finds to that end: left
+// alternatives first, greedy loops trying one more iteration first. Each
+// expectation here was checked against Lix 2.95 and Nix 3.24.
+test "regex captures follow libstdc++'s first path, not POSIX's longest submatches" {
     // Whole-match longest on alternation (`find` and `matchFull`).
     var alt1 = try Pattern.compile(std.testing.allocator, "(a|ab)");
     defer alt1.deinit();
@@ -421,12 +482,13 @@ test "POSIX leftmost-longest alternation and submatch disambiguation" {
     try std.testing.expectEqual(@as(usize, 2), f2.end);
     try std.testing.expectEqualStrings("ab", f2.captures[0].?);
 
-    // Classic POSIX ERE subpattern leftmost-longest (differs from PCRE leftmost-first!):
-    // Group 1 must maximize its length ("ab" > "a") regardless of branch order.
-    try expectMatchCaptures("(a|ab)(bc|c)", "abc", &.{ "ab", "c" });
+    // The left alternative wins whenever some path through it reaches the end;
+    // POSIX would maximize group 1 ("ab") instead.
+    try expectMatchCaptures("(a|ab)(bc|c)", "abc", &.{ "a", "bc" });
     try expectMatchCaptures("(ab|a)(c|bc)", "abc", &.{ "ab", "c" });
-    try expectMatchCaptures("(a|ab)(c|bc)", "abc", &.{ "ab", "c" });
+    try expectMatchCaptures("(a|ab)(c|bc)", "abc", &.{ "a", "bc" });
     try expectMatchCaptures("(ab|a)(bc|c)", "abc", &.{ "ab", "c" });
+    try expectMatchCaptures("(a|ab)(c|bcd)(d*)", "abcd", &.{ "a", "bcd", "" });
 
     // Non-capturing greedy subexpression to the left of a capturing group must still be maximized.
     try expectMatchCaptures(".*([0-9]+)", "foo123", &.{"3"});
@@ -438,10 +500,10 @@ test "POSIX leftmost-longest alternation and submatch disambiguation" {
     try expectMatchCaptures("((a)(bc)|(ab)(c))", "abc", &.{ "abc", "a", "bc", null, null });
     try expectMatchCaptures("(a|ab)(b|bc)d|a(bb|bbc)d", "abbcd", &.{ "ab", "bc", null });
 
-    // Iteration-by-iteration leftmost-longest inside repetitions.
+    // Each iteration takes the first alternative that still lets the match finish.
     try expectMatchCaptures("(a|aa)*", "aaa", &.{"a"});
-    try expectMatchCaptures("(a|aa|aaa)*", "aaaaa", &.{"aa"});
-    try expectMatchCaptures("(a?|ab)b?", "ab", &.{"ab"});
+    try expectMatchCaptures("(a|aa|aaa)*", "aaaaa", &.{"a"});
+    try expectMatchCaptures("(a?|ab)b?", "ab", &.{"a"});
 }
 
 test "captures on repeated optional nested and empty-matching groups" {
@@ -455,24 +517,86 @@ test "captures on repeated optional nested and empty-matching groups" {
     try expectMatchCaptures("((a)(b))", "ab", &.{ "ab", "a", "b" });
     try expectMatchCaptures("(a){0}", "", &.{null});
 
-    // Empty-matching quantifiers: no infinite loop, no quadratic blowup, POSIX empty rules.
+    // Empty-matching loops: a greedy loop may enter its body twice at one
+    // position (`_M_rep_once_more`), so after consuming everything it runs
+    // empty iterations and the group's last value is "".
     try expectMatchCaptures("(a*)*", "", &.{""});
-    try expectMatchCaptures("(a*)*", "aa", &.{"aa"});
+    try expectMatchCaptures("(a*)*", "aa", &.{""});
     try expectMatchCaptures("((a*)*)*", "", &.{ "", "" });
-    try expectMatchCaptures("((a*)*)*", "aaa", &.{ "aaa", "aaa" });
+    try expectMatchCaptures("((a*)*)*", "aaa", &.{ "", "" });
     try expectMatchCaptures("(a?)*", "", &.{""});
-    try expectMatchCaptures("(a?)*", "aa", &.{"a"});
+    try expectMatchCaptures("(a?)*", "aa", &.{""});
     try expectMatchCaptures("(a?)+", "", &.{""});
     try expectMatchCaptures("(|a)*", "", &.{""});
-    try expectMatchCaptures("(|a)*", "a", &.{"a"});
+    try expectMatchCaptures("(|a)*", "a", &.{""});
     try expectMatchCaptures("(|a)*a", "a", &.{""});
-    try expectMatchCaptures("(|a)*a?", "a", &.{"a"});
-    try expectMatchCaptures("(a|)*", "aa", &.{"a"});
+    try expectMatchCaptures("(|a)*a?", "a", &.{""});
+    try expectMatchCaptures("(a|)*", "aa", &.{""});
     try expectMatchCaptures("(a?){2,3}", "a", &.{""});
-    try expectMatchCaptures("(a?){0,3}", "a", &.{"a"});
+    try expectMatchCaptures("(a?){0,3}", "a", &.{""});
     try expectMatchCaptures("(a?){0,3}", "", &.{""});
-    try expectMatchCaptures("(a|ab|abc)(d|cd|bcd)", "abcd", &.{ "abc", "d" });
-    try expectMatchCaptures("([0-9]+|[0-9]+\\.[0-9]+)(.*)", "12.34foo", &.{ "12.34", "foo" });
+    try expectMatchCaptures("(a|ab|abc)(d|cd|bcd)", "abcd", &.{ "a", "bcd" });
+    try expectMatchCaptures("([0-9]+|[0-9]+\\.[0-9]+)(.*)", "12.34foo", &.{ "12", ".34foo" });
+}
+
+fn expectFind(pattern_src: []const u8, text: []const u8, start: usize, non_empty_at: bool, expected: ?struct { usize, usize, []const ?[]const u8 }) !void {
+    var pat = try Pattern.compile(std.testing.allocator, pattern_src);
+    defer pat.deinit();
+    const found = if (non_empty_at)
+        try pat.findNonEmptyAt(std.testing.allocator, text, start)
+    else
+        try pat.find(std.testing.allocator, text, start);
+    const exp = expected orelse return std.testing.expect(found == null);
+    const m = found orelse return error.TestUnexpectedNull;
+    defer m.deinit(std.testing.allocator);
+    try std.testing.expectEqual(exp[0], m.start);
+    try std.testing.expectEqual(exp[1], m.end);
+    try std.testing.expectEqual(exp[2].len, m.captures.len);
+    for (exp[2], m.captures) |e, act| {
+        if (e) |want| try std.testing.expectEqualStrings(want, act.?) else try std.testing.expect(act == null);
+    }
+}
+
+// `regex_search` keeps the first path that ends furthest among those it
+// tries, and it stops trying greedy loop exits once a path has accepted, so
+// `find` can end short of the longest match.
+test "find ends where libstdc++'s search does" {
+    try expectFind("(a*)(ab)*", "aabab", 0, false, .{ 0, 2, &.{ "aa", null } });
+    try expectFind("(a*)(ab)*", "aabab", 3, false, .{ 3, 4, &.{ "a", null } });
+    try expectFind("a*(ab)*b", "aababb", 0, false, .{ 0, 3, &.{null} });
+    // Untried right alternatives are still explored, and may run longer.
+    try expectFind("(a|ab)(c|bcd)(d*)", "xabcd", 0, false, .{ 1, 5, &.{ "a", "bcd", "" } });
+    try expectFind("(a*)|b", "aab", 0, false, .{ 0, 2, &.{"aa"} });
+    // Capture-free patterns whose loop is last take the DFA's longest end.
+    try expectFind("[a-z]+", "12abc3", 0, false, .{ 2, 5, &.{} });
+    try expectFind("x|y*", "yyy", 0, false, .{ 0, 3, &.{} });
+    try expectFind(".{2,3}+", "bcaabbcccc", 0, false, .{ 0, 9, &.{} });
+
+    // `match_not_null | match_continuous`, which `split` tries after an empty match.
+    try expectFind("([ab]+^|aa|){1,}", "aaaaa", 0, true, .{ 0, 4, &.{""} });
+    try expectFind("([ab]+^|aa|){1,}", "aaaaa", 4, true, null);
+    try expectFind("(a*)", "baa", 0, true, null);
+    try expectFind("(a*)", "baa", 1, true, .{ 1, 3, &.{"aa"} });
+    try expectFind("a*", "aab", 3, true, null);
+}
+
+test "search ends at the longest match only for trailing single-byte loops" {
+    const cases = [_]struct { []const u8, bool }{
+        .{ "[^[:alnum:]+._?=-]+", true },
+        .{ "\\.", true },
+        .{ ", *", true },
+        .{ "a|b+|c{2,4}", true },
+        .{ "^x[0-9]*$", true },
+        .{ "a*$b", false },
+        .{ "a*b", false },
+        .{ "(a)", false },
+        .{ "a**", false },
+    };
+    for (cases) |c| {
+        var pat = try Pattern.compile(std.testing.allocator, c[0]);
+        defer pat.deinit();
+        try std.testing.expectEqual(c[1], pat.search_ends_longest);
+    }
 }
 
 test "multiline dot anchors bracket quirks and invalid regex errors" {
@@ -623,27 +747,27 @@ test "regex state limit follows libstdc++'s NFA size" {
     try std.testing.expectError(error.InvalidRegex, Pattern.compile(std.testing.allocator, ")a{99999}"));
 }
 
-test "Pike VM spills cleanly to heap for large capture counts active threads and nesting" {
-    // > 16 capture groups (spills work_slots, best_slots, and active slot buffers).
+test "captures with many groups, wide alternations and long counted repeats" {
+    // More than 16 groups (past the stack slot buffer and the one-pass DFA).
     try expectMatchCaptures(
         "(a)(b)(c)(d)(e)(f)(g)(h)(i)(j)(k)(l)(m)(n)(o)(p)(q)(r)(s)(t)",
         "abcdefghijklmnopqrst",
         &.{ "a", "b", "c", "d", "e", "f", "g", "h", "i", "j", "k", "l", "m", "n", "o", "p", "q", "r", "s", "t" },
     );
 
-    // > 16 simultaneously active threads (spills active_cap and precedence matrices via growActive).
+    // A wide alternation.
     try expectMatchCaptures(
         "(a0|a1|a2|a3|a4|a5|a6|a7|a8|a9|aa|ab|ac|ad|ae|af|ag|ah|ai|aj)(x)",
         "ahx",
         &.{ "ah", "x" },
     );
 
-    // > 128 byte states and > 64 epsilon splits (spills next_slot_map, vis, dfs_frames, undo).
+    // Long counted repeats: one optional copy (and repeat node) per count.
     try expectMatchCaptures("([a-z]{0,160})(x)", "abcdefghijx", &.{ "abcdefghij", "x" });
     try expectMatchCaptures("a{0,80}(b)", "aaaab", &.{"b"});
 }
 
-test "OnePassDfa matches FastVm and PosixPikeVm identically on capturing patterns" {
+test "OnePassDfa agrees with the libstdc++ executor on capturing patterns" {
     const cases = [_]struct { pat: []const u8, text: []const u8, expected: []const ?[]const u8 }{
         .{ .pat = "/nix/store/([0-9a-df-np-sv-z]{32})-(.*)", .text = "/nix/store/4g4g9i669dl63abpww0djbl2jxl6bwiz-hello-1.0", .expected = &.{ "4g4g9i669dl63abpww0djbl2jxl6bwiz", "hello-1.0" } },
         .{ .pat = "/nix/store/([0-9a-df-np-sv-z]{32})-(.*)", .text = "/nix/store/4g4g9i669dl63abpww0djbl2jxl6bwiz-", .expected = &.{ "4g4g9i669dl63abpww0djbl2jxl6bwiz", "" } },
@@ -672,22 +796,15 @@ test "OnePassDfa matches FastVm and PosixPikeVm identically on capturing pattern
         defer m.deinit(std.testing.allocator);
         try std.testing.expectEqual(c.expected.len, m.captures.len);
 
-        // Cross-check directly against pike_vm.matchSpanCaptures on the same compiled NFA.
+        // Cross-check against the executor that decides captures elsewhere.
         const vm_slots = try std.testing.allocator.alloc(usize, pat.capture_count * 2);
         defer std.testing.allocator.free(vm_slots);
-        try std.testing.expect(try pike_vm.matchSpanCaptures(
-            std.testing.allocator,
-            &pat.compiled,
-            c.text,
-            0,
-            c.text.len,
-            vm_slots,
-        ));
+        try std.testing.expect(try backtrack.run(&pat.program, std.testing.allocator, c.text, 0, .{ .mode = .exact }, vm_slots) != null);
 
         for (c.expected, m.captures, 0..) |exp, act, g| {
             const vm_s = vm_slots[g * 2];
             const vm_e = vm_slots[g * 2 + 1];
-            const vm_cap: ?[]const u8 = if (vm_s != pike_vm.no_offset) c.text[vm_s..vm_e] else null;
+            const vm_cap: ?[]const u8 = if (vm_s != backtrack.no_offset) c.text[vm_s..vm_e] else null;
             if (exp) |e| {
                 try std.testing.expectEqualStrings(e, act.?);
                 try std.testing.expectEqualStrings(e, vm_cap.?);
@@ -815,7 +932,7 @@ test "zero-capture DFA matchFull and find perform zero heap allocations" {
     try std.testing.expect((try cap_pat.matchFull(fail_alloc, "/etc/passwd")) == null);
 }
 
-test "patterns exceeding DFA state budget fall back cleanly to linear-time Pike VM" {
+test "patterns exceeding the DFA state budget still match and capture" {
     // `(a|b)*a(a|b){9}` requires 2^10 = 1024 DFA states (> 256 cap).
     var pat = try Pattern.compile(std.testing.allocator, "((a|b)*)a((a|b){9})");
     defer pat.deinit();
@@ -891,8 +1008,8 @@ test "concurrency: shared PatternCache supports parallel matchFull and find acro
                     4 => {
                         const m = (try pat.matchFull(alloc, "abc")).?;
                         defer m.deinit(alloc);
-                        try std.testing.expectEqualStrings("ab", m.captures[0].?);
-                        try std.testing.expectEqualStrings("c", m.captures[1].?);
+                        try std.testing.expectEqualStrings("a", m.captures[0].?);
+                        try std.testing.expectEqualStrings("bc", m.captures[1].?);
                     },
                     5 => {
                         const m = (try pat.matchFull(alloc, "bbabbbbbbbbb")).?;

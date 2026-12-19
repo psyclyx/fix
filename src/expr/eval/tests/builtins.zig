@@ -537,6 +537,43 @@ test "evaluate regex builtins" {
     try std.testing.expectEqualStrings("[ \"abc\" [ ] \"def\" ]", split);
 }
 
+// Nix takes captures, and `split`'s match ends, from libstdc++'s depth-first
+// executor rather than POSIX's submatch rules. Expectations checked against
+// Lix 2.95 and Nix 3.24.
+test "regex captures and split ends follow libstdc++'s executor" {
+    const cases = [_]struct { expr: []const u8, expected: []const u8 }{
+        .{ .expr = "builtins.match \"(a|ab)(c|bcd)(d*)\" \"abcd\"", .expected = "[ \"a\" \"bcd\" \"\" ]" },
+        .{ .expr = "builtins.match \"(a*)*\" \"aa\"", .expected = "[ \"\" ]" },
+        .{ .expr = "builtins.match \"(a|)*\" \"aa\"", .expected = "[ \"\" ]" },
+        .{ .expr = "builtins.match \"(a?){0,3}\" \"a\"", .expected = "[ \"\" ]" },
+        .{ .expr = "builtins.match \"([0-9]+|[0-9]+\\\\.[0-9]+)(.*)\" \"12.34foo\"", .expected = "[ \"12\" \".34foo\" ]" },
+        // Non-participating groups are null.
+        .{ .expr = "builtins.match \"(a)|(b)\" \"b\"", .expected = "[ null \"b\" ]" },
+        // Search stops at the first accepting path's loop exits: not the longest match.
+        .{
+            .expr = "builtins.split \"(a*)(ab)*\" \"aabab\"",
+            .expected = "[ \"\" [ \"aa\" null ] \"\" [ \"\" null ] \"b\" [ \"a\" null ] \"\" [ \"\" null ] \"b\" [ \"\" null ] \"\" ]",
+        },
+        .{ .expr = "builtins.split \"a*(ab)*b\" \"aababb\"", .expected = "[ \"\" [ null ] \"\" [ null ] \"\" [ null ] \"\" ]" },
+        .{ .expr = "builtins.split \".{2,3}+\" \"bcaabbcccc\"", .expected = "[ \"\" [ ] \"c\" ]" },
+        // After an empty match, `regex_iterator` retries the same position
+        // for a non-empty match before stepping on.
+        .{ .expr = "builtins.split \"([ab]+^|aa|){1,}\" \"aaaaa\"", .expected = "[ \"\" [ \"\" ] \"\" [ \"\" ] \"a\" [ \"\" ] \"\" ]" },
+        .{
+            .expr = "builtins.split \"(|c|){2,3}|[^a]\" \"bbaabc\"",
+            .expected = "[ \"\" [ null ] \"\" [ null ] \"\" [ \"\" ] \"a\" [ \"\" ] \"a\" [ null ] \"\" [ \"c\" ] \"\" [ \"\" ] \"\" ]",
+        },
+    };
+    for (cases) |c| {
+        const got = try renderForTest(c.expr);
+        defer std.testing.allocator.free(got);
+        std.testing.expectEqualStrings(c.expected, got) catch |err| {
+            std.debug.print("expression: {s}\n", .{c.expr});
+            return err;
+        };
+    }
+}
+
 // A zero-length match used to emit the character it stepped over as an element
 // of its own, so the result carried a string where the alternation demands a
 // capture list — one extra element per empty match.

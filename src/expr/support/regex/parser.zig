@@ -3,7 +3,7 @@
 //! Nix compiles these patterns with libstdc++'s `std::regex` and its POSIX
 //! `extended` grammar, so that implementation (GCC's `bits/regex_scanner.tcc`
 //! and `regex_compiler.tcc`), not POSIX, defines which patterns are accepted.
-//! This parser follows its grammar; matching stays POSIX leftmost-longest.
+//! This parser follows its grammar (and `backtrack.zig` its executor).
 //!
 //! - A backslash may only escape one of `.[\()*+?{|^$`; `\d`, `\n`, `\]`
 //!   and a trailing `\` are errors.

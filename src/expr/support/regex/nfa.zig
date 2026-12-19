@@ -1,7 +1,7 @@
 //! Thompson/Pike NFA instruction set, AST-to-NFA compiler, and static analyses.
 //!
 //! Compiles a parsed ERE AST into a flat, immutable instruction slice (`[]const Inst`)
-//! annotated with AST depths for exact POSIX leftmost-longest disambiguation, plus:
+//! for the DFAs and the leftmost-start search, plus:
 //! - Byte equivalence classes (`byte_classes: [256]u8`) to compress DFA alphabets
 //! - Precomputed empty-match flags for all 4 `(at_start, at_end)` anchor contexts
 //! - Leading literal prefix and first-byte acceleration metadata
@@ -64,6 +64,45 @@ pub const ByteSet = struct {
     }
 };
 
+/// The bytes a bracket expression matches (`parser.matchesClass` for every byte).
+pub fn classByteSet(class: parser.CharClass) ByteSet {
+    var set: ByteSet = .{};
+    for (class.items) |item| {
+        switch (item.tag) {
+            .char => set.set(item.char),
+            .range => {
+                // Ends compare as signed `char`s.
+                var c: i16 = @as(i8, @bitCast(item.range_start));
+                const last: i16 = @as(i8, @bitCast(item.range_end));
+                while (c <= last) : (c += 1) set.set(@bitCast(@as(i8, @intCast(c))));
+            },
+            .posix => for (0..256) |b| {
+                if (parser.matchesPosixClass(item.posix, @intCast(b))) set.set(@intCast(b));
+            },
+            .equiv => {
+                set.set(item.char);
+                set.set(std.ascii.toUpper(item.char));
+            },
+        }
+    }
+    if (class.negated) {
+        for (&set.words) |*w| w.* = ~w.*;
+    }
+    return set;
+}
+
+test classByteSet {
+    const cases = [_][]const u8{ "[a-z]", "[^a]", "[\xf0-a]", "[[:alpha:]0-9_]", "[^[:space:]]", "[[=a=]x]", "[]-a]" };
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    for (cases) |source| {
+        const parsed = try parser.parse(arena_state.allocator(), source);
+        const class = parsed.root.class;
+        const set = classByteSet(class);
+        for (0..256) |b| try std.testing.expectEqual(parser.matchesClass(class, @intCast(b)), set.contains(@intCast(b)));
+    }
+}
+
 pub const InstTag = enum(u8) {
     literal,
     dot,
@@ -82,8 +121,6 @@ pub const InstTag = enum(u8) {
 
 pub const Inst = struct {
     tag: InstTag,
-    /// AST depth (1 = Match / root exit, >= 2 = inside AST nodes).
-    depth: u16 = 0,
     /// Operand: byte for `.literal`, class index for `.char_class`,
     /// capture slot for `.save`, nullable-loop id for `.loop_*`,
     /// dense byte-state index for `.literal`/`.dot`/`.char_class` is in `byte_state_of`.
@@ -144,10 +181,10 @@ pub const CompiledNfa = struct {
     has_start_anchor: bool,
     /// True when no match (empty or non-empty) can start at `pos > 0`.
     must_start_at_zero: bool,
-    /// True when exact POSIX submatch disambiguation requires Okui-Suzuki
-    /// AST-depth precedence tracking (alternation with trailing context or
-    /// nullable repetitions); when false, the priority-ordered FastPikeVm is
-    /// provably equivalent and avoids precedence matrices completely.
+    /// True when an alternation has trailing context (or, with
+    /// `num_nullable_loops`, a loop can iterate empty): paths may compete,
+    /// so the `OnePassDfa` is not built and captures come from
+    /// `backtrack.zig`.
     needs_posix_disambig: bool,
 
     pub inline fn matchesEmpty(self: *const CompiledNfa, at_start: bool, at_end: bool) bool {
@@ -166,7 +203,7 @@ pub fn compile(
         .scratch = scratch,
     };
     try compiler.compileNode(root, 2);
-    try compiler.emit(.{ .tag = .match, .depth = 1 });
+    try compiler.emit(.{ .tag = .match });
 
     const insts = try out_alloc.dupe(Inst, compiler.insts.items);
     const char_classes = try out_alloc.dupe(ByteSet, compiler.char_classes.items);
@@ -257,11 +294,7 @@ const Compiler = struct {
     }
 
     fn internCharClass(self: *Compiler, class: parser.CharClass) !u16 {
-        var set: ByteSet = .{};
-        for (0..256) |b| {
-            const byte: u8 = @intCast(b);
-            if (parser.matchesClass(class, byte)) set.set(byte);
-        }
+        const set = classByteSet(class);
         for (self.char_classes.items, 0..) |existing, idx| {
             if (std.mem.eql(u64, &existing.words, &set.words)) return @intCast(idx);
         }
@@ -274,26 +307,26 @@ const Compiler = struct {
         if (depth >= max_ast_depth) return error.RegexTooLarge;
         switch (node.tag) {
             .empty => {},
-            .literal => try self.emit(.{ .tag = .literal, .depth = depth, .data = node.literal }),
-            .dot => try self.emit(.{ .tag = .dot, .depth = depth }),
+            .literal => try self.emit(.{ .tag = .literal, .data = node.literal }),
+            .dot => try self.emit(.{ .tag = .dot }),
             .char_class => {
                 const class_id = try self.internCharClass(node.class);
-                try self.emit(.{ .tag = .char_class, .depth = depth, .data = class_id });
+                try self.emit(.{ .tag = .char_class, .data = class_id });
             },
             .anchor_start => {
                 self.has_start_anchor = true;
-                try self.emit(.{ .tag = .anchor_start, .depth = depth });
+                try self.emit(.{ .tag = .anchor_start });
             },
-            .anchor_end => try self.emit(.{ .tag = .anchor_end, .depth = depth }),
+            .anchor_end => try self.emit(.{ .tag = .anchor_end }),
             .sequence => {
                 for (node.children) |child| try self.compileNode(child, depth + 1);
             },
             .group => {
                 const open_slot = std.math.cast(u16, node.group_index * 2) orelse return error.RegexTooLarge;
                 const close_slot = std.math.cast(u16, node.group_index * 2 + 1) orelse return error.RegexTooLarge;
-                try self.emit(.{ .tag = .save, .depth = depth, .data = open_slot });
+                try self.emit(.{ .tag = .save, .data = open_slot });
                 try self.compileNode(node.child.?, depth + 1);
-                try self.emit(.{ .tag = .save, .depth = depth, .data = close_slot });
+                try self.emit(.{ .tag = .save, .data = close_slot });
             },
             .alternate => try self.compileAlternate(node.children, depth),
             .repeat => try self.compileRepeat(node.child.?, node.repeat, depth),
@@ -308,13 +341,11 @@ const Compiler = struct {
         for (branches[0 .. branches.len - 1]) |branch| {
             const split_pc = try self.emitPlaceholder(.{
                 .tag = .split_alt,
-                .depth = depth,
             });
             const branch_start = try self.currentPc();
             try self.compileNode(branch, depth + 1);
             const jmp_pc = try self.emitPlaceholder(.{
                 .tag = .jmp,
-                .depth = depth,
             });
             try branch_end_jmps.append(self.scratch, jmp_pc);
             const next_pc = try self.currentPc();
@@ -323,15 +354,13 @@ const Compiler = struct {
         }
         try self.compileNode(branches[branches.len - 1], depth + 1);
 
-        // Single exit node at `depth - 1` so every branch signals exit from this
-        // alternation in the Okui-Suzuki min-depth tracker.
+        // Single exit node shared by every branch.
         const end_pc = try self.currentPc();
         for (branch_end_jmps.items) |jmp_pc| {
             self.insts.items[jmp_pc].out = end_pc;
         }
         try self.emit(.{
             .tag = .jmp,
-            .depth = depth - 1,
             .out = end_pc + 1,
         });
     }
@@ -360,14 +389,14 @@ const Compiler = struct {
         if (unbounded) {
             if (rep.min == 0) {
                 // `child*`
-                const split_pc = try self.emitPlaceholder(.{ .tag = .split_repeat, .depth = depth });
+                const split_pc = try self.emitPlaceholder(.{ .tag = .split_repeat });
                 const body_pc = try self.currentPc();
                 try self.compileNode(child, depth + 1);
-                try self.emit(.{ .tag = .jmp, .depth = depth, .out = split_pc });
+                try self.emit(.{ .tag = .jmp, .out = split_pc });
                 const exit_pc = try self.currentPc();
                 self.insts.items[split_pc].out = body_pc;
                 self.insts.items[split_pc].out1 = exit_pc;
-                try self.emit(.{ .tag = .jmp, .depth = depth - 1, .out = exit_pc + 1 });
+                try self.emit(.{ .tag = .jmp, .out = exit_pc + 1 });
             } else {
                 // `child{min,}` = `min - 1` mandatory copies + `child+`
                 for (0..rep.min - 1) |_| {
@@ -375,11 +404,11 @@ const Compiler = struct {
                 }
                 const body_pc = try self.currentPc();
                 try self.compileNode(child, depth + 1);
-                const split_pc = try self.emitPlaceholder(.{ .tag = .split_repeat, .depth = depth });
+                const split_pc = try self.emitPlaceholder(.{ .tag = .split_repeat });
                 const exit_pc = try self.currentPc();
                 self.insts.items[split_pc].out = body_pc;
                 self.insts.items[split_pc].out1 = exit_pc;
-                try self.emit(.{ .tag = .jmp, .depth = depth - 1, .out = exit_pc + 1 });
+                try self.emit(.{ .tag = .jmp, .out = exit_pc + 1 });
             }
             return;
         }
@@ -394,7 +423,7 @@ const Compiler = struct {
         var exit_splits: std.ArrayListUnmanaged(u16) = .empty;
         defer exit_splits.deinit(self.scratch);
         for (0..optional) |_| {
-            const split_pc = try self.emitPlaceholder(.{ .tag = .split_repeat, .depth = depth });
+            const split_pc = try self.emitPlaceholder(.{ .tag = .split_repeat });
             const body_pc = try self.currentPc();
             self.insts.items[split_pc].out = body_pc;
             try exit_splits.append(self.scratch, split_pc);
@@ -404,7 +433,7 @@ const Compiler = struct {
         for (exit_splits.items) |split_pc| {
             self.insts.items[split_pc].out1 = exit_pc;
         }
-        try self.emit(.{ .tag = .jmp, .depth = depth - 1, .out = exit_pc + 1 });
+        try self.emit(.{ .tag = .jmp, .out = exit_pc + 1 });
     }
 
     fn compileNullableRepeat(self: *Compiler, child: *const parser.Node, rep: parser.Repeat, depth: u16) anyerror!void {
@@ -415,18 +444,17 @@ const Compiler = struct {
                 // `child*` (nullable body):
                 // - count == 0: `L_first` permits 1 empty match then exits; non-empty loops via `L_again`.
                 // - count >= 1: `L_again` requires >= 1 byte consumed.
-                const init_split = try self.emitPlaceholder(.{ .tag = .split_repeat, .depth = depth });
+                const init_split = try self.emitPlaceholder(.{ .tag = .split_repeat });
                 const first_pc = try self.currentPc();
-                try self.emit(.{ .tag = .loop_mark_first, .depth = depth, .data = loop_id });
-                const jmp_body = try self.emitPlaceholder(.{ .tag = .jmp, .depth = depth });
+                try self.emit(.{ .tag = .loop_mark_first, .data = loop_id });
+                const jmp_body = try self.emitPlaceholder(.{ .tag = .jmp });
                 const again_pc = try self.currentPc();
-                try self.emit(.{ .tag = .loop_mark_nonempty, .depth = depth, .data = loop_id });
+                try self.emit(.{ .tag = .loop_mark_nonempty, .data = loop_id });
                 const body_pc = try self.currentPc();
                 self.insts.items[jmp_body].out = body_pc;
                 try self.compileNode(child, depth + 1);
                 const check_pc = try self.emitPlaceholder(.{
                     .tag = .loop_check,
-                    .depth = depth,
                     .data = loop_id,
                     .out = again_pc,
                 });
@@ -434,37 +462,35 @@ const Compiler = struct {
                 self.insts.items[init_split].out = first_pc;
                 self.insts.items[init_split].out1 = exit_pc;
                 self.insts.items[check_pc].out1 = exit_pc;
-                try self.emit(.{ .tag = .jmp, .depth = depth - 1, .out = exit_pc + 1 });
+                try self.emit(.{ .tag = .jmp, .out = exit_pc + 1 });
             } else if (rep.min == 1) {
                 // `child+` (nullable body): mandatory first iteration (may be empty -> exits immediately).
-                try self.emit(.{ .tag = .loop_mark_first, .depth = depth, .data = loop_id });
-                const jmp_body = try self.emitPlaceholder(.{ .tag = .jmp, .depth = depth });
+                try self.emit(.{ .tag = .loop_mark_first, .data = loop_id });
+                const jmp_body = try self.emitPlaceholder(.{ .tag = .jmp });
                 const again_pc = try self.currentPc();
-                try self.emit(.{ .tag = .loop_mark_nonempty, .depth = depth, .data = loop_id });
+                try self.emit(.{ .tag = .loop_mark_nonempty, .data = loop_id });
                 const body_pc = try self.currentPc();
                 self.insts.items[jmp_body].out = body_pc;
                 try self.compileNode(child, depth + 1);
                 const check_pc = try self.emitPlaceholder(.{
                     .tag = .loop_check,
-                    .depth = depth,
                     .data = loop_id,
                     .out = again_pc,
                 });
                 const exit_pc = try self.currentPc();
                 self.insts.items[check_pc].out1 = exit_pc;
-                try self.emit(.{ .tag = .jmp, .depth = depth - 1, .out = exit_pc + 1 });
+                try self.emit(.{ .tag = .jmp, .out = exit_pc + 1 });
             } else {
                 // `child{min,}` (min >= 2): `min` mandatory copies, then non-empty `*` tail.
                 for (0..rep.min) |_| {
                     try self.compileNode(child, depth + 1);
                 }
-                const tail_split = try self.emitPlaceholder(.{ .tag = .split_repeat, .depth = depth });
+                const tail_split = try self.emitPlaceholder(.{ .tag = .split_repeat });
                 const again_pc = try self.currentPc();
-                try self.emit(.{ .tag = .loop_mark_nonempty, .depth = depth, .data = loop_id });
+                try self.emit(.{ .tag = .loop_mark_nonempty, .data = loop_id });
                 try self.compileNode(child, depth + 1);
                 const check_pc = try self.emitPlaceholder(.{
                     .tag = .loop_check,
-                    .depth = depth,
                     .data = loop_id,
                     .out = again_pc,
                 });
@@ -472,7 +498,7 @@ const Compiler = struct {
                 self.insts.items[tail_split].out = again_pc;
                 self.insts.items[tail_split].out1 = exit_pc;
                 self.insts.items[check_pc].out1 = exit_pc;
-                try self.emit(.{ .tag = .jmp, .depth = depth - 1, .out = exit_pc + 1 });
+                try self.emit(.{ .tag = .jmp, .out = exit_pc + 1 });
             }
             return;
         }
@@ -481,13 +507,13 @@ const Compiler = struct {
         const max = rep.max.?;
         if (rep.min == 0 and max == 1) {
             // `child?`: single optional copy (empty match still preferred over skip).
-            const split_pc = try self.emitPlaceholder(.{ .tag = .split_repeat, .depth = depth });
+            const split_pc = try self.emitPlaceholder(.{ .tag = .split_repeat });
             const body_pc = try self.currentPc();
             try self.compileNode(child, depth + 1);
             const exit_pc = try self.currentPc();
             self.insts.items[split_pc].out = body_pc;
             self.insts.items[split_pc].out1 = exit_pc;
-            try self.emit(.{ .tag = .jmp, .depth = depth - 1, .out = exit_pc + 1 });
+            try self.emit(.{ .tag = .jmp, .out = exit_pc + 1 });
             return;
         }
 
@@ -507,16 +533,15 @@ const Compiler = struct {
         if (rep.min == 0) {
             // `{0, max}` (`max >= 2`): first copy allows 1 empty match (jumping to exit);
             // remaining `max - 1` copies require >= 1 byte consumed.
-            const init_split = try self.emitPlaceholder(.{ .tag = .split_repeat, .depth = depth });
+            const init_split = try self.emitPlaceholder(.{ .tag = .split_repeat });
             const first_pc = try self.currentPc();
             self.insts.items[init_split].out = first_pc;
             try exit_splits.append(self.scratch, init_split);
 
-            try self.emit(.{ .tag = .loop_mark_first, .depth = depth, .data = loop_id });
+            try self.emit(.{ .tag = .loop_mark_first, .data = loop_id });
             try self.compileNode(child, depth + 1);
             var prev_check = try self.emitPlaceholder(.{
                 .tag = .loop_check,
-                .depth = depth,
                 .data = loop_id,
             });
             try exit_checks.append(self.scratch, prev_check);
@@ -524,11 +549,10 @@ const Compiler = struct {
             for (1..max) |copy_idx| {
                 const copy_pc = try self.currentPc();
                 self.insts.items[prev_check].out = copy_pc;
-                try self.emit(.{ .tag = .loop_mark_nonempty, .depth = depth, .data = loop_id });
+                try self.emit(.{ .tag = .loop_mark_nonempty, .data = loop_id });
                 try self.compileNode(child, depth + 1);
                 prev_check = try self.emitPlaceholder(.{
                     .tag = .loop_check,
-                    .depth = depth,
                     .data = loop_id,
                     .out = no_pc,
                 });
@@ -542,16 +566,15 @@ const Compiler = struct {
             }
             const optional = max - rep.min;
             for (0..optional) |opt_idx| {
-                const split_pc = try self.emitPlaceholder(.{ .tag = .split_repeat, .depth = depth });
+                const split_pc = try self.emitPlaceholder(.{ .tag = .split_repeat });
                 const copy_pc = try self.currentPc();
                 self.insts.items[split_pc].out = copy_pc;
                 try exit_splits.append(self.scratch, split_pc);
 
-                try self.emit(.{ .tag = .loop_mark_nonempty, .depth = depth, .data = loop_id });
+                try self.emit(.{ .tag = .loop_mark_nonempty, .data = loop_id });
                 try self.compileNode(child, depth + 1);
                 const check_pc = try self.emitPlaceholder(.{
                     .tag = .loop_check,
-                    .depth = depth,
                     .data = loop_id,
                     .out = no_pc,
                 });
@@ -567,7 +590,7 @@ const Compiler = struct {
         const exit_pc = try self.currentPc();
         for (exit_splits.items) |split_pc| self.insts.items[split_pc].out1 = exit_pc;
         for (exit_checks.items) |check_pc| self.insts.items[check_pc].out1 = exit_pc;
-        try self.emit(.{ .tag = .jmp, .depth = depth - 1, .out = exit_pc + 1 });
+        try self.emit(.{ .tag = .jmp, .out = exit_pc + 1 });
     }
 };
 
@@ -609,8 +632,7 @@ fn canConsumeBytes(node: *const parser.Node) bool {
 
 /// Returns true if any `alternate` subexpression can have variable-length
 /// competition (followed by byte-consuming items in an enclosing sequence or
-/// multi-iteration repetition), where POSIX leftmost-longest can differ from
-/// priority-ordered leftmost-first thread priority.
+/// multi-iteration repetition), where several paths can compete for one match.
 fn needsPosixDisambig(node: *const parser.Node, has_following: bool) bool {
     return switch (node.tag) {
         .empty, .literal, .dot, .char_class, .anchor_start, .anchor_end => false,

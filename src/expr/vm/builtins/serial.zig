@@ -896,10 +896,12 @@ pub fn builtinSplit(self: *VM, regex_arg: Value, text_arg: Value) !Value {
 
     var shared_empty: ?Value = null;
     var cursor: usize = 0;
-    var search_start: usize = 0;
-    while (search_start <= text.len) {
-        const found = (try pattern.find(self.allocator, text, search_start)) orelse break;
-        errdefer found.deinit(self.allocator);
+    // `std::sregex_iterator`, which Nix walks: after an empty match it first
+    // looks for a non-empty match at the same position, then searches on
+    // from the next one.
+    var next_match = try pattern.find(self.allocator, text, 0);
+    while (next_match) |found| {
+        defer found.deinit(self.allocator);
 
         try out.append(self.allocator, try vm_strings.makeUniqueString(self, text[cursor..found.start]));
         const caps_val = if (found.captures.len == 0 and self.incremental == null)
@@ -912,14 +914,18 @@ pub fn builtinSplit(self: *VM, regex_arg: Value, text_arg: Value) !Value {
             try regexCapturesValue(self, found.captures);
         try out.append(self.allocator, caps_val);
 
+        // A zero-length match does not advance `cursor`: the character
+        // stepped over belongs to the following separator's prefix, keeping
+        // the 2n+1 string/list alternation consumers index by parity.
         cursor = found.end;
-        // A zero-length match must not advance `cursor`, only the next search
-        // position: the character stepped over belongs to the FOLLOWING
-        // separator's prefix. Emitting it as an element of its own would add a
-        // string where the 2n+1 alternation demands a capture list, which every
-        // consumer indexing `split` by parity relies on.
-        search_start = if (found.start == found.end) found.end + 1 else found.end;
-        found.deinit(self.allocator);
+        next_match = null;
+        if (found.start == found.end) {
+            if (cursor == text.len) break;
+            next_match = try pattern.findNonEmptyAt(self.allocator, text, cursor);
+            if (next_match == null) next_match = try pattern.find(self.allocator, text, cursor + 1);
+        } else {
+            next_match = try pattern.find(self.allocator, text, cursor);
+        }
     }
 
     if (out.items.len == 0) return Value.list(try self.heap.addList(&.{text_value}));

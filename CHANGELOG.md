@@ -58,6 +58,16 @@ All notable changes to `fix` are documented in this file.
   mark deque's new buffer header without acquire ordering, and import
   prefetch helpers read the GC arming threshold while the main thread
   installed it (now atomic).
+- `builtins.match` and `builtins.split` capture groups followed POSIX's
+  submatch rules; Nix reports whatever libstdc++'s depth-first executor finds
+  first (`(a|ab)(c|bcd)` on `abcd` captures `a`, `bcd`; `(a*)*` on `aa`
+  captures `""`). `split` also ended matches where libstdc++'s search does,
+  which need not be the longest match (`(a*)(ab)*` on `aabab` matches `aa`),
+  and after an empty match it now retries the same position for a non-empty
+  one, as `std::regex_iterator` does. Captures and search ends now come from
+  a memoized replay of that executor over libstdc++'s NFA shape; the DFAs
+  still decide whether and where a match begins. Checked by a differential
+  fuzzer against Lix (tens of thousands of random patterns and subjects).
 
 ### Changed
 
