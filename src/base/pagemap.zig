@@ -1,13 +1,25 @@
-//! Linux page-table dirty-page scanner for `MAP_PRIVATE` file mappings.
+//! Page-table dirty-page scanner for `MAP_PRIVATE` file mappings.
 //!
 //! Used by incremental heap-image delta saves to discover the exact set of
-//! 4 KB pages that have been copy-on-write dirtied since a base image was
-//! mapped, without faulting or reading any untouched or clean file pages.
+//! `page_size` pages that have been copy-on-write dirtied since a base image
+//! was mapped, without faulting or reading any untouched or clean file pages.
 //!
-//! On Linux >= 6.7 this uses the `PAGEMAP_SCAN` ioctl (~20 us over a 3 GB VMA);
-//! on older Linux kernels it falls back to chunked `pread()` of
-//! `/proc/self/pagemap`. On non-Linux or restricted environments `open()`
-//! returns `error.Unsupported` so the caller can fall back to a full save.
+//! Linux: the `PAGEMAP_SCAN` ioctl (>= 6.7, ~20 us over a 3 GB VMA), falling
+//! back to chunked `pread()` of `/proc/self/pagemap`.
+//!
+//! Darwin: `mach_vm_page_range_query`, which reports one disposition per VM
+//! page by walking the map entry's VM object shadow chain (XNU
+//! `vm_map_page_range_info_internal`). A `MAP_PRIVATE` file mapping is a
+//! chain of anonymous (internal) objects over the file's vnode (external)
+//! object; a written page lives, resident or compressed, in one of the
+//! internal objects, so "COW dirty" is `(PRESENT || PAGED_OUT) && !EXTERNAL`.
+//! `PAGED_OUT` is only ever reported for compressor-backed internal objects,
+//! and a page that is resident nowhere in the chain over a vnode reports
+//! `EXTERNAL` alone. `COPIED` is not used: it is only set for pages in the
+//! top object, so it misses pages written before a `fork()` added a shadow.
+//!
+//! Elsewhere, or in restricted environments, `open()` returns
+//! `error.Unsupported` so the caller can fall back to a full save.
 
 const std = @import("std");
 const builtin = @import("builtin");
@@ -22,6 +34,9 @@ pub const PageRange = struct {
 };
 
 pub const Error = error{Unsupported} || std.mem.Allocator.Error;
+
+const is_darwin = builtin.os.tag.isDarwin();
+const backend: enum { linux, darwin, none } = if (builtin.os.tag == .linux) .linux else if (is_darwin) .darwin else .none;
 
 const linux = std.os.linux;
 
@@ -62,27 +77,89 @@ comptime {
     std.debug.assert(@sizeOf(PmScanArg) == 96);
 }
 
+/// Mach VM page-range query (`<mach/mach_vm.h>`, `<mach/vm_statistics.h>`,
+/// public since macOS 10.13). Disposition bits as in the macOS SDK.
+const mach = struct {
+    const page_present: i32 = 0x0001;
+    const page_paged_out: i32 = 0x0010;
+    const page_external: i32 = 0x0080;
+
+    extern "c" fn mach_vm_page_range_query(
+        target_map: std.c.mach_port_t,
+        address: u64,
+        size: u64,
+        dispositions: u64,
+        dispositions_count: *u64,
+    ) c_int;
+    extern "c" fn sysctlbyname(name: [*:0]const u8, oldp: ?*anyopaque, oldlenp: ?*usize, newp: ?*anyopaque, newlen: usize) c_int;
+    extern "c" var mach_task_self_: std.c.mach_port_t;
+
+    /// Query `count` VM pages of `qps` bytes starting at `addr`.
+    fn query(addr: u64, qps: usize, buf: []i32) bool {
+        var count: u64 = buf.len;
+        const kr = mach_vm_page_range_query(mach_task_self_, addr, buf.len * qps, @intFromPtr(buf.ptr), &count);
+        return kr == 0 and count == buf.len;
+    }
+};
+
+/// Largest Darwin disposition chunk (one `i32` per VM page, on the stack).
+const darwin_chunk_max: usize = 8192;
+
 pub const Scanner = struct {
     fd: std.posix.fd_t = -1,
     use_ioctl: bool = true,
+    /// Darwin: bytes per disposition, the task's VM map page size.
+    query_page_size: usize = 0,
+    /// Darwin: VM pages per query (tests shrink it to cross chunk edges).
+    chunk_pages: usize = darwin_chunk_max,
 
     pub fn open() Error!Scanner {
-        if (comptime builtin.os.tag != .linux) return error.Unsupported;
-        const rc = linux.open("/proc/self/pagemap", .{ .ACCMODE = .RDONLY, .CLOEXEC = true }, 0);
-        if (linux.errno(rc) != .SUCCESS) return error.Unsupported;
-        return .{ .fd = @intCast(rc), .use_ioctl = true };
+        switch (comptime backend) {
+            .none => return error.Unsupported,
+            .linux => {
+                const rc = linux.open("/proc/self/pagemap", .{ .ACCMODE = .RDONLY, .CLOEXEC = true }, 0);
+                if (linux.errno(rc) != .SUCCESS) return error.Unsupported;
+                return .{ .fd = @intCast(rc), .use_ioctl = true };
+            },
+            .darwin => return .{ .query_page_size = try darwinQueryPageSize() },
+        }
+    }
+
+    /// Probe the disposition granularity instead of trusting `vm_page_size`:
+    /// querying a 64 KB window returns `64 KB / map page size` entries
+    /// whatever is mapped there. Also refuses when the task has opted into
+    /// `vm.self_region_footprint`, which replaces per-object dispositions
+    /// with footprint accounting.
+    fn darwinQueryPageSize() Error!usize {
+        var footprint: c_int = 0;
+        var len: usize = @sizeOf(c_int);
+        if (mach.sysctlbyname("vm.self_region_footprint", &footprint, &len, null, 0) != 0) return error.Unsupported;
+        if (footprint != 0) return error.Unsupported;
+
+        const window: usize = 64 << 10;
+        const S = struct {
+            var anchor: u8 = 0;
+        };
+        const addr = std.mem.alignBackward(usize, @intFromPtr(&S.anchor), window);
+        var buf: [window / 4096 + 1]i32 = undefined;
+        var count: u64 = buf.len;
+        if (mach.mach_vm_page_range_query(mach.mach_task_self_, addr, window, @intFromPtr(&buf), &count) != 0) return error.Unsupported;
+        if (count == 0 or window % count != 0) return error.Unsupported;
+        const qps: usize = window / @as(usize, @intCast(count));
+        if (!std.math.isPowerOfTwo(qps) or qps < 4096) return error.Unsupported;
+        return qps;
     }
 
     pub fn close(self: *Scanner) void {
         if (self.fd >= 0) {
-            if (comptime builtin.os.tag == .linux) _ = linux.close(self.fd);
+            if (comptime backend == .linux) _ = linux.close(self.fd);
             self.fd = -1;
         }
     }
 
     /// Append page ranges `[start_page, end_page)` within `[base, base + byte_len)`
-    /// that hold private anonymous COW pages (`(PRESENT && !FILE) || SWAPPED`).
-    /// `base` and `byte_len` must be 4 KB page-aligned.
+    /// that hold private anonymous COW pages, resident or swapped/compressed.
+    /// `base` and `byte_len` must be `page_size`-aligned.
     pub fn scanDirtyCowPages(
         self: *Scanner,
         allocator: std.mem.Allocator,
@@ -94,8 +171,8 @@ pub const Scanner = struct {
     }
 
     /// Append page ranges `[start_page, end_page)` within `[base, base + byte_len)`
-    /// that are currently present or swapped (`PRESENT || SWAPPED`). Intended
-    /// for scanning anonymous `MAP_NORESERVE` mappings without faulting zero pages.
+    /// that are currently present or swapped/compressed. Intended for scanning
+    /// anonymous `MAP_NORESERVE` mappings without faulting zero pages.
     pub fn scanPresentPages(
         self: *Scanner,
         allocator: std.mem.Allocator,
@@ -114,30 +191,75 @@ pub const Scanner = struct {
         exclude_file: bool,
         out: *std.ArrayListUnmanaged(PageRange),
     ) Error!void {
-        if (comptime builtin.os.tag != .linux) return error.Unsupported;
         std.debug.assert(byte_len % page_size == 0);
-        if (byte_len == 0) return;
+        switch (comptime backend) {
+            .none => return error.Unsupported,
+            .darwin => {
+                if (byte_len == 0) return;
+                const out_mark = out.items.len;
+                errdefer out.shrinkRetainingCapacity(out_mark);
+                return self.scanWithMach(allocator, @intFromPtr(base), byte_len, exclude_file, out);
+            },
+            .linux => {
+                if (byte_len == 0) return;
+                const start_addr: u64 = @intFromPtr(base);
+                const end_addr: u64 = start_addr + byte_len;
 
-        const start_addr: u64 = @intFromPtr(base);
-        const end_addr: u64 = start_addr + byte_len;
-
-        if (self.use_ioctl) {
-            if (try self.scanWithIoctl(allocator, start_addr, end_addr, exclude_file, out)) return;
-            self.use_ioctl = false;
+                if (self.use_ioctl) {
+                    if (try self.scanWithIoctl(allocator, start_addr, end_addr, exclude_file, out)) return;
+                    self.use_ioctl = false;
+                }
+                try self.scanWithPread(allocator, start_addr, byte_len / page_size, exclude_file, out);
+            },
         }
-        try self.scanWithPread(allocator, start_addr, byte_len / page_size, exclude_file, out);
     }
 
+    /// Append `[start_page, end_page)`, merging with the last range when they
+    /// touch or overlap. Callers append in ascending order.
     fn appendRange(allocator: std.mem.Allocator, out: *std.ArrayListUnmanaged(PageRange), start_page: usize, end_page: usize) Error!void {
         if (start_page >= end_page) return;
         if (out.items.len != 0) {
             const last = &out.items[out.items.len - 1];
-            if (last.end_page == start_page) {
-                last.end_page = end_page;
+            std.debug.assert(start_page >= last.start_page);
+            if (last.end_page >= start_page) {
+                last.end_page = @max(last.end_page, end_page);
                 return;
             }
         }
         try out.append(allocator, .{ .start_page = start_page, .end_page = end_page });
+    }
+
+    /// One disposition per VM page of `query_page_size` bytes, which may be
+    /// larger or smaller than `page_size`: a `page_size` unit is reported if
+    /// any VM page overlapping it matches, so a mismatch only over-reports.
+    fn scanWithMach(
+        self: *Scanner,
+        allocator: std.mem.Allocator,
+        start_addr: usize,
+        byte_len: usize,
+        exclude_file: bool,
+        out: *std.ArrayListUnmanaged(PageRange),
+    ) Error!void {
+        const qps = self.query_page_size;
+        std.debug.assert(qps != 0);
+        const end_addr = start_addr + byte_len;
+        const q_end = std.mem.alignForward(usize, end_addr, qps);
+        const chunk = @max(1, @min(self.chunk_pages, darwin_chunk_max));
+        var buf: [darwin_chunk_max]i32 = undefined;
+        var addr = std.mem.alignBackward(usize, start_addr, qps);
+        while (addr < q_end) {
+            const n = @min(chunk, (q_end - addr) / qps);
+            if (!mach.query(addr, qps, buf[0..n])) return error.Unsupported;
+            for (buf[0..n], 0..) |disp, i| {
+                const resident = disp & (mach.page_present | mach.page_paged_out) != 0;
+                const match = resident and (!exclude_file or disp & mach.page_external == 0);
+                if (!match) continue;
+                const lo = @max(addr + i * qps, start_addr) - start_addr;
+                const hi = @min(addr + (i + 1) * qps, end_addr) - start_addr;
+                try appendRange(allocator, out, lo / page_size, std.math.divCeil(usize, hi, page_size) catch unreachable);
+            }
+            addr += n * qps;
+        }
     }
 
     fn scanWithIoctl(
@@ -232,62 +354,204 @@ pub const Scanner = struct {
     }
 };
 
-test "pagemap scanner distinguishes clean, sparse hole, and COW dirty pages" {
-    if (comptime builtin.os.tag != .linux) return error.SkipZigTest;
+// --- tests ------------------------------------------------------------------
 
-    var tmp = std.testing.tmpDir(.{});
-    defer tmp.cleanup();
-    const io = std.testing.io;
-    var file = try tmp.dir.createFile(io, "sparse.bin", .{ .read = true, .truncate = true });
-    defer file.close(io);
-
-    const n_pages = 8;
-    const total_len = n_pages * page_size;
-    var page_buf: [page_size]u8 = undefined;
-    // Write 4 data pages; leave pages 4..7 as sparse holes via ftruncate.
-    var p: usize = 0;
-    while (p < 4) : (p += 1) {
-        @memset(&page_buf, @intCast('A' + p));
-        const wr = linux.pwrite(file.handle, &page_buf, page_buf.len, @intCast(p * page_size));
-        try std.testing.expect(linux.errno(wr) == .SUCCESS and wr == page_buf.len);
+/// Process primitives for the fork test, in libc convention.
+const test_sys = if (builtin.os.tag == .linux) struct {
+    fn fork() c_int {
+        const rc = linux.fork();
+        return if (linux.errno(rc) == .SUCCESS) @intCast(rc) else -1;
     }
-    std.debug.assert(linux.errno(linux.ftruncate(file.handle, @intCast(total_len))) == .SUCCESS);
+    fn waitExit(pid: c_int) ?u8 {
+        var status: i32 = 0;
+        while (true) {
+            const rc = linux.wait4(pid, &status, 0, null);
+            if (linux.errno(rc) == .INTR) continue;
+            if (linux.errno(rc) != .SUCCESS) return null;
+            break;
+        }
+        const s: u32 = @bitCast(status);
+        return if (s & 0x7f == 0) @intCast((s >> 8) & 0xff) else null;
+    }
+    fn exit(code: u8) noreturn {
+        linux.exit_group(code);
+    }
+} else struct {
+    extern "c" fn fork() c_int;
+    extern "c" fn waitpid(pid: c_int, status: *c_int, options: c_int) c_int;
+    extern "c" fn _exit(code: c_int) noreturn;
+    fn waitExit(pid: c_int) ?u8 {
+        var status: c_int = 0;
+        while (waitpid(pid, &status, 0) < 0) {
+            if (std.c._errno().* != @backingInt(std.c.E.INTR)) return null;
+        }
+        const s: u32 = @bitCast(status);
+        return if (s & 0x7f == 0) @intCast((s >> 8) & 0xff) else null;
+    }
+    fn exit(code: u8) noreturn {
+        _exit(code);
+    }
+};
+
+const n_test_pages = 8;
+
+/// Map an 8-page file `MAP_PRIVATE`: pages 0..3 hold data, 4..7 are a sparse
+/// hole. Then touch them as 0: untouched data, 1: read data, 2: COW written
+/// different, 3: COW written same, 4: untouched hole, 5: read hole, 6: COW
+/// hole nonzero, 7: COW hole zero. COW dirty pages are exactly 2, 3, 6, 7.
+fn mapTestFile(dir: std.Io.Dir, name: []const u8) ![]align(std.heap.page_size_min) u8 {
+    const io = std.testing.io;
+    var file = try dir.createFile(io, name, .{ .read = true, .truncate = true });
+    defer file.close(io);
+    var page_buf: [page_size]u8 = undefined;
+    for (0..4) |p| {
+        @memset(&page_buf, @intCast('A' + p));
+        try file.writePositionalAll(io, &page_buf, p * page_size);
+    }
+    try file.setLength(io, n_test_pages * page_size);
 
     const mapped = try std.posix.mmap(
         null,
-        total_len,
+        n_test_pages * page_size,
         .{ .READ = true, .WRITE = true },
         .{ .TYPE = .PRIVATE },
         file.handle,
         0,
     );
-    defer std.posix.munmap(mapped);
-
-    // 0: untouched data, 1: RO data, 2: COW diff, 3: COW same,
-    // 4: untouched hole, 5: RO hole, 6: COW hole nz, 7: COW hole zero.
-    const r1: u8 = @as(*const volatile u8, &mapped[1 * page_size]).*;
-    std.mem.doNotOptimizeAway(r1);
+    readPage(mapped, 1);
     mapped[2 * page_size] = 'X';
     mapped[3 * page_size] = 'D';
-    const r5: u8 = @as(*const volatile u8, &mapped[5 * page_size]).*;
-    std.mem.doNotOptimizeAway(r5);
+    readPage(mapped, 5);
     mapped[6 * page_size] = 'Y';
     mapped[7 * page_size] = 0;
+    return mapped;
+}
 
-    var scanner = Scanner.open() catch return error.SkipZigTest;
+fn readPage(mapped: []u8, page: usize) void {
+    // Touch every byte so each VM page under a larger `page_size` faults too.
+    var sum: u8 = 0;
+    var off: usize = 0;
+    while (off < page_size) : (off += 1024) sum +%= @as(*const volatile u8, &mapped[page * page_size + off]).*;
+    std.mem.doNotOptimizeAway(sum);
+}
+
+fn rangesEql(a: []const PageRange, b: []const PageRange) bool {
+    return std.mem.eql(u8, std.mem.sliceAsBytes(a), std.mem.sliceAsBytes(b));
+}
+
+fn expectRanges(scanner: *Scanner, mapped: []align(std.heap.page_size_min) const u8, dirty: bool, expected: []const PageRange) !void {
+    var out: std.ArrayListUnmanaged(PageRange) = .empty;
+    defer out.deinit(std.testing.allocator);
+    if (dirty)
+        try scanner.scanDirtyCowPages(std.testing.allocator, mapped.ptr, mapped.len, &out)
+    else
+        try scanner.scanPresentPages(std.testing.allocator, mapped.ptr, mapped.len, &out);
+    try std.testing.expectEqualSlices(PageRange, expected, out.items);
+}
+
+/// The scanner must exist where delta saves are expected to work, so a
+/// regression there fails instead of silently skipping.
+fn openTestScanner() !Scanner {
+    return Scanner.open() catch |err| switch (backend) {
+        .darwin => return err,
+        else => return error.SkipZigTest,
+    };
+}
+
+test "pagemap scanner distinguishes clean, sparse hole, and COW dirty pages" {
+    if (comptime backend == .none) return error.SkipZigTest;
+
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const mapped = try mapTestFile(tmp.dir, "sparse.bin");
+    defer std.posix.munmap(mapped);
+
+    var scanner = try openTestScanner();
     defer scanner.close();
 
-    // Test ioctl path (if supported) and explicit pread fallback.
-    var out_ioctl: std.ArrayListUnmanaged(PageRange) = .empty;
-    defer out_ioctl.deinit(std.testing.allocator);
-    try scanner.scanDirtyCowPages(std.testing.allocator, mapped.ptr, total_len, &out_ioctl);
-    try std.testing.expectEqual(@as(usize, 2), out_ioctl.items.len);
-    try std.testing.expectEqual(PageRange{ .start_page = 2, .end_page = 4 }, out_ioctl.items[0]);
-    try std.testing.expectEqual(PageRange{ .start_page = 6, .end_page = 8 }, out_ioctl.items[1]);
+    const dirty = [_]PageRange{ .{ .start_page = 2, .end_page = 4 }, .{ .start_page = 6, .end_page = 8 } };
+    try expectRanges(&scanner, mapped, true, &dirty);
 
-    scanner.use_ioctl = false;
-    var out_pread: std.ArrayListUnmanaged(PageRange) = .empty;
-    defer out_pread.deinit(std.testing.allocator);
-    try scanner.scanDirtyCowPages(std.testing.allocator, mapped.ptr, total_len, &out_pread);
-    try std.testing.expectEqualSlices(PageRange, out_ioctl.items, out_pread.items);
+    switch (comptime backend) {
+        // Explicit `/proc/self/pagemap` fallback must agree with the ioctl.
+        .linux => scanner.use_ioctl = false,
+        // One VM page per query crosses a chunk edge at every page.
+        .darwin => scanner.chunk_pages = 1,
+        .none => unreachable,
+    }
+    try expectRanges(&scanner, mapped, true, &dirty);
+    // A partial window still reports exactly its own pages, rebased.
+    var out: std.ArrayListUnmanaged(PageRange) = .empty;
+    defer out.deinit(std.testing.allocator);
+    try scanner.scanDirtyCowPages(std.testing.allocator, @alignCast(mapped[3 * page_size ..].ptr), 4 * page_size, &out);
+    try std.testing.expectEqualSlices(PageRange, &.{ .{ .start_page = 0, .end_page = 1 }, .{ .start_page = 3, .end_page = 4 } }, out.items);
+}
+
+test "pagemap scanner keeps COW dirty pages across fork" {
+    if (comptime backend == .none) return error.SkipZigTest;
+
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const mapped = try mapTestFile(tmp.dir, "fork.bin");
+    defer std.posix.munmap(mapped);
+
+    var scanner = try openTestScanner();
+    defer scanner.close();
+
+    // The detached image writer scans from a forked child: pages the parent
+    // wrote before the fork now sit below a fresh COW shadow in both.
+    const pid = test_sys.fork();
+    try std.testing.expect(pid >= 0);
+    if (pid == 0) {
+        const code: u8 = blk: {
+            var child_scanner = Scanner.open() catch break :blk 10;
+            defer child_scanner.close();
+            var buf: [16]PageRange = undefined;
+            var out: std.ArrayListUnmanaged(PageRange) = .initBuffer(&buf);
+            var fba_buf: [256]u8 = undefined;
+            var fba: std.heap.FixedBufferAllocator = .init(&fba_buf);
+            const a = fba.allocator();
+            child_scanner.scanDirtyCowPages(a, mapped.ptr, mapped.len, &out) catch break :blk 11;
+            if (!rangesEql(out.items, &.{ .{ .start_page = 2, .end_page = 4 }, .{ .start_page = 6, .end_page = 8 } })) break :blk 12;
+            // A child write lands in the child's own new shadow.
+            mapped[0] = 'Z';
+            out.clearRetainingCapacity();
+            child_scanner.scanDirtyCowPages(a, mapped.ptr, mapped.len, &out) catch break :blk 13;
+            if (!rangesEql(out.items, &.{ .{ .start_page = 0, .end_page = 1 }, .{ .start_page = 2, .end_page = 4 }, .{ .start_page = 6, .end_page = 8 } })) break :blk 14;
+            break :blk 0;
+        };
+        test_sys.exit(code);
+    }
+    try std.testing.expectEqual(@as(?u8, 0), test_sys.waitExit(pid));
+
+    // The parent keeps its pre-fork writes, does not see the child's, and a
+    // post-fork write (new shadow over the shared one) adds page 5.
+    try std.testing.expectEqual(@as(u8, 'A'), mapped[0]);
+    try expectRanges(&scanner, mapped, true, &.{ .{ .start_page = 2, .end_page = 4 }, .{ .start_page = 6, .end_page = 8 } });
+    mapped[5 * page_size + 1] = 'W';
+    try expectRanges(&scanner, mapped, true, &.{ .{ .start_page = 2, .end_page = 4 }, .{ .start_page = 5, .end_page = 8 } });
+    // Rewriting an already-private page keeps it reported.
+    mapped[2 * page_size] = 'A';
+    try expectRanges(&scanner, mapped, true, &.{ .{ .start_page = 2, .end_page = 4 }, .{ .start_page = 5, .end_page = 8 } });
+}
+
+test "pagemap scanner reports touched anonymous noreserve pages as present" {
+    if (comptime backend == .none) return error.SkipZigTest;
+
+    const mapped = try std.posix.mmap(
+        null,
+        n_test_pages * page_size,
+        .{ .READ = true, .WRITE = true },
+        .{ .TYPE = .PRIVATE, .ANONYMOUS = true, .NORESERVE = true },
+        -1,
+        0,
+    );
+    defer std.posix.munmap(mapped);
+    mapped[1 * page_size] = 1;
+    mapped[2 * page_size + 7] = 2;
+    mapped[6 * page_size] = 3;
+
+    var scanner = try openTestScanner();
+    defer scanner.close();
+    try expectRanges(&scanner, mapped, false, &.{ .{ .start_page = 1, .end_page = 3 }, .{ .start_page = 6, .end_page = 7 } });
 }

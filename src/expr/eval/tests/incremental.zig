@@ -9,7 +9,8 @@ const testing = std.testing;
 const io = std.testing.io;
 
 /// Delta sidecar saves need a page-table dirty-page scanner (Linux
-/// `PAGEMAP_SCAN` or `/proc/self/pagemap`). Elsewhere every save is a full
+/// `PAGEMAP_SCAN` or `/proc/self/pagemap`, Darwin
+/// `mach_vm_page_range_query`). Elsewhere every save is a full
 /// base-image rewrite, so `.delta` files and a preserved base inode are not
 /// expected there; the evaluation results must still match.
 fn deltaSavesSupported() bool {

@@ -5,8 +5,9 @@
 //! (which takes 3–5 s in the background and evicts every warm working-set page
 //! from the Linux VFS page cache), a no-GC resumed save leaves the base image
 //! inode untouched and atomically writes a compact `<image>.delta` file (`FIXD`):
-//!   - Linux `PAGEMAP_SCAN` (falling back to `/proc/self/pagemap`) identifies
-//!     only the 4 KB `MAP_PRIVATE` COW-dirtied pages across the object store,
+//!   - `base.pagemap` (Linux `PAGEMAP_SCAN` or `/proc/self/pagemap`, Darwin
+//!     `mach_vm_page_range_query`) identifies only the `page_size`
+//!     `MAP_PRIVATE` COW-dirtied pages across the object store,
 //!     the 4 range stores, and the 6 `inc` arrays, plus newly appended tails.
 //!   - `inc.memo` and `inc.strings` stay clean via the `delta_memo` /
 //!     `delta_strings` overlay; `inc.base_reverse` stays clean via deduplicated
