@@ -401,10 +401,32 @@ noinline fn setCurrentFiber(fiber: ?*Fiber) void {
     current = fiber;
 }
 
+/// Memory-protection primitive for the stack guard, in libc convention (`-1`
+/// on failure). Linux links no libc, so it issues the syscall directly;
+/// Darwin always links libSystem and calls it (as `expr/eval/image.zig`'s
+/// `sys`).
+const sys = if (builtin.os.tag == .linux) struct {
+    fn mprotectNone(addr: [*]align(std.heap.page_size_min) u8, len: usize) c_int {
+        const linux = std.os.linux;
+        const rc = linux.mprotect(addr, len, .{});
+        return if (linux.errno(rc) == .SUCCESS) 0 else -1;
+    }
+} else struct {
+    extern "c" fn mprotect(addr: *align(std.heap.page_size_min) anyopaque, len: usize, prot: c_int) c_int;
+    fn mprotectNone(addr: [*]align(std.heap.page_size_min) u8, len: usize) c_int {
+        return mprotect(addr, len, 0);
+    }
+};
+
 pub const Fiber = struct {
     ctx: Context,
-    /// Owned heap-allocated stack buffer.
+    /// Usable stack: the mapping minus the `guard_bytes` PROT_NONE guard at
+    /// its low end. Starts exactly at the guard's top, so `stack.ptr` is the
+    /// lowest address the fiber may legally touch and every limit derived
+    /// from it (`ExecutionContext.stack_limit`) already sits above the guard.
     stack: []u8,
+    /// The whole owned mapping (guard + `stack`), for `munmap`.
+    mapping: []align(std.heap.page_size_min) u8,
     state: State,
     /// User-supplied entry function and argument. Cleared once `entry`
     /// returns so a finished fiber doesn't hold a dangling capture.
@@ -441,6 +463,11 @@ pub const Fiber = struct {
     /// StackOverflow.
     pub const min_stack_bytes: usize = 32 * 1024 * 1024;
 
+    /// PROT_NONE guard reserved below every stack (on top of the requested
+    /// size). Larger than one page so a single big frame (or `alloca`-like
+    /// probe-free spill) cannot step clean over it; costs only address space.
+    pub const guard_bytes: usize = 64 * 1024;
+
     /// Allocate a fiber with its own stack and prepare it to invoke
     /// `entry(arg)` on first resume.
     ///
@@ -454,16 +481,22 @@ pub const Fiber = struct {
         _ = allocator;
         const page_size = std.heap.pageSize();
         const aligned_len = std.mem.alignForward(usize, stack_bytes, page_size);
-        const stack_raw = std.posix.mmap(
+        const guard_len = std.mem.alignForward(usize, guard_bytes, page_size);
+        const mapping_raw = std.posix.mmap(
             null,
-            aligned_len,
+            guard_len + aligned_len,
             .{ .READ = true, .WRITE = true },
             .{ .TYPE = .PRIVATE, .ANONYMOUS = true },
             -1,
             0,
         ) catch return error.OutOfMemory;
-        const stack: []u8 = stack_raw[0..aligned_len];
-        errdefer std.posix.munmap(@alignCast(stack));
+        const mapping = mapping_raw[0 .. guard_len + aligned_len];
+        errdefer std.posix.munmap(mapping);
+        // Stacks grow down: an overrun runs off the low end into the guard
+        // and faults deterministically instead of scribbling over whatever
+        // mapping (often another fiber's live stack) happens to sit below.
+        if (sys.mprotectNone(mapping.ptr, guard_len) != 0) return error.OutOfMemory;
+        const stack: []u8 = mapping[guard_len..];
         // RSS attribution for the stack (fiber stacks are the process's most
         // numerous big mappings) is done by the *owner* that creates/destroys
         // fibers — see src/expr/eval/workers/worker.zig — not here, so the fiber primitive
@@ -471,6 +504,7 @@ pub const Fiber = struct {
         var fiber: Fiber = .{
             .ctx = .{},
             .stack = stack,
+            .mapping = mapping,
             .state = .ready,
             .entry = entry,
             .entry_arg = arg,
@@ -492,7 +526,7 @@ pub const Fiber = struct {
         // caller must arrange shutdown semantics. RSS un-registration of the
         // stack is the owner's job (see src/expr/eval/workers/worker.zig).
         if (comptime tsan_enabled) tsan.__tsan_destroy_fiber(self.tsan_fiber);
-        std.posix.munmap(@alignCast(self.stack));
+        std.posix.munmap(self.mapping);
         self.* = undefined;
     }
 
@@ -624,6 +658,33 @@ test "fiber basic spawn / resume / finish" {
     fiber.resume_();
     try testing.expect(ctx.ran);
     try testing.expectEqual(State.finished, fiber.state);
+}
+
+test "a fiber stack sits directly above its PROT_NONE guard" {
+    const Ctx = struct {
+        fn entry(_: *anyopaque) void {}
+    };
+    var dummy: u8 = 0;
+    var fiber = try Fiber.init(testing.allocator, Fiber.min_stack_bytes, Ctx.entry, &dummy);
+    defer fiber.deinit(testing.allocator);
+    const guard = std.mem.alignForward(usize, Fiber.guard_bytes, std.heap.pageSize());
+    try testing.expectEqual(fiber.mapping.len, fiber.stack.len + guard);
+    try testing.expectEqual(@intFromPtr(fiber.mapping.ptr) + guard, @intFromPtr(fiber.stack.ptr));
+    // The guard really is inaccessible: a checked kernel read of it fails
+    // with EFAULT, while the stack's lowest byte reads fine.
+    if (comptime builtin.os.tag == .linux) {
+        const linux = std.os.linux;
+        const Probe = struct {
+            fn read(addr: [*]const u8) linux.E {
+                var byte: [1]u8 = undefined;
+                const local = [_]std.posix.iovec{.{ .base = &byte, .len = 1 }};
+                const remote = [_]std.posix.iovec_const{.{ .base = addr, .len = 1 }};
+                return linux.errno(linux.process_vm_readv(linux.getpid(), &local, &remote, 0));
+            }
+        };
+        try testing.expectEqual(linux.E.FAULT, Probe.read(fiber.mapping.ptr + guard - 1));
+        try testing.expectEqual(linux.E.SUCCESS, Probe.read(fiber.stack.ptr));
+    }
 }
 
 test "fiber yields and resumes mid-execution" {
