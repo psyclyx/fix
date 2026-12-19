@@ -56,6 +56,7 @@ const queue_worker_counts = [_]u8{ 2, 3, 4, 6, 8 };
 const evaluator_worker_counts = [_]u8{ 2, 3, 4, 8, 16 };
 
 pub fn main(init: std.process.Init) !void {
+    base.env.seed(init.minimal.environ);
     const allocator = init.gpa;
     const options = try parseOptions(allocator, init);
     var prng = std.Random.DefaultPrng.init(options.seed);

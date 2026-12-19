@@ -309,8 +309,8 @@ fn fuzzRun(seed: u64, workers: u8) !void {
 
 /// `FIX_FUZZ_SEEDS=n` widens every fuzz run to n seeds.
 fn seeds(default: u64) u64 {
-    const text = std.c.getenv("FIX_FUZZ_SEEDS") orelse return default;
-    return std.fmt.parseInt(u64, std.mem.span(text), 10) catch default;
+    const text = @import("base").env.get("FIX_FUZZ_SEEDS") orelse return default;
+    return std.fmt.parseInt(u64, text, 10) catch default;
 }
 
 test "incremental: random edits match a fresh evaluation (1 worker)" {

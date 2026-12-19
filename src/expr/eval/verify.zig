@@ -751,7 +751,7 @@ pub const Pass = struct {
         self.propagated = true;
         self.propagating = true;
         defer self.propagating = false;
-        const inc_prof = std.c.getenv("FIX_INC_PROFILE") != null;
+        const inc_prof = @import("base").env.get("FIX_INC_PROFILE") != null;
         const clock_mod = @import("base").clock;
         const t0 = if (inc_prof) clock_mod.monotonicNs() else 0;
         var pops: u64 = 0;

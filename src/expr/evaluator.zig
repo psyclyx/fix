@@ -2387,7 +2387,7 @@ pub const Engine = struct {
         // The main worker arms collection (`installPolicy`), which reads every
         // worker's allocation cursor for the bootstrap boundary: do it before
         // any helper can allocate.
-        if (!self.execution.scheduler.isStarted() and std.c.getenv("FIX_X_OLDORDER") == null) _ = try self.ensureMainWorker();
+        if (!self.execution.scheduler.isStarted() and @import("base").env.get("FIX_X_OLDORDER") == null) _ = try self.ensureMainWorker();
         if (self.image_mapping != null) {
             // Defer helper thread creation on resumed incremental images:
             // no-change runs and cached edits finish serially without paying
@@ -3328,7 +3328,7 @@ pub const Engine = struct {
         // The previous revision's undemanded suspects are re-armed first.
         self.settleRevision();
 
-        const inc_prof = std.c.getenv("FIX_INC_PROFILE") != null;
+        const inc_prof = @import("base").env.get("FIX_INC_PROFILE") != null;
         const clock_mod = @import("base").clock;
         const t0 = if (inc_prof) clock_mod.monotonicNs() else 0;
         var scratch = @import("base").arena.ArenaAllocator.init(self.allocator);
@@ -3377,7 +3377,7 @@ pub const Engine = struct {
     /// on one fiber (no fan-out), which alone verifies; speculative fibers
     /// run as usual and back off any suspect.
     fn openVerification(self: *Engine, was_no_fanout: bool) !u64 {
-        const inc_prof = std.c.getenv("FIX_INC_PROFILE") != null;
+        const inc_prof = @import("base").env.get("FIX_INC_PROFILE") != null;
         const clock_mod = @import("base").clock;
         const t0 = if (inc_prof) clock_mod.monotonicNs() else 0;
         const pass = try self.allocator.create(verify_mod.Pass);

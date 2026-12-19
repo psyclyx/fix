@@ -31,6 +31,7 @@ pub const sha256 = @import("sha256.zig");
 pub const timebase = @import("timebase.zig");
 pub const pagemap = @import("pagemap.zig");
 pub const file_io = @import("file_io.zig");
+pub const env = @import("env.zig");
 
 // Common flat re-exports for the most-used types.
 pub const Deque = deque.Deque;
@@ -42,6 +43,7 @@ pub const TextRef = text_ref.TextRef;
 
 test {
     _ = deque;
+    _ = env;
     _ = cache_line;
     _ = fiber;
     _ = sync;

@@ -144,7 +144,7 @@ pub fn trySaveDelta(
     delta_cookie: u64,
     rand_tag: *const [8]u8,
 ) !bool {
-    if (std.c.getenv("FIX_INC_NO_DELTA") != null) return false;
+    if (base_mod.env.get("FIX_INC_NO_DELTA") != null) return false;
     const base = engine.image_base orelse return false;
     const heap = &engine.heap;
     const inc = heap.incremental orelse return false;

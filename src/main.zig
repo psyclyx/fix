@@ -2,6 +2,7 @@
 
 const std = @import("std");
 const builtin = @import("builtin");
+const base = @import("base");
 const cli = @import("cli");
 const process_support = @import("process_support");
 const commands = cli.commands;
@@ -56,6 +57,7 @@ fn printTopUsage(io: std.Io) void {
 }
 
 pub fn main(init: std.process.Init) !void {
+    base.env.seed(init.minimal.environ);
     // Debug builds retain allocator diagnostics without capturing a stack on
     // every allocation, which would serialize evaluation on the unwind path.
     var debug_gpa: std.heap.DebugAllocator(.{ .stack_trace_frames = 0 }) = .init;

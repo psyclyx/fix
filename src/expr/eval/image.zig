@@ -94,7 +94,7 @@ comptime {
 }
 
 pub fn profEnabled() bool {
-    return std.c.getenv("FIX_INC_PROFILE") != null;
+    return @import("base").env.get("FIX_INC_PROFILE") != null;
 }
 
 pub fn nowNs() u64 {
@@ -502,7 +502,7 @@ pub fn save(engine: *Engine, io: std.Io, path: []const u8, key_text: []const u8,
 
     // Hugetlb mappings carry MADV_DONTFORK and disappear in a forked child;
     // fall back to synchronous save if any huge pages are active.
-    const force_sync = std.c.getenv("FIX_INC_SYNC_SAVE") != null;
+    const force_sync = @import("base").env.get("FIX_INC_SYNC_SAVE") != null;
     const effective_mode: SaveMode = if (mode == .detached and !force_sync and @import("base").hugetlb.mappedBytes() == 0) .detached else .sync;
 
     const lock = try lockImage(path, .exclusive);

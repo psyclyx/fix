@@ -228,6 +228,7 @@ pub fn build(b: *std.Build) void {
         .omit_frame_pointer = omit_frame_pointer,
         .sanitize_thread = tsan,
         .imports = &.{
+            .{ .name = "base", .module = base_mod },
             .{ .name = "cli", .module = cli_mod },
             .{ .name = "process_support", .module = process_support_mod },
         },
