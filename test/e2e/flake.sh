@@ -89,6 +89,37 @@ out=$(cd "$r2" && $FIX flake lock $FF 2>&1)
 if grep -q '"c":' "$r2/flake.lock"; then pass "lock: added new input c"; else fail "lock: c not added"; fi
 if [[ "$a2" == "$(anode a)" && "$b3" == "$(anode b)" ]]; then pass "lock: existing pins untouched"; else fail "lock: existing pins changed"; fi
 
+# --- eval --flake on a path inside a git work tree (git+file) ----------------
+if command -v git >/dev/null; then
+    g() { GIT_CONFIG_GLOBAL=/dev/null GIT_CONFIG_NOSYSTEM=1 git -c user.name=e2e -c user.email=e2e@e2e -c init.defaultBranch=main "$@"; }
+    info='{ outputs = { self }: { info = "${self.rev or "norev"} ${toString (self.revCount or "nocount")} ${self.dirtyRev or "clean"}"; }; }'
+
+    # A freshly `git init`-ed repo has no revision to fetch: stays a path ref.
+    unborn=$(e2e_mktemp)
+    g init -q "$unborn"
+    echo "$info" >"$unborn/flake.nix"
+    out=$(cd "$unborn" && $FIX eval --raw --flake .#info 2>&1)
+    t "git: unborn HEAD evaluates as a path" "norev nocount clean" "$out"
+
+    # A shallow clone (git+file?shallow=1) with a local commit on top: the
+    # work tree's own HEAD, no revCount, not dirty.
+    up=$(e2e_mktemp)
+    g init -q "$up"
+    echo "$info" >"$up/flake.nix"
+    g -C "$up" add flake.nix && g -C "$up" commit -qm one
+    echo "# two" >>"$up/flake.nix" && g -C "$up" commit -qam two
+    shal="$(e2e_mktemp)/shal"
+    g clone -q --depth 1 "file://$up" "$shal"
+    echo "# three" >>"$shal/flake.nix" && g -C "$shal" commit -qam three
+    head=$(g -C "$shal" rev-parse HEAD)
+    out=$(cd "$shal" && $FIX eval --raw --flake .#info 2>&1)
+    t "git: shallow clone reports its HEAD without revCount" "$head nocount clean" "$out"
+    out=$(cd "$up" && $FIX eval --raw --flake .#info 2>&1)
+    t "git: full repo reports revCount" "$(g -C "$up" rev-parse HEAD) 2 clean" "$out"
+else
+    skip "git: work-tree flake refs" "no git"
+fi
+
 # --- errors -----------------------------------------------------------------
 out=$($FIX flake bogus 2>&1)
 t "unknown subcommand" "unknown flake subcommand 'bogus'" "$out"
