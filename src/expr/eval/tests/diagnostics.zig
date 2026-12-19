@@ -241,6 +241,32 @@ test "attrset pattern errors name the argument" {
     try std.testing.expectEqualStrings("function called with unexpected argument 'z'", ev.getTrace().message.?);
 }
 
+test "runtime errors use Nix's wording" {
+    var ev = try Engine.init(std.testing.allocator, .{ .worker_count = 0 });
+    defer ev.deinit();
+
+    try std.testing.expectError(error.MissingAttribute, ev.evaluate("(removeAttrs { x = 1; y = 2; } [ \"x\" ]).x"));
+    try std.testing.expectEqualStrings("attribute 'x' missing", ev.getTrace().message.?);
+
+    // A miss inside the selected value keeps its own name.
+    try std.testing.expectError(error.MissingAttribute, ev.evaluate("let s = { a = { }.b; }; in s.a"));
+    try std.testing.expectEqualStrings("attribute 'b' missing", ev.getTrace().message.?);
+
+    try std.testing.expectError(error.NotCallable, ev.evaluate("builtins.toJSON { __toString = 42; }"));
+    try std.testing.expectEqualStrings("attempt to call something which is not a function but an integer", ev.getTrace().message.?);
+
+    // `__toString`'s result is coerced weakly: an integer does not stringify.
+    try std.testing.expectError(error.TypeError, ev.evaluate("builtins.toJSON { __toString = self: self.x; x = 42; }"));
+    try std.testing.expectEqualStrings("cannot coerce int to a string", ev.getTrace().message.?);
+
+    // The second argument is checked even when the first is empty.
+    try std.testing.expectError(error.TypeError, ev.evaluate("builtins.intersectAttrs { } null"));
+    try std.testing.expectEqualStrings("expected a set, got null", ev.getTrace().message.?);
+
+    try std.testing.expectError(error.InvalidPathConcatenation, ev.evaluate("/. + builtins.toFile \"example\" \"\""));
+    try std.testing.expectEqualStrings("a string that refers to a store path cannot be appended to a path", ev.getTrace().message.?);
+}
+
 test "a dynamic attribute never merges into an existing one" {
     var ev = try Engine.init(std.testing.allocator, .{ .worker_count = 0 });
     defer ev.deinit();

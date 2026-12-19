@@ -480,8 +480,9 @@ const intersection_skew = 8;
 
 pub fn builtinIntersectAttrs(self: *VM, left_arg: Value, right_arg: Value) !Value {
     const left = try vm_force.forceValue(self, left_arg);
+    if (!left.isAttrs()) return vm_trace.typeErrorExpected(self, "a set", left);
     const right = try vm_force.forceValue(self, right_arg);
-    if (!left.isAttrs() or !right.isAttrs()) return error.TypeError;
+    if (!right.isAttrs()) return vm_trace.typeErrorExpected(self, "a set", right);
 
     const left_id = left.asObjectId();
     const right_id = right.asObjectId();

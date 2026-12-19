@@ -360,10 +360,16 @@ pub fn concatPathLike(self: *VM, left: Value, right: Value) !Value {
     } else raw_text_id;
 
     if (!right_like.isContextString()) return Value.path(text_id);
-    if (try hasStorePathContext(self, right_like)) return error.InvalidPathConcatenation;
+    if (try hasStorePathContext(self, right_like)) return storePathAppendedToPath(self);
     const ctx = (try self.heap.getContextString(right_like.asObjectId())).context;
     if (ctx.len() == 0) return Value.path(text_id);
     return Value.contextString(try self.heap.addContextString(text_id, ctx));
+}
+
+/// A path may not absorb a store-path reference; Nix's wording.
+fn storePathAppendedToPath(self: *VM) error{InvalidPathConcatenation} {
+    if (self.trace) |t| t.setMessageIfAbsent("a string that refers to a store path cannot be appended to a path") catch {};
+    return error.InvalidPathConcatenation;
 }
 
 pub fn concatStringLike(self: *VM, left: Value, right: Value) !Value {
@@ -710,7 +716,7 @@ pub fn concatStackPath(self: *VM, count: u32) !Value {
     if (ctx_parts == 0) return Value.path(text_id);
     if (ctx_parts == 1) {
         const v = self.stack[base + sole_ctx_idx];
-        if (try hasStorePathContext(self, v)) return error.InvalidPathConcatenation;
+        if (try hasStorePathContext(self, v)) return storePathAppendedToPath(self);
         const ctx = (try self.heap.getContextString(v.asObjectId())).context;
         if (ctx.len() == 0) return Value.path(text_id);
         return Value.contextString(try self.heap.addContextString(text_id, ctx));
@@ -724,7 +730,7 @@ pub fn concatStackPath(self: *VM, count: u32) !Value {
     while (i < count) : (i += 1) {
         const v = self.stack[base + i];
         if (v.isContextString()) {
-            if (try hasStorePathContext(self, v)) return error.InvalidPathConcatenation;
+            if (try hasStorePathContext(self, v)) return storePathAppendedToPath(self);
             const gc_roots = force.rootsBegin(self);
             defer force.rootsEnd(self, gc_roots);
             for (context.items) |e| force.rootKeep(self, e.value);

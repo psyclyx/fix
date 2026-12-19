@@ -203,10 +203,9 @@ fn peelFrom(self: *VM, value: Value, through_to_string: bool) anyerror!Peeled {
 }
 
 fn peeledEnd(self: *VM, value: Value, through_to_string: bool) !Peeled {
-    if (through_to_string and !isStringLikeValue(value)) {
-        try vm_trace.setErrorMessage(self, "`__toString` should return a string");
-        return error.TypeError;
-    }
+    // `__toString`'s result is coerced weakly, as Nix does: anything but a
+    // string or path fails the coercion (`42` is not stringified).
+    if (through_to_string and !isStringLikeValue(value)) return vm_trace.coercionError(self, value);
     return .{ .value = value, .through_to_string = through_to_string };
 }
 

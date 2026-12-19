@@ -174,7 +174,14 @@ pub fn getAttrValue(self: *VM, attrs_val: Value, name_id: InternId) !Value {
     defer prof.end(.get_attr_value, t);
     const attrs = try forceForAttrProj(self, attrs_val, name_id);
     if (!attrs.isAttrs()) return trace.typeErrorExpected(self, "attrs", attrs);
-    return cachedAttrLookupForced(self, attrs.asObjectId(), name_id);
+    const obj_id = attrs.asObjectId();
+    // Only the lookup's miss is this selection's "attribute missing"; a miss
+    // raised while forcing the found value belongs to another selection.
+    const raw = cachedAttrLookup(self, obj_id, name_id) catch |err| switch (err) {
+        error.MissingAttribute => return trace.missingAttribute(self, name_id),
+        else => return err,
+    };
+    return forceCachedAttr(self, obj_id, name_id, raw);
 }
 
 /// Look up `(obj_id, name_id)` via the per-worker attr cache and force it to
@@ -182,7 +189,10 @@ pub fn getAttrValue(self: *VM, attrs_val: Value, name_id: InternId) !Value {
 /// WHNF back into the thread-local cache slot so subsequent hits skip
 /// `forceValue` and thunk dereferencing completely.
 inline fn cachedAttrLookupForced(self: *VM, obj_id: types.ObjectId, name_id: InternId) !Value {
-    const raw = try cachedAttrLookup(self, obj_id, name_id);
+    return forceCachedAttr(self, obj_id, name_id, try cachedAttrLookup(self, obj_id, name_id));
+}
+
+inline fn forceCachedAttr(self: *VM, obj_id: types.ObjectId, name_id: InternId, raw: Value) !Value {
     if (!raw.isThunk()) return raw;
     const token = self.heap.token;
     const forced = try force.forceValue(self, raw);
