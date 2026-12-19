@@ -170,7 +170,23 @@ fn appendQueryAttrs(self: *VM, entries: *std.ArrayListUnmanaged(heap_mod.AttrEnt
         const separator = std.mem.indexOfScalar(u8, part, '=') orelse continue;
         const key = part[0..separator];
         const value = part[separator + 1 ..];
-        inline for (.{ "ref", "rev", "narHash", "dir", "host", "submodules", "shallow", "lastModified", "revCount" }) |known| {
+        if (std.mem.eql(u8, key, "submodules") or std.mem.eql(u8, key, "shallow")) {
+            // Matches Nix: only "1" is true; "0" and other values parse as false.
+            try entries.append(self.allocator, .{
+                .name = try self.intern.intern(key),
+                .value = Value.boolVal(std.mem.eql(u8, value, "1")),
+            });
+            continue;
+        }
+        if (std.mem.eql(u8, key, "lastModified") or std.mem.eql(u8, key, "revCount")) {
+            const parsed = std.fmt.parseInt(i64, value, 10) catch return error.InvalidFlakeRef;
+            try entries.append(self.allocator, .{
+                .name = try self.intern.intern(key),
+                .value = Value.int(parsed),
+            });
+            continue;
+        }
+        inline for (.{ "ref", "rev", "narHash", "dir", "host" }) |known| {
             if (std.mem.eql(u8, key, known)) {
                 try appendStringAttr(self, entries, key, value);
                 break;
@@ -184,11 +200,20 @@ fn appendQueryStrings(self: *VM, attrs_id: ObjectId, names: []const []const u8, 
 }
 
 fn appendQueryString(self: *VM, attrs_id: ObjectId, name: []const u8, out: *std.ArrayListUnmanaged(u8), first: *bool) !void {
-    const value = try optionalStringAttr(self, attrs_id, name) orelse return;
-    defer self.allocator.free(value);
+    const name_id = try self.intern.intern(name);
+    const raw = self.heap.getAttrValue(attrs_id, name_id) catch |err| switch (err) {
+        error.MissingAttribute => return,
+        else => return err,
+    };
+    const forced = try vm_force.forceValue(self, raw);
+    const text: []const u8 = if (forced.isBool()) blk: {
+        // Matches Nix's flakeRefToString: true renders as `=1`, false is omitted.
+        if (!forced.asBool()) return;
+        break :blk "1";
+    } else try strings.stringArg(self, forced);
     try out.append(self.allocator, if (first.*) '?' else '&');
     first.* = false;
     try out.appendSlice(self.allocator, name);
     try out.append(self.allocator, '=');
-    try out.appendSlice(self.allocator, value);
+    try out.appendSlice(self.allocator, text);
 }
