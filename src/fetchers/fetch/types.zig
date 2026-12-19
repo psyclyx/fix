@@ -49,6 +49,30 @@ pub const Reporter = struct {
     }
 };
 
+/// Why a fetch failed, in words: the specific fault a transport collapsed
+/// into one of the coarse `Fetch*` error names (which `retryable()` and
+/// callers switch on), plus whatever short context the transport had. A
+/// fixed buffer, so recording a failure never allocates on a path that may
+/// be failing for lack of memory; overlong text is truncated.
+pub const Failure = struct {
+    buffer: [512]u8 = undefined,
+    len: usize = 0,
+
+    pub fn set(self: *Failure, comptime fmt: []const u8, args: anytype) void {
+        var writer: std.Io.Writer = .fixed(&self.buffer);
+        writer.print(fmt, args) catch {};
+        self.len = writer.end;
+    }
+
+    pub fn clear(self: *Failure) void {
+        self.len = 0;
+    }
+
+    pub fn text(self: *const Failure) ?[]const u8 {
+        return if (self.len == 0) null else self.buffer[0..self.len];
+    }
+};
+
 pub const UrlResult = struct {
     path: []u8,
     hash: []u8,

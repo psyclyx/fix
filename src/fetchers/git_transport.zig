@@ -3,6 +3,7 @@
 const std = @import("std");
 const clock = @import("base").clock;
 const ziggit = @import("ziggit");
+const Failure = @import("fetch/types.zig").Failure;
 
 pub const Credentials = struct { username: []const u8, password: []const u8 };
 pub const Reporter = struct {
@@ -20,6 +21,9 @@ pub const Options = struct {
     /// host missing from it is refused, never silently trusted; see
     /// `hostKeyVerifier`.
     known_hosts: ?[]const u8 = null,
+    /// Filled with the specific fault behind a failed `materialize`, which
+    /// the returned error names only coarsely.
+    failure: ?*Failure = null,
     /// The ssh agent socket, usually `$SSH_AUTH_SOCK`. ziggit reads no
     /// environment of its own, so the caller supplies this. Null offers no
     /// agent credential, and an `ssh://` fetch that needs one then fails.
@@ -36,8 +40,9 @@ pub const Result = struct {
 
 /// Every fault this file reports through `materialize` or `snapshotLocal`,
 /// once whatever ziggit or the filesystem actually raised has been
-/// translated by `mapError`. `fetch_cache.zig`'s `retryable()` reads these
-/// names directly, so their meaning ("retry" vs. "do not retry") must stay
+/// translated by `mapError` at that boundary (`fail`); the functions under
+/// it propagate the raw names so `fail` can still say which one it was.
+/// `fetch_cache.zig`'s `retryable()` reads these names directly, so their meaning ("retry" vs. "do not retry") must stay
 /// exactly what it already is.
 const MaterializeError = error{
     FetchTransient,
@@ -76,34 +81,47 @@ pub fn snapshotLocal(
     rev: ?[]const u8,
     submodules: bool,
     shallow: bool,
-) !Result {
+    failure: ?*Failure,
+) MaterializeError!Result {
     var diag: ?ziggit.Diagnostic = null;
     defer if (diag) |*d| d.deinit(allocator);
+    return snapshotLocalRaw(allocator, io, repository_path, destination, rev, submodules, shallow, &diag) catch |err|
+        fail(err, diag, failure);
+}
 
-    var source_dir = std.Io.Dir.cwd().openDir(io, repository_path, .{ .iterate = true }) catch
-        return error.FetchGitFailed;
+fn snapshotLocalRaw(
+    allocator: std.mem.Allocator,
+    io: std.Io,
+    repository_path: []const u8,
+    destination: []const u8,
+    rev: ?[]const u8,
+    submodules: bool,
+    shallow: bool,
+    diag: *?ziggit.Diagnostic,
+) !Result {
+    var source_dir = try std.Io.Dir.cwd().openDir(io, repository_path, .{ .iterate = true });
     defer source_dir.close(io);
 
-    var repo = discoverRepository(allocator, io, source_dir, &diag) catch |err| return mapError(err);
+    var repo = try discoverRepository(allocator, io, source_dir, diag);
     defer repo.deinit();
 
     // Unpinned, a work tree is at its own HEAD. `resolveObject`'s default
     // prefers `refs/remotes/origin/HEAD`, which is right for the fetch cache's
     // clones but names the upstream tip in a user's checkout, so a local
     // commit would read as a dirty tree on the old revision.
-    const target = resolveObject(allocator, &repo, rev orelse "HEAD", null, &diag) catch |err| return err;
-    const commit_oid = ziggit.peel(allocator, &repo, target, .commit) catch |err| return mapError(err);
-    const commit_info = try readCommitInfo(allocator, &repo, commit_oid, &diag);
+    const target = resolveObject(allocator, &repo, rev orelse "HEAD", null, diag) catch |err| return err;
+    const commit_oid = try ziggit.peel(allocator, &repo, target, .commit);
+    const commit_info = try readCommitInfo(allocator, &repo, commit_oid, diag);
 
     try std.Io.Dir.cwd().createDirPath(io, destination);
     var dirty = false;
     if (rev != null) {
-        try exportCommit(allocator, io, &repo, commit_info.tree, repository_path, destination, submodules, &diag);
+        try exportCommit(allocator, io, &repo, commit_info.tree, repository_path, destination, submodules, diag);
     } else {
         try copyTrackedWorktree(allocator, io, &repo, repository_path, destination, submodules);
         dirty = !(try snapshotTreeOid(allocator, io, &repo, destination)).eql(commit_info.tree);
     }
-    var result = try resultFromCommit(allocator, &repo, commit_oid, commit_info.committer_when, shallow, &diag);
+    var result = try resultFromCommit(allocator, &repo, commit_oid, commit_info.committer_when, shallow, diag);
     result.dirty = dirty;
     return result;
 }
@@ -119,7 +137,7 @@ fn snapshotTreeOid(allocator: std.mem.Allocator, io: std.Io, repo: *ziggit.Repos
     defer items.deinit(allocator);
     var index_opt: ?ziggit.WorktreeIndex = ziggit.WorktreeIndex.open(allocator, io, repo.layout.git_dir, repo.format) catch |err| switch (err) {
         error.IndexNotFound => null,
-        else => return mapError(err),
+        else => return err,
     };
     defer if (index_opt) |*index| index.deinit();
     if (index_opt) |index| for (index.entries) |entry| {
@@ -136,13 +154,13 @@ fn snapshotTreeOid(allocator: std.mem.Allocator, io: std.Io, repo: *ziggit.Repos
         const mode: ziggit.FileMode = switch (stat.kind) {
             .sym_link => blk: {
                 var target_buffer: [std.fs.max_path_bytes]u8 = undefined;
-                const length = std.Io.Dir.readLinkAbsolute(io, path, &target_buffer) catch return error.FetchGitFailed;
+                const length = try std.Io.Dir.readLinkAbsolute(io, path, &target_buffer);
                 hasher.update(std.fmt.bufPrint(&header_buf, "blob {d}\x00", .{length}) catch unreachable);
                 hasher.update(target_buffer[0..length]);
                 break :blk .symlink;
             },
             .file => blk: {
-                var file = std.Io.Dir.cwd().openFile(io, path, .{}) catch return error.FetchGitFailed;
+                var file = try std.Io.Dir.cwd().openFile(io, path, .{});
                 defer file.close(io);
                 hasher.update(std.fmt.bufPrint(&header_buf, "blob {d}\x00", .{stat.size}) catch unreachable);
                 var read_buffer: [8192]u8 = undefined;
@@ -150,7 +168,7 @@ fn snapshotTreeOid(allocator: std.mem.Allocator, io: std.Io, repo: *ziggit.Repos
                 while (true) {
                     const chunk = reader.interface.peekGreedy(1) catch |err| switch (err) {
                         error.EndOfStream => break,
-                        else => return error.FetchGitFailed,
+                        error.ReadFailed => return reader.err orelse error.ReadFailed,
                     };
                     hasher.update(chunk);
                     reader.interface.toss(chunk.len);
@@ -234,22 +252,40 @@ pub fn materialize(
     shallow: bool,
     refresh: bool,
     options: Options,
-) !Result {
+) MaterializeError!Result {
     var diag: ?ziggit.Diagnostic = null;
     defer if (diag) |*d| d.deinit(allocator);
+    return materializeRaw(allocator, io, url, path, rev, ref_name, submodules, all_refs, shallow, refresh, options, &diag) catch |err|
+        fail(err, diag, options.failure);
+}
 
+fn materializeRaw(
+    allocator: std.mem.Allocator,
+    io: std.Io,
+    url: []const u8,
+    path: []const u8,
+    rev: ?[]const u8,
+    ref_name: ?[]const u8,
+    submodules: bool,
+    all_refs: bool,
+    shallow: bool,
+    refresh: bool,
+    options: Options,
+    diag: *?ziggit.Diagnostic,
+) !Result {
     try std.Io.Dir.cwd().createDirPath(io, path);
     var work_dir = try std.Io.Dir.cwd().openDir(io, path, .{ .iterate = true });
     defer work_dir.close(io);
 
     var created = false;
-    var repo = openRepositoryAt(allocator, io, work_dir, &diag) catch |err| switch (err) {
+    var repo = openRepositoryAt(allocator, io, work_dir, diag) catch |err| switch (err) {
         error.NotARepository => blk: {
-            ziggit.Repository.init(allocator, io, work_dir, .{}) catch |init_err| return mapError(init_err);
+            clearDiagnostic(allocator, diag);
+            try ziggit.Repository.init(allocator, io, work_dir, .{});
             created = true;
-            break :blk openRepositoryAt(allocator, io, work_dir, &diag) catch |reopen_err| return mapError(reopen_err);
+            break :blk try openRepositoryAt(allocator, io, work_dir, diag);
         },
-        else => return mapError(err),
+        else => return err,
     };
     defer repo.deinit();
 
@@ -282,26 +318,26 @@ pub fn materialize(
     defer allocator.free(refspec_text);
 
     if (created) {
-        repo.createRemote("origin", url, refspec_text) catch |err| return mapError(err);
-        try fetchTargeted(allocator, io, &repo, url, refspec_text, rev, ref_name, all_refs, shallow, transport_options, ssh_options, &diag);
+        try repo.createRemote("origin", url, refspec_text);
+        try fetchTargeted(allocator, io, &repo, url, refspec_text, rev, ref_name, all_refs, shallow, transport_options, ssh_options, diag);
     } else if (refresh) {
-        try fetchTargeted(allocator, io, &repo, url, refspec_text, rev, ref_name, all_refs, shallow, transport_options, ssh_options, &diag);
+        try fetchTargeted(allocator, io, &repo, url, refspec_text, rev, ref_name, all_refs, shallow, transport_options, ssh_options, diag);
     }
 
-    const target = resolveObject(allocator, &repo, rev, ref_name, &diag) catch |err| return err;
-    const commit_oid = ziggit.peel(allocator, &repo, target, .commit) catch |err| return mapError(err);
-    const commit_info = try readCommitInfo(allocator, &repo, commit_oid, &diag);
+    const target = resolveObject(allocator, &repo, rev, ref_name, diag) catch |err| return err;
+    const commit_oid = try ziggit.peel(allocator, &repo, target, .commit);
+    const commit_info = try readCommitInfo(allocator, &repo, commit_oid, diag);
 
-    ziggit.checkoutTree(allocator, io, &repo.odb, work_dir, commit_info.tree, checkout_strategy, &diag) catch |err| return mapError(err);
+    try ziggit.checkoutTree(allocator, io, &repo.odb, work_dir, commit_info.tree, checkout_strategy, diag);
     // No reflog message: a fresh clone's repository carries no configured
     // committer (see `Repository.OpenOptions.committer`), and asking for one
     // anyway would turn every materialize into `error.NoCommitterIdentity`.
-    repo.refs.setHeadDetached(commit_oid, null, &diag) catch |err| return mapError(err);
+    try repo.refs.setHeadDetached(commit_oid, null, diag);
     if (submodules) {
-        try updateSubmodules(allocator, io, &repo, work_dir, transport_options, ssh_options, &diag);
+        try updateSubmodules(allocator, io, &repo, work_dir, transport_options, ssh_options, diag);
     }
 
-    return resultFromCommit(allocator, &repo, commit_oid, commit_info.committer_when, shallow, &diag);
+    return resultFromCommit(allocator, &repo, commit_oid, commit_info.committer_when, shallow, diag);
 }
 
 /// Opens the repository that contains `dir`, walking up as `git` does.
@@ -372,11 +408,11 @@ fn readCommitInfo(
     oid: ziggit.Oid,
     diag: ?*?ziggit.Diagnostic,
 ) !CommitInfo {
-    const bytes = repo.odb.readAlloc(allocator, oid, max_commit_object_len, diag) catch |err| return mapError(err);
+    const bytes = try repo.odb.readAlloc(allocator, oid, max_commit_object_len, diag);
     defer allocator.free(bytes);
     var commit = ziggit.Commit.parse(allocator, repo.format, bytes) catch |err| switch (err) {
         error.OutOfMemory => return error.OutOfMemory,
-        error.CorruptCommit => return error.FetchGitFailed,
+        error.CorruptCommit => return error.CorruptCommit,
     };
     defer commit.deinit(allocator);
     return .{ .tree = commit.tree, .committer_when = commit.committer.when };
@@ -402,10 +438,10 @@ fn resultFromCommit(
     // the -1 sentinel so `revCount` can fail lazily on use, as in Nix.
     result.rev_count = if (shallow)
         0
-    else if (repo.isShallow(diag) catch |err| return mapError(err))
+    else if (try repo.isShallow(diag))
         -1
     else
-        @intCast(ziggit.countReachable(allocator, repo, commit_oid) catch |err| return mapError(err));
+        @intCast(try ziggit.countReachable(allocator, repo, commit_oid));
     result.last_modified = committer_when;
     result.last_modified_date = clock.formatUtc(result.last_modified);
     return result;
@@ -427,7 +463,7 @@ fn copyTrackedWorktree(
         // been staged in, not a fault: there is simply nothing tracked to
         // copy.
         error.IndexNotFound => return,
-        else => return mapError(err),
+        else => return err,
     };
     defer index.deinit();
 
@@ -503,11 +539,11 @@ fn exportTree(
     submodules: bool,
     diag: ?*?ziggit.Diagnostic,
 ) anyerror!void {
-    const bytes = repo.odb.readAlloc(allocator, tree_oid, max_tree_object_len, diag) catch |err| return mapError(err);
+    const bytes = try repo.odb.readAlloc(allocator, tree_oid, max_tree_object_len, diag);
     defer allocator.free(bytes);
     var tree = ziggit.Tree.parse(allocator, repo.format, bytes) catch |err| switch (err) {
         error.OutOfMemory => return error.OutOfMemory,
-        error.CorruptTree => return error.FetchGitFailed,
+        error.CorruptTree => return error.CorruptTree,
     };
     defer tree.deinit(allocator);
 
@@ -528,22 +564,22 @@ fn exportTree(
             .blob, .blob_executable => {
                 const parent = std.fs.path.dirname(destination) orelse destination_root;
                 try std.Io.Dir.cwd().createDirPath(io, parent);
-                var file = std.Io.Dir.cwd().createFile(io, destination, .{
+                var file = try std.Io.Dir.cwd().createFile(io, destination, .{
                     .permissions = if (entry.mode == .blob_executable) .executable_file else .default_file,
-                }) catch return error.FetchGitFailed;
+                });
                 defer file.close(io);
                 // Streamed straight from the object database into the
                 // destination file: the libgit2 version read a whole blob
                 // into memory first, which spiked on a large file.
                 var write_buffer: [8192]u8 = undefined;
                 var writer = file.writer(io, &write_buffer);
-                _ = repo.odb.read(entry.oid, &writer.interface, diag) catch |err| return mapError(err);
-                writer.end() catch return error.FetchGitFailed;
+                _ = try repo.odb.read(entry.oid, &writer.interface, diag);
+                writer.end() catch return writer.err orelse error.WriteFailed;
             },
             .symlink => {
                 const parent = std.fs.path.dirname(destination) orelse destination_root;
                 try std.Io.Dir.cwd().createDirPath(io, parent);
-                const link_target = repo.odb.readAlloc(allocator, entry.oid, max_symlink_target_len, diag) catch |err| return mapError(err);
+                const link_target = try repo.odb.readAlloc(allocator, entry.oid, max_symlink_target_len, diag);
                 defer allocator.free(link_target);
                 // Same as copyTrackedWorktree: git stores relative targets verbatim.
                 try std.Io.Dir.cwd().symLink(io, link_target, destination, .{});
@@ -586,6 +622,7 @@ fn fetchTargeted(
 ) !void {
     attemptFetch(allocator, io, repo, url, refspec_text, shallow, transport_options, ssh_options, diag) catch |err| {
         if (rev == null or all_refs) return err;
+        clearDiagnostic(allocator, diag);
         const fallback_text = try fetchRefspec(allocator, null, ref_name, false);
         defer allocator.free(fallback_text);
         try attemptFetch(allocator, io, repo, url, fallback_text, shallow, transport_options, ssh_options, diag);
@@ -595,7 +632,7 @@ fn fetchTargeted(
 /// One fetch attempt for a single refspec. `ziggit.fetch` can return
 /// successfully while one matched refspec still failed to update its local
 /// ref, so a clean return is not enough; `result.firstFailure()` is checked
-/// too, and either kind of failure is reported through `mapError`.
+/// too, and either kind of failure is returned under ziggit's own name.
 fn attemptFetch(
     allocator: std.mem.Allocator,
     io: std.Io,
@@ -611,12 +648,12 @@ fn attemptFetch(
     defer refspec.deinit(allocator);
     const refspecs = [_]ziggit.Refspec{refspec};
 
-    var result = ziggit.fetch(allocator, io, repo, url, .{
+    var result = try ziggit.fetch(allocator, io, repo, url, .{
         .refspecs = &refspecs,
         .depth = if (shallow) 1 else null,
         .transport = transport_options,
         .ssh = ssh_options,
-    }, diag) catch |err| return mapError(err);
+    }, diag);
     defer result.deinit(allocator);
 
     if (result.firstFailure()) |failure| {
@@ -624,8 +661,9 @@ fn attemptFetch(
             // `firstFailure` never returns one of these; it only ever
             // returns the first entry that is NOT one of them.
             .updated, .up_to_date => unreachable,
-            .rejected_non_fast_forward, .symbolic_ref_unchanged => error.FetchGitFailed,
-            .failed => |err| mapError(err),
+            .rejected_non_fast_forward => error.RefUpdateRejectedNonFastForward,
+            .symbolic_ref_unchanged => error.RefUpdateSymbolicRefUnchanged,
+            .failed => |err| err,
         };
     }
 }
@@ -647,7 +685,7 @@ fn updateSubmodules(
     defer refspec.deinit(allocator);
     const refspecs = [_]ziggit.Refspec{refspec};
 
-    ziggit.updateAll(allocator, io, repo, worktree, .{
+    try ziggit.updateAll(allocator, io, repo, worktree, .{
         .recursive = true,
         .fetch = .{
             .refspecs = &refspecs,
@@ -655,7 +693,7 @@ fn updateSubmodules(
             .ssh = ssh_options,
         },
         .strategy = checkout_strategy,
-    }, diag) catch |err| return mapError(err);
+    }, diag);
 }
 
 /// The single refspec Nix fetches: everything under `allRefs`, the pinned rev
@@ -712,7 +750,7 @@ fn resolveObject(
             // this one candidate; propagate rather than silently trying
             // the next one.
             error.OutOfMemory => return err,
-            else => {},
+            else => clearDiagnostic(allocator, diag),
         }
     }
     return error.FetchGitRevisionNotFound;
@@ -788,8 +826,51 @@ fn timeoutMilliseconds(seconds: u32) u32 {
 /// gave this file one opaque class for almost every fault; ziggit gives
 /// named faults instead, but not every one of them earns its own retry
 /// policy.
+/// The boundary of `materialize` and `snapshotLocal`: map `err` to the
+/// coarse name callers switch on, and when that mapping drops information,
+/// record the original name (plus ziggit's diagnostic, if it left one) in
+/// `failure` so the user sees why the fetch failed.
+fn fail(err: anyerror, diag: ?ziggit.Diagnostic, failure: ?*Failure) MaterializeError {
+    const mapped = mapError(err);
+    if (failure) |sink| {
+        if (mapped == err) {
+            sink.clear();
+        } else if (diag) |d| {
+            sink.set("{s} ({s}{s}{s}{s}{s})", .{
+                @errorName(err),
+                @tagName(d.kind),
+                if (d.detail != null) ": " else "",
+                d.detail orelse "",
+                if (d.path != null) " at " else "",
+                d.path orelse "",
+            });
+        } else {
+            sink.set("{s}", .{@errorName(err)});
+        }
+    }
+    return mapped;
+}
+
+/// Clears a diagnostic left by a fault that was handled, so a later fault
+/// that reports none is not described by the stale one.
+fn clearDiagnostic(allocator: std.mem.Allocator, diag: ?*?ziggit.Diagnostic) void {
+    const slot = diag orelse return;
+    if (slot.*) |*d| d.deinit(allocator);
+    slot.* = null;
+}
+
 fn mapError(err: anyerror) MaterializeError {
-    if (err == error.OutOfMemory) return error.OutOfMemory;
+    switch (err) {
+        error.OutOfMemory,
+        error.FetchTransient,
+        error.FetchGitFailed,
+        error.FetchGitRevisionNotFound,
+        error.FetchTlsVerificationFailed,
+        error.FetchGitUnsupportedHash,
+        error.FetchGitNotFound,
+        => return @errorCast(err),
+        else => {},
+    }
 
     return switch (err) {
         error.NetworkFailed,
@@ -928,6 +1009,35 @@ test "ziggit clone, refresh, checkout, and metadata" {
     try testing.expectEqual(@as(i64, 2), second.rev_count);
 }
 
+test "a failed fetch names the fault its coarse error stands for" {
+    const testing = std.testing;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    // A source that does not exist: an existing directory with no
+    // repository of its own would be found inside whatever checkout holds
+    // the test's temporary directory.
+    const root = try tmp.dir.realPathFileAlloc(testing.io, ".", testing.allocator);
+    defer testing.allocator.free(root);
+    const source = try std.fs.path.join(testing.allocator, &.{ root, "missing" });
+    defer testing.allocator.free(source);
+    const url = try std.fmt.allocPrint(testing.allocator, "file://{s}", .{source});
+    defer testing.allocator.free(url);
+    const clone_path = try std.fs.path.join(testing.allocator, &.{ root, "clone" });
+    defer testing.allocator.free(clone_path);
+    const dest = try std.fs.path.join(testing.allocator, &.{ root, "dest" });
+    defer testing.allocator.free(dest);
+
+    var failure: Failure = .{};
+    try testing.expectError(error.FetchGitFailed, snapshotLocal(testing.allocator, testing.io, source, dest, null, false, false, &failure));
+    try testing.expectEqualStrings("FileNotFound", failure.text().?);
+
+    failure = .{};
+    const result = materialize(testing.allocator, testing.io, url, clone_path, null, null, false, false, false, true, .{ .failure = &failure });
+    try testing.expect(std.meta.isError(result));
+    try testing.expect(failure.text() != null);
+    try testing.expect(!std.mem.startsWith(u8, failure.text().?, "Fetch"));
+}
+
 test "materialize keeps raw blob bytes under gitattributes filters" {
     const testing = std.testing;
     var tmp = testing.tmpDir(.{});
@@ -1054,7 +1164,7 @@ test "shallow snapshots skip revCount; a truncated history reports the sentinel"
 
     const full_dest = try std.fs.path.join(testing.allocator, &.{ root, "full" });
     defer testing.allocator.free(full_dest);
-    const full = try snapshotLocal(testing.allocator, testing.io, source, full_dest, null, false, false);
+    const full = try snapshotLocal(testing.allocator, testing.io, source, full_dest, null, false, false, null);
     try testing.expectEqual(@as(i64, 1), full.rev_count);
     // Proves `copyTrackedWorktree` ran. Without this the whole test passes
     // against a snapshot that copied nothing, which it did while ziggit had
@@ -1063,7 +1173,7 @@ test "shallow snapshots skip revCount; a truncated history reports the sentinel"
 
     const shallow_dest = try std.fs.path.join(testing.allocator, &.{ root, "shallow" });
     defer testing.allocator.free(shallow_dest);
-    const shallow = try snapshotLocal(testing.allocator, testing.io, source, shallow_dest, null, false, true);
+    const shallow = try snapshotLocal(testing.allocator, testing.io, source, shallow_dest, null, false, true, null);
     try testing.expectEqual(@as(i64, 0), shallow.rev_count);
     try testing.expectEqualStrings(&full.rev, &shallow.rev);
 
@@ -1073,11 +1183,11 @@ test "shallow snapshots skip revCount; a truncated history reports the sentinel"
     try tmp.dir.writeFile(testing.io, .{ .sub_path = "source/.git/shallow", .data = shallow_marker });
     const truncated_dest = try std.fs.path.join(testing.allocator, &.{ root, "truncated" });
     defer testing.allocator.free(truncated_dest);
-    const truncated = try snapshotLocal(testing.allocator, testing.io, source, truncated_dest, null, false, false);
+    const truncated = try snapshotLocal(testing.allocator, testing.io, source, truncated_dest, null, false, false, null);
     try testing.expectEqual(@as(i64, -1), truncated.rev_count);
     const allowed_dest = try std.fs.path.join(testing.allocator, &.{ root, "allowed" });
     defer testing.allocator.free(allowed_dest);
-    const allowed = try snapshotLocal(testing.allocator, testing.io, source, allowed_dest, null, false, true);
+    const allowed = try snapshotLocal(testing.allocator, testing.io, source, allowed_dest, null, false, true, null);
     try testing.expectEqual(@as(i64, 0), allowed.rev_count);
 }
 
@@ -1183,7 +1293,7 @@ test "an unpinned snapshot keeps dirty tracked edits and excludes untracked file
 
     const dest = try std.fs.path.join(testing.allocator, &.{ root, "snapshot" });
     defer testing.allocator.free(dest);
-    _ = try snapshotLocal(testing.allocator, testing.io, source, dest, null, false, false);
+    _ = try snapshotLocal(testing.allocator, testing.io, source, dest, null, false, false, null);
 
     try expectSnapshotFile(testing.allocator, testing.io, dest, "tracked", "dirty");
 
@@ -1217,7 +1327,7 @@ test "snapshotLocal keeps a relative tracked symlink without panicking" {
 
     const dest = try std.fs.path.join(testing.allocator, &.{ root, "snapshot" });
     defer testing.allocator.free(dest);
-    _ = try snapshotLocal(testing.allocator, testing.io, source, dest, null, false, false);
+    _ = try snapshotLocal(testing.allocator, testing.io, source, dest, null, false, false, null);
 
     try expectSnapshotFile(testing.allocator, testing.io, dest, "a.txt", "hi\n");
 
@@ -1263,7 +1373,7 @@ test "an unpinned snapshot reports dirty only for tracked changes" {
         }
         const dest = try std.fs.path.join(testing.allocator, &.{ root, case.name });
         defer testing.allocator.free(dest);
-        const result = try snapshotLocal(testing.allocator, testing.io, source, dest, null, false, false);
+        const result = try snapshotLocal(testing.allocator, testing.io, source, dest, null, false, false, null);
         testing.expectEqual(case.dirty, result.dirty) catch |err| {
             std.debug.print("case {s}\n", .{case.name});
             return err;
@@ -1285,7 +1395,7 @@ test "an unpinned snapshot of a clone reports its own HEAD, not origin's" {
 
     const first_dest = try std.fs.path.join(testing.allocator, &.{ root, "first" });
     defer testing.allocator.free(first_dest);
-    const first = try snapshotLocal(testing.allocator, testing.io, source, first_dest, null, false, false);
+    const first = try snapshotLocal(testing.allocator, testing.io, source, first_dest, null, false, false, null);
 
     // As after `git clone`: origin's HEAD stays on the cloned tip while a
     // local commit moves HEAD on.
@@ -1298,7 +1408,7 @@ test "an unpinned snapshot of a clone reports its own HEAD, not origin's" {
 
     const second_dest = try std.fs.path.join(testing.allocator, &.{ root, "second" });
     defer testing.allocator.free(second_dest);
-    const second = try snapshotLocal(testing.allocator, testing.io, source, second_dest, null, false, false);
+    const second = try snapshotLocal(testing.allocator, testing.io, source, second_dest, null, false, false, null);
     try testing.expect(!std.mem.eql(u8, &first.rev, &second.rev));
     try testing.expect(!second.dirty);
 }

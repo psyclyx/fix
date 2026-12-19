@@ -85,6 +85,7 @@ pub const FetchCache = struct {
     pub const TarballSpec = fetch_types.TarballSpec;
     pub const MercurialSpec = fetch_types.MercurialSpec;
     pub const Reporter = fetch_types.Reporter;
+    pub const Failure = fetch_types.Failure;
     pub const UrlResult = fetch_types.UrlResult;
     pub const TarballNar = fetch_types.TarballNar;
     pub const TarballResult = fetch_types.TarballResult;
@@ -322,11 +323,13 @@ pub const FetchCache = struct {
         return std.fs.path.join(self.allocator, &.{ cwd, ".zig-cache", "fix" });
     }
 
-    pub fn fetchGit(self: *FetchCache, files: *FileCache, spec: GitSpec, reporter: ?Reporter) !GitResult {
+    /// On failure, `failure` (when given) says which fault the returned
+    /// coarse error stands for.
+    pub fn fetchGit(self: *FetchCache, files: *FileCache, spec: GitSpec, reporter: ?Reporter, failure: ?*Failure) !GitResult {
         if (localFetchPath(spec.url)) |path| {
-            return self.localGit(files, path, spec);
+            return self.localGit(files, path, spec, failure);
         }
-        return self.remoteGit(files, spec, reporter);
+        return self.remoteGit(files, spec, reporter, failure);
     }
 
     pub fn fetchUrl(self: *FetchCache, files: *FileCache, spec: UrlSpec, reporter: ?Reporter) !UrlResult {
@@ -902,7 +905,7 @@ pub const FetchCache = struct {
         return std.fs.path.join(self.allocator, &.{ dir, name });
     }
 
-    fn localGit(self: *FetchCache, files: *FileCache, path: []const u8, spec: GitSpec) !GitResult {
+    fn localGit(self: *FetchCache, files: *FileCache, path: []const u8, spec: GitSpec, failure: ?*Failure) !GitResult {
         const io = self.io orelse return error.FetchIoUnavailable;
         const root = try self.cacheRootDir(io);
         defer self.allocator.free(root);
@@ -912,7 +915,7 @@ pub const FetchCache = struct {
         const staging = try self.uniqueStagingPath(snapshots, ".snapshot");
         defer self.allocator.free(staging);
         errdefer std.Io.Dir.cwd().deleteTree(io, staging) catch {};
-        const metadata = try git_transport.snapshotLocal(self.allocator, io, path, staging, spec.rev, spec.submodules, spec.shallow);
+        const metadata = try git_transport.snapshotLocal(self.allocator, io, path, staging, spec.rev, spec.submodules, spec.shallow, failure);
         const digest = try nar.hashPathDigest(self.allocator, files, staging);
         const encoded = std.fmt.bytesToHex(digest, .lower);
         const snapshot = try std.fs.path.join(self.allocator, &.{ snapshots, encoded[0..32], "source" });
@@ -933,7 +936,7 @@ pub const FetchCache = struct {
         return self.gitResultFromTransport(snapshot, metadata, spec.submodules);
     }
 
-    fn remoteGit(self: *FetchCache, _: *FileCache, spec: GitSpec, reporter: ?Reporter) !GitResult {
+    fn remoteGit(self: *FetchCache, _: *FileCache, spec: GitSpec, reporter: ?Reporter, failure: ?*Failure) !GitResult {
         const io = self.io orelse return error.FetchIoUnavailable;
         const path = try self.remoteGitPath(io, spec);
         defer self.allocator.free(path);
@@ -974,6 +977,7 @@ pub const FetchCache = struct {
                 .stalled_timeout_seconds = self.stalled_timeout_seconds,
                 .known_hosts = self.ssh_known_hosts,
                 .ssh_auth_sock = self.ssh_auth_sock,
+                .failure = failure,
             }) catch |err| {
                 if (staging) |value| std.Io.Dir.cwd().deleteTree(io, value) catch {};
                 // A pinned object may not have been in an older shallow/cache
@@ -999,6 +1003,7 @@ pub const FetchCache = struct {
                 .stalled_timeout_seconds = self.stalled_timeout_seconds,
                 .known_hosts = self.ssh_known_hosts,
                 .ssh_auth_sock = self.ssh_auth_sock,
+                .failure = failure,
             });
         }
         if (refresh) try self.writeTimestamp(io, marker);

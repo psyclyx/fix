@@ -203,6 +203,7 @@ pub fn offloadFetch(self: *VM, comptime operation: FetchOperation, spec: anytype
         observer: observ.Observer,
         res: Res = undefined,
         err: ?anyerror = null,
+        failure: FetchService.Failure = .{},
 
         fn run(p: *anyopaque) void {
             const c: *@This() = @ptrCast(@alignCast(p));
@@ -215,7 +216,7 @@ pub fn offloadFetch(self: *VM, comptime operation: FetchOperation, spec: anytype
             c.res = switch (operation) {
                 .url => c.fetchers.fetchUrl(c.files, c.spec, reporter),
                 .tarball => c.fetchers.fetchTarball(c.files, c.spec, reporter),
-                .git => c.fetchers.fetchGit(c.files, c.spec, reporter),
+                .git => c.fetchers.fetchGit(c.files, c.spec, reporter, &c.failure),
                 .mercurial => c.fetchers.fetchMercurial(c.files, c.spec, reporter),
             } catch |e| {
                 c.err = e;
@@ -239,7 +240,10 @@ pub fn offloadFetch(self: *VM, comptime operation: FetchOperation, spec: anytype
         Cell.run(&cell);
     if (cell.err) |e| {
         if (comptime @hasField(@TypeOf(spec), "url")) {
-            const message = try std.fmt.allocPrint(self.allocator, "fetching '{s}' failed: {s}", .{ spec.url, @errorName(e) });
+            const message = if (cell.failure.text()) |cause|
+                try std.fmt.allocPrint(self.allocator, "fetching '{s}' failed: {s}: {s}", .{ spec.url, @errorName(e), cause })
+            else
+                try std.fmt.allocPrint(self.allocator, "fetching '{s}' failed: {s}", .{ spec.url, @errorName(e) });
             defer self.allocator.free(message);
             try vm_trace.setErrorMessage(self, message);
         }
