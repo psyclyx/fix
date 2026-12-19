@@ -501,6 +501,9 @@ fn gitFileRef(alloc: std.mem.Allocator, io: std.Io, path: []const u8) !?[]u8 {
         if (pathExists(io, dot_git)) break;
         root = std.fs.path.dirname(root) orelse return null;
     }
+    // Nix fetches an unborn checkout as git+file too, but the git transport has
+    // no revision to fetch there; keep the plain path ref that used to work.
+    if (!hasResolvedHead(alloc, io, root)) return null;
     var out: std.ArrayListUnmanaged(u8) = .empty;
     errdefer out.deinit(alloc);
     try out.print(alloc, "git+file://{s}", .{root});
@@ -514,6 +517,56 @@ fn gitFileRef(alloc: std.mem.Allocator, io: std.Io, path: []const u8) !?[]u8 {
     defer alloc.free(shallow);
     if (pathExists(io, shallow)) try out.print(alloc, "{c}shallow=1", .{sep});
     return try out.toOwnedSlice(alloc);
+}
+
+/// Whether the work tree at `root` has a HEAD the git transport can fetch.
+/// `git init` leaves HEAD symbolic (`ref: refs/heads/main`) with no ref behind
+/// it. Anything this cannot prove resolvable (unborn, empty, garbage, an
+/// unreadable `.git`) answers false, so a broken repository degrades to a path
+/// ref instead of a failed fetch. A `.git` file (linked work tree, submodule)
+/// names its own gitdir and is trusted.
+fn hasResolvedHead(alloc: std.mem.Allocator, io: std.Io, root: []const u8) bool {
+    const git_dir = std.fs.path.join(alloc, &.{ root, ".git" }) catch return false;
+    defer alloc.free(git_dir);
+    const stat = std.Io.Dir.cwd().statFile(io, git_dir, .{}) catch return false;
+    switch (stat.kind) {
+        .directory => {},
+        .file => return true,
+        else => return false,
+    }
+
+    const head_path = std.fs.path.join(alloc, &.{ git_dir, "HEAD" }) catch return false;
+    defer alloc.free(head_path);
+    const head_raw = std.Io.Dir.cwd().readFileAlloc(io, head_path, alloc, .limited(4096)) catch return false;
+    defer alloc.free(head_raw);
+    const head = std.mem.trim(u8, head_raw, " \t\r\n");
+
+    if (std.mem.startsWith(u8, head, "ref: ")) {
+        const ref = std.mem.trim(u8, head["ref: ".len..], " \t");
+        if (ref.len == 0) return false;
+        const loose = std.fs.path.join(alloc, &.{ git_dir, ref }) catch return false;
+        defer alloc.free(loose);
+        if (pathExists(io, loose)) return true;
+
+        const packed_path = std.fs.path.join(alloc, &.{ git_dir, "packed-refs" }) catch return false;
+        defer alloc.free(packed_path);
+        const packed_refs = std.Io.Dir.cwd().readFileAlloc(io, packed_path, alloc, .limited(64 << 20)) catch return false;
+        defer alloc.free(packed_refs);
+        var lines = std.mem.splitScalar(u8, packed_refs, '\n');
+        while (lines.next()) |line| {
+            const entry = std.mem.trim(u8, line, " \t\r");
+            if (entry.len == 0 or entry[0] == '#' or entry[0] == '^') continue;
+            const space = std.mem.indexOfScalar(u8, entry, ' ') orelse continue;
+            if (std.mem.eql(u8, std.mem.trim(u8, entry[space + 1 ..], " \t"), ref)) return true;
+        }
+        return false;
+    }
+
+    // Detached HEAD: only a full object id (SHA-1 or SHA-256) proves there is
+    // a revision.
+    if (head.len != 40 and head.len != 64) return false;
+    for (head) |c| if (!std.ascii.isHex(c)) return false;
+    return true;
 }
 
 fn pathExists(io: std.Io, path: []const u8) bool {
@@ -609,8 +662,10 @@ test "a path inside a git checkout resolves to git+file with dir" {
     const testing = std.testing;
     var tmp = testing.tmpDir(.{});
     defer tmp.cleanup();
-    try tmp.dir.createDirPath(testing.io, "repo/.git");
+    try tmp.dir.createDirPath(testing.io, "repo/.git/refs/heads");
     try tmp.dir.createDirPath(testing.io, "repo/sub/flake");
+    try tmp.dir.writeFile(testing.io, .{ .sub_path = "repo/.git/HEAD", .data = "ref: refs/heads/main\n" });
+    try tmp.dir.writeFile(testing.io, .{ .sub_path = "repo/.git/refs/heads/main", .data = "6b9e77a289bf1270bc129dedbfe779c8007a0fb1\n" });
     const root = try tmp.dir.realPathFileAlloc(testing.io, "repo", testing.allocator);
     defer testing.allocator.free(root);
     const sub = try std.fs.path.join(testing.allocator, &.{ root, "sub", "flake" });
@@ -628,4 +683,37 @@ test "a path inside a git checkout resolves to git+file with dir" {
     const want_nested = try std.fmt.allocPrint(testing.allocator, "git+file://{s}?dir=sub/flake&shallow=1", .{root});
     defer testing.allocator.free(want_nested);
     try testing.expectEqualStrings(want_nested, nested);
+}
+
+test "an unborn git checkout stays a path ref" {
+    const testing = std.testing;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    // `git init` with nothing committed: HEAD names a branch with no ref.
+    try tmp.dir.createDirPath(testing.io, "repo/.git/refs/heads");
+    try tmp.dir.writeFile(testing.io, .{ .sub_path = "repo/.git/HEAD", .data = "ref: refs/heads/main\n" });
+    const root = try tmp.dir.realPathFileAlloc(testing.io, "repo", testing.allocator);
+    defer testing.allocator.free(root);
+    try testing.expectEqual(null, try gitFileRef(testing.allocator, testing.io, root));
+
+    // A ref that lives only in packed-refs resolves.
+    try tmp.dir.writeFile(testing.io, .{ .sub_path = "repo/.git/packed-refs", .data = "# pack-refs with: peeled fully-peeled sorted\n6b9e77a289bf1270bc129dedbfe779c8007a0fb1 refs/heads/main\n" });
+    const packed_ref = (try gitFileRef(testing.allocator, testing.io, root)).?;
+    testing.allocator.free(packed_ref);
+
+    // A detached HEAD needs a full object id; garbage stays a path.
+    try tmp.dir.deleteFile(testing.io, "repo/.git/packed-refs");
+    try tmp.dir.writeFile(testing.io, .{ .sub_path = "repo/.git/HEAD", .data = "6b9e77a289bf1270bc129dedbfe779c8007a0fb1\n" });
+    const detached = (try gitFileRef(testing.allocator, testing.io, root)).?;
+    testing.allocator.free(detached);
+    try tmp.dir.writeFile(testing.io, .{ .sub_path = "repo/.git/HEAD", .data = "nonsense\n" });
+    try testing.expectEqual(null, try gitFileRef(testing.allocator, testing.io, root));
+
+    // A `.git` file (linked work tree, submodule) is trusted to name its gitdir.
+    try tmp.dir.createDirPath(testing.io, "linked");
+    try tmp.dir.writeFile(testing.io, .{ .sub_path = "linked/.git", .data = "gitdir: ../repo/.git/worktrees/linked\n" });
+    const linked_root = try tmp.dir.realPathFileAlloc(testing.io, "linked", testing.allocator);
+    defer testing.allocator.free(linked_root);
+    const linked = (try gitFileRef(testing.allocator, testing.io, linked_root)).?;
+    testing.allocator.free(linked);
 }
