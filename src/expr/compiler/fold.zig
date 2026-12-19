@@ -134,7 +134,17 @@ pub fn tryFoldConstant(self: *Compiler, node: *const Node) anyerror!?Value {
     return tryFoldNode(self, node);
 }
 
+/// Deepest operand nesting folding descends into before giving up. Folding is
+/// an optimisation, so past this it simply leaves the expression to the
+/// runtime. Besides bounding native recursion, it bounds the cost of the
+/// retries: every operator node in a long unfoldable chain re-attempts folding
+/// its whole subtree as code generation descends into it.
+pub const max_fold_depth: u16 = 256;
+
 fn tryFoldNode(self: *Compiler, node: *const Node) anyerror!?Value {
+    if (self.fold_depth >= max_fold_depth) return null;
+    self.fold_depth += 1;
+    defer self.fold_depth -= 1;
     const n = unwrapParens(node);
     switch (n.tag) {
         .integer => {

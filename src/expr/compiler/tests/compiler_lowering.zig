@@ -274,6 +274,26 @@ test "compileBinary folds literal-on-literal arithmetic to a constant instead of
     try testing.expect(d.contains("push_const") or d.contains("push_const_ret"));
 }
 
+test "folding stops at max_fold_depth and leaves the rest of the chain to the runtime" {
+    const fold = @import("../fold.zig");
+    var ev = try Engine.init(testing.allocator, .{ .worker_count = 0 });
+    defer ev.deinit();
+    const terms = fold.max_fold_depth + 50;
+    var src: std.ArrayListUnmanaged(u8) = .empty;
+    defer src.deinit(testing.allocator);
+    try src.append(testing.allocator, '1');
+    for (1..terms) |_| try src.appendSlice(testing.allocator, "+1");
+
+    var d = try disassemble(&ev, src.items);
+    defer d.deinit(testing.allocator);
+    try testing.expect(d.contains("int_add"));
+
+    var ev2 = try Engine.init(testing.allocator, .{ .worker_count = 0 });
+    defer ev2.deinit();
+    const result = try ev2.evaluate(src.items);
+    try testing.expectEqual(@as(i64, terms), result.asInt());
+}
+
 test "compileAnd emits a jump strictly between the two operand pushes" {
     var ev = try Engine.init(testing.allocator, .{ .worker_count = 0 });
     defer ev.deinit();

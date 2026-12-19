@@ -123,6 +123,9 @@ pub const Compiler = struct {
     /// body and `with` body opens a scope and Nix accepts such nesting far past
     /// 255; `beginScope` guards the top of this range.
     scope_depth: u16,
+    /// Current recursion depth of compile-time constant folding; see
+    /// `fold.max_fold_depth`.
+    fold_depth: u16 = 0,
     slot_count: u16,
     /// Count of attr value bodies deferred during this compile (lazy
     /// per-attr compilation). Tracked on the ROOT compiler (children
