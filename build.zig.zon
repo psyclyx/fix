@@ -2,15 +2,15 @@
     .name = .fix,
     .version = "0.3.0",
     .fingerprint = 0x59fa47602c959ada, // Changing this has security and trust implications.
-    .minimum_zig_version = "0.17.0",
+    .minimum_zig_version = "0.17.1",
     .dependencies = .{
         .zurl = .{
-            .url = "git+https://git.lilithsemi.com/LilithSemi/zurl#a4b62ad81aad0d42889e47d24cf77cfd9fa35436",
-            .hash = "zurl-0.1.0-eM4POf0ujgBvXVka8jLwtJYm-Gv65fYTm5Umx959K71d",
+            .url = "git+https://git.lilithsemi.com/LilithSemi/zurl.git#05e334d0dce80cd3e7ce0ca0a8392b79f746da93",
+            .hash = "zurl-0.1.0-eM4POcUhkABuSEp7bfsJFXS8zV4W1I0BLXT7V9Ke5tmu",
         },
         .ziggit = .{
-            .url = "git+https://git.lilithsemi.com/LilithSemi/ziggit#b1ff1ea578d5fbf95df45e7bc4ad74637ccfbee1",
-            .hash = "ziggit-0.1.0-KYLpgchLFAAhy9eopywjdrVQx61IiHe3yEdY8f-QbVmH",
+            .url = "git+https://git.lilithsemi.com/LilithSemi/ziggit.git#884b9f44194b59e0a19c7e32ffbecb11310342dc",
+            .hash = "ziggit-0.1.0-KYLpgYXNFABoWgLmMApxFgdX5PmoPW9oyM1PDNmqtvhM",
         },
     },
     .paths = .{
