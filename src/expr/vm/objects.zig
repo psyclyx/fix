@@ -327,61 +327,22 @@ pub fn mergeAttrLiteralObjects(self: *VM, left_id: types.ObjectId, right_id: typ
                     self.heap.shapes.namesOf(right_obj.shaped_attrs.shape_id),
                 );
             }
-            if (!plan.has_collisions) {
-                const reserved = try self.heap.reserveValuesForMerge(plan.out_len);
-                errdefer self.heap.abortMergedValues(reserved);
-                const dst = self.heap.valuesMutSlice(reserved);
-                const left_vals = self.heap.valueSlice(left_obj.shaped_attrs.valueRange());
-                const right_vals = self.heap.valueSlice(right_obj.shaped_attrs.valueRange());
-                for (steps, dst) |step, *slot| {
-                    slot.* = if (step.src == .left) left_vals[step.left_idx] else right_vals[step.right_idx];
-                }
-                if (comptime prof.enabled) {
-                    prof_census.ctxInc(&prof_census.merge_ops.strict_key_passthrough, plan.out_len);
-                }
-                const positions = try self.heap.mergeAttrPositionsStrict(left_id, right_id);
-                return self.heap.publishMergedShapedAttrsWithPositions(reserved, plan.out_shape, plan.out_names_segment, plan.out_names_offset, positions);
-            }
-
-            const gc_roots = force.rootsBegin(self);
-            defer force.rootsEnd(self, gc_roots);
-            force.rootKeep(self, Value.attrs(left_id));
-            force.rootKeep(self, Value.attrs(right_id));
-
+            if (plan.has_collisions) return dynamicAttrCollision(self, left_id, right_id);
             const reserved = try self.heap.reserveValuesForMerge(plan.out_len);
             errdefer self.heap.abortMergedValues(reserved);
             const dst = self.heap.valuesMutSlice(reserved);
             const left_vals = self.heap.valueSlice(left_obj.shaped_attrs.valueRange());
             const right_vals = self.heap.valueSlice(right_obj.shaped_attrs.valueRange());
-            var collisions: u64 = 0;
             for (steps, dst) |step, *slot| {
-                switch (step.src) {
-                    .left => slot.* = left_vals[step.left_idx],
-                    .right => slot.* = right_vals[step.right_idx],
-                    .both => {
-                        collisions += 1;
-                        const merged_val = try mergeAttrLiteralValue(self, left_vals[step.left_idx], right_vals[step.right_idx]);
-                        force.rootKeep(self, merged_val);
-                        slot.* = merged_val;
-                    },
-                }
+                slot.* = if (step.src == .left) left_vals[step.left_idx] else right_vals[step.right_idx];
             }
             if (comptime prof.enabled) {
-                prof_census.ctxInc(&prof_census.merge_ops.strict_key_collisions, collisions);
-                prof_census.ctxInc(&prof_census.merge_ops.strict_key_passthrough, plan.out_len - collisions);
+                prof_census.ctxInc(&prof_census.merge_ops.strict_key_passthrough, plan.out_len);
             }
             const positions = try self.heap.mergeAttrPositionsStrict(left_id, right_id);
             return self.heap.publishMergedShapedAttrsWithPositions(reserved, plan.out_shape, plan.out_names_segment, plan.out_names_offset, positions);
         }
     }
-
-    // Recursive calls receive nested attr ids that are NOT on the operand
-    // stack; root the input objects so their `left`/`right` slices survive
-    // the forces inside mergeAttrLiteralValue.
-    const gc_roots = force.rootsBegin(self);
-    defer force.rootsEnd(self, gc_roots);
-    force.rootKeep(self, Value.attrs(left_id));
-    force.rootKeep(self, Value.attrs(right_id));
 
     const left = try self.heap.materializeAttrs(left_id);
     const right = try self.heap.materializeAttrs(right_id);
@@ -406,7 +367,6 @@ pub fn mergeAttrLiteralObjects(self: *VM, left_id: types.ObjectId, right_id: typ
     var out: usize = 0;
     var left_i: usize = 0;
     var right_i: usize = 0;
-    var collisions: u64 = 0;
     while (left_i < left_len and right_i < right_len) {
         const ln = left.names[left_i];
         const rn = right.names[right_i];
@@ -421,29 +381,7 @@ pub fn mergeAttrLiteralObjects(self: *VM, left_id: types.ObjectId, right_id: typ
             out += 1;
             right_i += 1;
         } else {
-            collisions += 1;
-            // Duplicate name. `mergeAttrLiteralValue` reads from the
-            // heap so it's safe to call while we hold a reserved
-            // range — the merge target is its own segment of the
-            // attr store, not the inputs we're reading.
-            const value = try mergeAttrLiteralValue(self, left.values[left_i], right.values[right_i]);
-            // GC: `value` is a freshly-merged young object held ONLY in the
-            // reserved-but-unpublished `dst` slice — which `markVm` cannot
-            // scan (it is neither on the operand stack, nor in temp-roots,
-            // nor reachable through `left`/`right`, nor via the remembered
-            // set, since no owning object exists until `publishMergedAttrs`).
-            // A later iteration's `mergeAttrLiteralValue` forces (and may
-            // park for a collection), so root `value` for the rest of the
-            // merge — same discipline as concatMap/foldl'/genericClosure.
-            // Without this, a collection between here and publish sweeps
-            // `value` (and its subtree); its slot is reused and a stale
-            // reference in the published merge later corrupts it (w>1 UAF).
-            force.rootKeep(self, value);
-            dst.names[out] = ln;
-            dst.values[out] = value;
-            out += 1;
-            left_i += 1;
-            right_i += 1;
+            return dynamicAttrCollision(self, left_id, right_id);
         }
     }
     if (left_i < left_len) {
@@ -459,8 +397,7 @@ pub fn mergeAttrLiteralObjects(self: *VM, left_id: types.ObjectId, right_id: typ
         out += n;
     }
     if (comptime prof.enabled) {
-        prof_census.ctxInc(&prof_census.merge_ops.strict_key_collisions, collisions);
-        prof_census.ctxInc(&prof_census.merge_ops.strict_key_passthrough, out - collisions);
+        prof_census.ctxInc(&prof_census.merge_ops.strict_key_passthrough, out);
     }
 
     // Attach the merged position tables: without this, any attrset literal
@@ -470,11 +407,26 @@ pub fn mergeAttrLiteralObjects(self: *VM, left_id: types.ObjectId, right_id: typ
     return self.heap.publishMergedAttrsWithPositions(reserved, @intCast(out), positions);
 }
 
-pub fn mergeAttrLiteralValue(self: *VM, left: Value, right: Value) anyerror!Value {
-    const left_forced = try force.forceValue(self, left);
-    const right_forced = try force.forceValue(self, right);
-    if (left_forced.isAttrs() and right_forced.isAttrs()) {
-        return Value.attrs(try mergeAttrLiteralObjects(self, left_forced.asObjectId(), right_forced.asObjectId()));
+/// A dynamic attribute names one the set already has. Nix never merges a
+/// dynamic attribute into an existing one, even when both values are sets:
+/// `{ a.b = 1; ${"a" + ""}.c = 2; }` fails. Reports the first name `right`
+/// shares with `left`, at `left`'s definition when it is known.
+fn dynamicAttrCollision(self: *VM, left_id: types.ObjectId, right_id: types.ObjectId) anyerror {
+    const right = self.heap.materializeAttrs(right_id) catch |err| return err;
+    for (right.names) |name| {
+        if (!self.heap.attrContains(left_id, name)) continue;
+        if (self.trace) |t| {
+            const text = self.intern.get(name);
+            const message = if (self.heap.getAttrPos(left_id, name)) |pos|
+                std.fmt.allocPrint(self.allocator, "dynamic attribute '{s}' already defined at {s}:{d}:{d}", .{ text, self.intern.get(pos.file), pos.line, pos.column })
+            else
+                std.fmt.allocPrint(self.allocator, "dynamic attribute '{s}' already defined", .{text});
+            if (message) |m| {
+                defer self.allocator.free(m);
+                t.setMessageIfAbsent(m) catch {};
+            } else |_| {}
+        }
+        break;
     }
     return error.DuplicateAttribute;
 }

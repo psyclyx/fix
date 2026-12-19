@@ -240,3 +240,16 @@ test "attrset pattern errors name the argument" {
     try std.testing.expectError(error.UnexpectedAttribute, ev.evaluate("({ x }: x) { x = 1; z = 2; }"));
     try std.testing.expectEqualStrings("function called with unexpected argument 'z'", ev.getTrace().message.?);
 }
+
+test "a dynamic attribute never merges into an existing one" {
+    var ev = try Engine.init(std.testing.allocator, .{ .worker_count = 0 });
+    defer ev.deinit();
+
+    // Static `x.a`/`x.b` merge at parse time; the dynamic `x` then collides.
+    try std.testing.expectError(error.DuplicateAttribute, ev.evaluatePath("{\n  x.a = 1;\n  x.b = 2;\n  ${toString \"x\"}.c = 3;\n}", "/test/dyn.nix"));
+    try std.testing.expectEqualStrings("dynamic attribute 'x' already defined at /test/dyn.nix:2:3", ev.getTrace().message.?);
+
+    // Two dynamic definitions collide even when both values are sets.
+    try std.testing.expectError(error.DuplicateAttribute, ev.evaluate("let a = \"a\"; in { ${a}.b = 1; ${a}.c = 2; }"));
+    try std.testing.expectError(error.DuplicateAttribute, ev.evaluate("let a = \"a\"; in { ${a} = { b = 1; }; a = { c = 2; }; }"));
+}
