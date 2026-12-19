@@ -1,8 +1,11 @@
 //! Small process-clock helpers shared by runtime instrumentation.
 //!
-//! The evaluator's timing counters are advisory. Linux uses the vDSO-backed
-//! clock_gettime fast path, Darwin the libc one; other platforms return zero
-//! so callers never manufacture durations from incompatible clock domains.
+//! The evaluator's timing counters are advisory. Linux links no libc, so it
+//! calls `std.os.linux.clock_gettime`, which uses the vDSO because Zig owns
+//! startup and finds the auxv. Builds that do link libc (Darwin always) call
+//! libc's clock_gettime instead: there Zig cannot locate the vDSO and its own
+//! wrapper would fall back to the syscall. Other platforms return zero so
+//! callers never manufacture durations from incompatible clock domains.
 
 const std = @import("std");
 const builtin = @import("builtin");

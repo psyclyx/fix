@@ -63,8 +63,11 @@ pub fn main(init: std.process.Init) !void {
     var debug_gpa: std.heap.DebugAllocator(.{ .stack_trace_frames = 0 }) = .init;
     defer _ = debug_gpa.deinit();
     // Release builds attribute large mappings for `--mem-report` and back
-    // them with explicit huge pages when `--hugetlb` engages.
-    var large = process_support.LargeAllocator.init(init.gpa);
+    // them with explicit huge pages when `--hugetlb` engages. The small-object
+    // backing is chosen here rather than taken from `init.gpa`: without libc,
+    // `std.start` hands ReleaseSafe builds a leak-reporting DebugAllocator.
+    const release_gpa = if (builtin.link_libc) std.heap.c_allocator else std.heap.smp_allocator;
+    var large = process_support.LargeAllocator.init(release_gpa);
     const allocator = if (comptime builtin.mode == .Debug) debug_gpa.allocator() else large.allocator();
     const process: cli.ProcessContext = .{
         .allocator = allocator,
