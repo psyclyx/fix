@@ -10,6 +10,9 @@ const std = @import("std");
 const parser = @import("parser.zig");
 
 pub const no_pc: u16 = std.math.maxInt(u16);
+// Capacity limits of this engine. A pattern over one is `error.RegexTooLarge`
+// (Nix's "memory limit exceeded"), though libstdc++ may still accept it: its
+// own limit, which the parser enforces, is 100000 NFA states.
 pub const max_insts: usize = 65000;
 pub const max_ast_depth: u16 = 16384;
 pub const max_nullable_loops: usize = 256;
@@ -231,12 +234,12 @@ const Compiler = struct {
     has_start_anchor: bool = false,
 
     fn currentPc(self: *const Compiler) !u16 {
-        if (self.insts.items.len >= max_insts) return error.InvalidRegex;
+        if (self.insts.items.len >= max_insts) return error.RegexTooLarge;
         return @intCast(self.insts.items.len);
     }
 
     fn emit(self: *Compiler, inst: Inst) !void {
-        if (self.insts.items.len >= max_insts) return error.InvalidRegex;
+        if (self.insts.items.len >= max_insts) return error.RegexTooLarge;
         try self.insts.append(self.scratch, inst);
     }
 
@@ -247,7 +250,7 @@ const Compiler = struct {
     }
 
     fn allocNullableLoop(self: *Compiler) !u16 {
-        if (self.next_nullable_loop >= max_nullable_loops) return error.InvalidRegex;
+        if (self.next_nullable_loop >= max_nullable_loops) return error.RegexTooLarge;
         const id = self.next_nullable_loop;
         self.next_nullable_loop += 1;
         return id;
@@ -268,7 +271,7 @@ const Compiler = struct {
     }
 
     fn compileNode(self: *Compiler, node: *const parser.Node, depth: u16) anyerror!void {
-        if (depth >= max_ast_depth) return error.InvalidRegex;
+        if (depth >= max_ast_depth) return error.RegexTooLarge;
         switch (node.tag) {
             .empty => {},
             .literal => try self.emit(.{ .tag = .literal, .depth = depth, .data = node.literal }),
@@ -286,8 +289,8 @@ const Compiler = struct {
                 for (node.children) |child| try self.compileNode(child, depth + 1);
             },
             .group => {
-                const open_slot = std.math.cast(u16, node.group_index * 2) orelse return error.InvalidRegex;
-                const close_slot = std.math.cast(u16, node.group_index * 2 + 1) orelse return error.InvalidRegex;
+                const open_slot = std.math.cast(u16, node.group_index * 2) orelse return error.RegexTooLarge;
+                const close_slot = std.math.cast(u16, node.group_index * 2 + 1) orelse return error.RegexTooLarge;
                 try self.emit(.{ .tag = .save, .depth = depth, .data = open_slot });
                 try self.compileNode(node.child.?, depth + 1);
                 try self.emit(.{ .tag = .save, .depth = depth, .data = close_slot });
@@ -338,9 +341,9 @@ const Compiler = struct {
             if (max == 0) return;
         }
         // Guard against absurd interval bounds before allocating instruction lists.
-        if (rep.min > max_insts) return error.InvalidRegex;
+        if (rep.min > max_insts) return error.RegexTooLarge;
         if (rep.max) |max| {
-            if (max > max_insts) return error.InvalidRegex;
+            if (max > max_insts) return error.RegexTooLarge;
         }
 
         const nullable = isNullable(child);

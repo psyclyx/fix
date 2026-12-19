@@ -776,26 +776,55 @@ pub fn builtinSplitVersion(self: *VM, arg: Value) !Value {
 /// Resolve the compiled pattern for a regex builtin: through the
 /// evaluator's shared `PatternCache` when wired (`owned` stays null),
 /// else compiled locally into `owned` (standalone test VMs), which the
-/// caller deinits via `defer`.
+/// caller deinits via `defer`. A pattern that does not compile fails with
+/// Nix's message.
 fn resolvePattern(self: *VM, pattern_id: InternId, owned: *?regex.Pattern) !*const regex.Pattern {
-    if (self.regexes) |cache| return cache.get(pattern_id, self.intern.get(pattern_id));
-    owned.* = try regex.Pattern.compile(self.allocator, self.intern.get(pattern_id));
-    return &owned.*.?;
+    const source = self.intern.get(pattern_id);
+    const compiled = if (self.regexes) |cache|
+        cache.get(pattern_id, source)
+    else if (regex.Pattern.compile(self.allocator, source)) |pattern| blk: {
+        owned.* = pattern;
+        break :blk &owned.*.?;
+    } else |err| err;
+    return compiled catch |err| {
+        const message = switch (err) {
+            error.InvalidRegex => try std.fmt.allocPrint(self.allocator, "invalid regular expression '{s}'", .{source}),
+            error.RegexTooLarge => try std.fmt.allocPrint(self.allocator, "memory limit exceeded by regular expression '{s}'", .{source}),
+            else => return err,
+        };
+        defer self.allocator.free(message);
+        try vm_trace.setErrorMessage(self, message);
+        return err;
+    };
+}
+
+/// The forced pattern argument of `match` or `split`. Nix compiles the
+/// pattern before it forces the string, so a bad pattern is reported first.
+fn forcePatternArg(self: *VM, arg: Value) !Value {
+    const pattern_value = try vm_force.forceValue(self, arg);
+    if (!isPlainString(pattern_value)) return vm_trace.typeErrorExpected(self, "a string", pattern_value);
+    try vm_strings.rejectContext(self, pattern_value);
+    return pattern_value;
+}
+
+fn forceTextArg(self: *VM, arg: Value) !Value {
+    const text_value = try vm_force.forceValue(self, arg);
+    if (!isPlainString(text_value)) return vm_trace.typeErrorExpected(self, "a string", text_value);
+    return text_value;
 }
 
 pub fn builtinMatch(self: *VM, regex_arg: Value, text_arg: Value) !Value {
-    const pattern_value = try vm_force.forceValue(self, regex_arg);
-    const text_value = try vm_force.forceValue(self, text_arg);
-    if (!isPlainString(pattern_value) or !isPlainString(text_value)) return error.TypeError;
-    try vm_strings.rejectContext(self, pattern_value);
+    const pattern_value = try forcePatternArg(self, regex_arg);
     // The PatternCache is keyed by intern id, so a heap-resident pattern
     // interns here (patterns are short and bounded in number).
     const pattern_id = try vm_strings.stringNameId(self, pattern_value);
-    const text = try vm_strings.stringBytes(self, text_value);
 
     var owned: ?regex.Pattern = null;
     defer if (owned) |*p| p.deinit();
     const pattern = try resolvePattern(self, pattern_id, &owned);
+
+    const text_value = try forceTextArg(self, text_arg);
+    const text = try vm_strings.stringBytes(self, text_value);
 
     const matched = (try pattern.matchFull(self.allocator, text)) orelse return Value.null_val;
     defer matched.deinit(self.allocator);
@@ -814,10 +843,18 @@ fn isLiteralRegex(pattern: []const u8) bool {
 }
 
 pub fn builtinSplit(self: *VM, regex_arg: Value, text_arg: Value) !Value {
-    const pattern_value = try vm_force.forceValue(self, regex_arg);
-    const text_value = try vm_force.forceValue(self, text_arg);
-    if (!isPlainString(pattern_value) or !isPlainString(text_value)) return error.TypeError;
-    try vm_strings.rejectContext(self, pattern_value);
+    const pattern_value = try forcePatternArg(self, regex_arg);
+    // A literal separator is always a valid pattern; anything else compiles
+    // before the string is forced.
+    const literal = isLiteralRegex(try vm_strings.stringBytes(self, pattern_value));
+    var owned: ?regex.Pattern = null;
+    defer if (owned) |*p| p.deinit();
+    const compiled: ?*const regex.Pattern = if (literal)
+        null
+    else
+        try resolvePattern(self, try vm_strings.stringNameId(self, pattern_value), &owned);
+
+    const text_value = try forceTextArg(self, text_arg);
     const pattern_text = try vm_strings.stringBytes(self, pattern_value);
     const text = try vm_strings.stringBytes(self, text_value);
 
@@ -827,7 +864,7 @@ pub fn builtinSplit(self: *VM, regex_arg: Value, text_arg: Value) !Value {
     // Fast path for non-empty literal separators (no POSIX ERE metacharacters):
     // scan with SIMD `indexOfScalarPos` / `indexOfPos` and share a single empty
     // capture list instead of invoking the regex engine per match.
-    if (isLiteralRegex(pattern_text)) {
+    if (literal) {
         var shared_empty: ?Value = null;
         var cursor: usize = 0;
         while (cursor <= text.len) {
@@ -855,10 +892,7 @@ pub fn builtinSplit(self: *VM, regex_arg: Value, text_arg: Value) !Value {
         return Value.list(try self.heap.addList(out.items));
     }
 
-    const pattern_id = try vm_strings.stringNameId(self, pattern_value);
-    var owned: ?regex.Pattern = null;
-    defer if (owned) |*p| p.deinit();
-    const pattern = try resolvePattern(self, pattern_id, &owned);
+    const pattern = compiled.?;
 
     var shared_empty: ?Value = null;
     var cursor: usize = 0;

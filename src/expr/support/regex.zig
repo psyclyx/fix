@@ -488,10 +488,8 @@ test "multiline dot anchors bracket quirks and invalid regex errors" {
         try std.testing.expect((try end_a.find(std.testing.allocator, "a\nb", 0)) == null);
     }
 
-    // Leading `]` and trailing `-` inside `[...]`, plus malformed `{...}` fallback to literal.
+    // Leading `]` and trailing `-` inside `[...]`.
     try expectMatchCaptures("([]a-]+)", "]a-]", &.{"]a-]"});
-    try expectMatchCaptures("(a{foo})", "a{foo}", &.{"a{foo}"});
-    try expectMatchCaptures("(a{})", "a{}", &.{"a{}"});
 
     // Invalid ERE syntax errors.
     const invalid_patterns = [_][]const u8{
@@ -505,11 +503,124 @@ test "multiline dot anchors bracket quirks and invalid regex errors" {
         "a{3,2}",
         "[[:bogus:]]",
         "a{999999999999999999999999}",
-        "a{100000}",
+        "a{foo}",
+        "a{}",
     };
     for (invalid_patterns) |bad| {
         try std.testing.expectError(error.InvalidRegex, Pattern.compile(std.testing.allocator, bad));
     }
+    try std.testing.expectError(error.RegexTooLarge, Pattern.compile(std.testing.allocator, "a{100000}"));
+}
+
+fn expectInvalid(source: []const u8) !void {
+    const result = Pattern.compile(std.testing.allocator, source);
+    if (result) |compiled| {
+        var p = compiled;
+        p.deinit();
+        std.debug.print("accepted: {s}\n", .{source});
+        return error.TestExpectedError;
+    } else |err| try std.testing.expectEqual(error.InvalidRegex, err);
+}
+
+// Nix compiles patterns with libstdc++'s `std::regex` (POSIX extended
+// grammar), so that decides what is valid. Each case here was checked
+// against `nix-instantiate --eval` (Lix 2.95).
+test "regex syntax is libstdc++'s extended grammar" {
+    const invalid = [_][]const u8{
+        // `{` must begin a well-formed interval on an operand.
+        "{",         "a{",        "a{1",         "a{,1}",         "a{,}",      "a{2,1}",
+        "a{ 1}",     "a{1,2,3}",  "{1}",         "a|{1}",         "(){",       "a{2147483648}",
+        // Quantifiers need an operand; anchors are not one.
+        "*a",        "^*",        "^*a",         "$*",            "a|*",       "(*)",
+        "a(*b)",     "(?:a)",
+        // Parentheses.
+            "(",           ")",             "a)",
+        // Only special characters may be escaped.
+               "\\",
+        "\\d",       "\\w",       "\\n",         "\\]",           "\\}",       "\\a",
+        "\\-",       "\\/",
+        // Bracket expressions.
+              "[a",          "[[",            "[]",        "[^]",
+        "[z-a]",     "[a--]",     "[a-z-9]",     "[[:alpha:]-z]", "[[=a=]-z]", "[a-[.z.]]",
+        "[[.z.]-a]", "[[:foo:]]", "[[:alpha:]",  "[[:alpha:",     "[[:]",      "[[:a:b:]]",
+        "[[.0.]]",
+        // Ranges compare signed bytes.
+          "[a-\xc3]",  "[\x01-\xff]",
+    };
+    for (invalid) |source| try expectInvalid(source);
+
+    // `}` and `]` are ordinary; quantifiers stack and `?` is not lazy.
+    try expectMatchCaptures("a}]", "a}]", &.{});
+    try expectMatchCaptures("a*?", "aa", &.{});
+    try expectMatchCaptures("a**", "aa", &.{});
+    try expectMatchCaptures("a+*", "", &.{});
+    try expectMatchCaptures("a{1}*", "aa", &.{});
+    try expectMatchCaptures("a?{2}", "a", &.{});
+    try expectNoMatch("a{1}{2}", "a");
+    try expectMatchCaptures("x{1,2}{3}", "xxxx", &.{});
+    try expectMatchCaptures("a{01}", "a", &.{});
+    // Escapes of special characters.
+    try expectMatchCaptures("\\{\\.", "{.", &.{});
+    try expectMatchCaptures("\\^\\$\\(\\)\\*\\+\\?\\[\\|\\\\", "^$()*+?[|\\", &.{});
+    // Empty alternatives and assertions in the middle.
+    try expectMatchCaptures("|a", "", &.{});
+    try expectMatchCaptures("a||b", "", &.{});
+    try expectNoMatch("a^", "a");
+
+    // Brackets: `]` first, `-` first or last or as a range end, `[` alone.
+    try expectMatchCaptures("[]a]", "]", &.{});
+    try expectMatchCaptures("[^]a]", "b", &.{});
+    try expectNoMatch("[]-a]", "b");
+    try expectMatchCaptures("[]-a]", "^", &.{});
+    try expectMatchCaptures("[--z]", "a", &.{});
+    try expectMatchCaptures("[!--]", ",", &.{});
+    try expectMatchCaptures("[a-z-]", "-", &.{});
+    try expectMatchCaptures("[[:alpha:]-]", "-", &.{});
+    try expectMatchCaptures("[[a]", "[", &.{});
+    try expectMatchCaptures("[.a.]", ".", &.{});
+    // Collating symbols, equivalence classes (which fold case) and class
+    // names (case-insensitive, with `d`, `w` and `s`).
+    try expectMatchCaptures("[[.a.]][[.hyphen.]-z][[.space.]]", "a- ", &.{});
+    try expectMatchCaptures("[[.space.]-z]", "m", &.{});
+    try expectMatchCaptures("[[.left-square-bracket.]]", "[", &.{});
+    try expectMatchCaptures("[[=a=]]+", "aA", &.{});
+    try expectMatchCaptures("[[=A=]]", "a", &.{});
+    try expectMatchCaptures("[[=hyphen=]]", "-", &.{});
+    try expectMatchCaptures("[[:W:]][[:d:]][[:BLANK:]][[:s:]]", "_1\t\n", &.{});
+    try expectMatchCaptures("[[:w:]]+", "a_1", &.{});
+    try expectNoMatch("[[:w:]]", "-");
+    // Signed ranges: `[\xf0-a]` runs from 0xf0 through 0xff and 0x00 to `a`.
+    try expectMatchCaptures("[\x80-\xff]+", "\xc3\xa9", &.{});
+    try expectMatchCaptures("[\xff-\x01]", "\x01", &.{});
+    try expectMatchCaptures("[\xf0-a]+", "\xf5A", &.{});
+    try expectNoMatch("[\xf0-a]", "b");
+    try expectMatchCaptures("[^a]", "\xc3", &.{});
+}
+
+// libstdc++ rejects a pattern whose NFA would exceed 100000 states (Nix:
+// "memory limit exceeded by regular expression"). The parser counts those
+// states; these boundaries were checked against Lix.
+test "regex state limit follows libstdc++'s NFA size" {
+    const accepted = [_][]const u8{ "a{99993}", "(ab|c){11109}", "(a{100}){951}" };
+    for (accepted) |source| {
+        // Within libstdc++'s limit but over this engine's; either way no
+        // syntax error.
+        var p = Pattern.compile(std.testing.allocator, source) catch |err| {
+            try std.testing.expectEqual(error.RegexTooLarge, err);
+            continue;
+        };
+        p.deinit();
+    }
+    const too_large = [_][]const u8{
+        "a{99994}",      "(ab|c){11110}", "(a{100}){952}", "a{1,99999}",
+        "a{2147483647}", "a{99999,1}",    "a{0,99999}",
+    };
+    for (too_large) |source| {
+        try std.testing.expectError(error.RegexTooLarge, Pattern.compile(std.testing.allocator, source));
+    }
+    // The limit is checked as libstdc++ builds the NFA: in order.
+    try std.testing.expectError(error.RegexTooLarge, Pattern.compile(std.testing.allocator, "a{99999}("));
+    try std.testing.expectError(error.InvalidRegex, Pattern.compile(std.testing.allocator, ")a{99999}"));
 }
 
 test "Pike VM spills cleanly to heap for large capture counts active threads and nesting" {

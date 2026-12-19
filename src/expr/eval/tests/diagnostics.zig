@@ -135,6 +135,22 @@ test "evaluate records runtime error message and expression trace" {
     try std.testing.expectEqual(@as(u32, 9), trace.frames.items[0].diagnostic.?.column);
 }
 
+// Nix compiles the pattern of `match` / `split` before forcing the string,
+// and reports a bad one with its own messages.
+test "regex builtins report bad patterns as Nix does, before forcing the string" {
+    const cases = [_]struct { source: []const u8, err: anyerror, message: []const u8 }{
+        .{ .source = "builtins.match \"a{\" (throw \"string\")", .err = error.InvalidRegex, .message = "invalid regular expression 'a{'" },
+        .{ .source = "builtins.split \"\\\\d\" (throw \"string\")", .err = error.InvalidRegex, .message = "invalid regular expression '\\d'" },
+        .{ .source = "builtins.match \"a{99999}\" \"a\"", .err = error.RegexTooLarge, .message = "memory limit exceeded by regular expression 'a{99999}'" },
+    };
+    for (cases) |case| {
+        var ev = try Engine.init(std.testing.allocator, .{ .worker_count = 0 });
+        defer ev.deinit();
+        try std.testing.expectError(case.err, ev.evaluate(case.source));
+        try std.testing.expectEqualStrings(case.message, ev.getTrace().message.?);
+    }
+}
+
 test "evaluate records imported file source trace" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
