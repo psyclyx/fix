@@ -368,8 +368,9 @@ pub fn pathTreeValue(self: *VM, path: []const u8, nar_hash: []const u8, last_mod
     return Value.attrs(try self.heap.addAttrs(&entries));
 }
 
-/// A tarball's tree attrs plus the lock's `rev`/`revCount` pins, which Nix
-/// reports for tarballs (e.g. channel and FlakeHub tarballs).
+/// A tarball's or path's tree attrs plus the input's `rev`/`revCount` pins,
+/// which Nix reports for both (channel and FlakeHub tarballs; registry and
+/// lock entries pinning a store copy of a checkout).
 pub fn tarballTreeValue(self: *VM, path: []const u8, nar_hash: []const u8, last_modified: i64, rev: ?[]const u8, rev_count: ?i64) !Value {
     var entries: std.ArrayListUnmanaged(heap_mod.AttrEntry) = .empty;
     defer entries.deinit(self.allocator);

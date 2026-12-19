@@ -95,6 +95,25 @@ pub fn render(self: *VM, arg: Value) !Value {
     return vm_strings.makeString(self, text);
 }
 
+/// Input attributes from a JSON object: a flake registry's `to` node or a
+/// flake.lock `locked` node. Only scalars are input attributes; anything
+/// else is skipped.
+pub fn fromJson(self: *VM, obj: std.json.ObjectMap) !Value {
+    var entries: std.ArrayListUnmanaged(heap_mod.AttrEntry) = .empty;
+    defer entries.deinit(self.allocator);
+    var it = obj.iterator();
+    while (it.next()) |e| {
+        const v: Value = switch (e.value_ptr.*) {
+            .string => |s| Value.string(try self.intern.intern(s)),
+            .integer => |n| Value.int(n),
+            .bool => |b| Value.boolVal(b), // e.g. locked `submodules`/`shallow`
+            else => continue,
+        };
+        try entries.append(self.allocator, .{ .name = try self.intern.intern(e.key_ptr.*), .value = v });
+    }
+    return Value.attrs(try self.heap.addAttrs(entries.items));
+}
+
 fn report(self: *VM, err: flakeref.Error, diagnostic: flakeref.Diagnostic) anyerror {
     if (err == error.InvalidFlakeRef) try vm_trace.setErrorMessage(self, diagnostic.message);
     return err;

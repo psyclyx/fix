@@ -35,6 +35,12 @@ All notable changes to `fix` are documented in this file.
 
 ### Fixed
 
+- A flake registry `path` entry lost its `rev` and `lastModified` (and a
+  forge entry its `narHash`), so `getFlake "nixpkgs"` through a NixOS system
+  registry had no `rev` and NixOS's version suffix, `/etc/os-release` and
+  toplevel drvPath differed from Nix (#76). Registry targets are now used as
+  input attributes, as in Nix, and a path input reports the `rev`/`revCount`
+  it is given.
 - A `fetchGit` of a pinned rev already in the cache (or a ref within
   `tarball-ttl`) logged "fetched" instead of "cached" (#56).
 - `pathExists` on an absent path under a hashed `fetchTarball` raised "No

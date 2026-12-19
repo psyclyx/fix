@@ -833,6 +833,56 @@ test "evaluate getFlake builtin for local path ref" {
     try std.testing.expect((try ev.evaluate(modified_source)).asInt() > 0);
 }
 
+test "a registry entry's pins reach the flake it resolves to" {
+    // #76: a `path` target's rev/lastModified/narHash were dropped.
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.createDirPath(std.testing.io, "flake");
+    try tmp.dir.createDirPath(std.testing.io, "config/nix");
+    try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "flake/flake.nix", .data = "{ outputs = _: { value = 7; }; }" });
+
+    const cwd = try std.process.currentPathAlloc(std.testing.io, std.testing.allocator);
+    defer std.testing.allocator.free(cwd);
+    const base = try std.fs.path.resolve(std.testing.allocator, &.{ cwd, ".zig-cache", "tmp", &tmp.sub_path });
+    defer std.testing.allocator.free(base);
+    const flake_dir = try std.fs.path.join(std.testing.allocator, &.{ base, "flake" });
+    defer std.testing.allocator.free(flake_dir);
+    const config_dir = try std.fs.path.join(std.testing.allocator, &.{ base, "config" });
+    defer std.testing.allocator.free(config_dir);
+
+    var env = std.process.Environ.Map.init(std.testing.allocator);
+    defer env.deinit();
+    try env.put("XDG_CONFIG_HOME", config_dir);
+    var ev = try Engine.init(std.testing.allocator, .{ .worker_count = 0 });
+    defer ev.deinit();
+    ev.setFileIo(std.testing.io);
+    try ev.setEnvironment(&env);
+    ev.policy.flakes_enabled = true;
+
+    const hash_source = try std.fmt.allocPrint(std.testing.allocator, "(builtins.getFlake \"path:{s}\").narHash", .{flake_dir});
+    defer std.testing.allocator.free(hash_source);
+    const hash_value = try ev.forceValue(try ev.evaluate(hash_source));
+    const nar_hash = try std.testing.allocator.dupe(u8, ev.intern.get(hash_value.asInternId()));
+    defer std.testing.allocator.free(nar_hash);
+
+    const registry = try std.fmt.allocPrint(std.testing.allocator,
+        \\{{"flakes":[{{"exact":true,"from":{{"id":"fix-test-registry","type":"indirect"}},
+        \\  "to":{{"lastModified":1783148766,"narHash":"{s}","path":"{s}",
+        \\        "rev":"a50de1b7d8a586adc18d2395c19de7d6058e6030","type":"path"}}}}],"version":2}}
+    , .{ nar_hash, flake_dir });
+    defer std.testing.allocator.free(registry);
+    try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "config/nix/registry.json", .data = registry });
+
+    const value = try ev.evaluate("let f = builtins.getFlake \"fix-test-registry\"; in [ f.rev f.shortRev f.lastModified f.narHash f.value ]");
+    try ev.forceDeep(value);
+    var out: std.Io.Writer.Allocating = .init(std.testing.allocator);
+    defer out.deinit();
+    try ev.writeValue(&out.writer, value);
+    const expected = try std.fmt.allocPrint(std.testing.allocator, "[ \"a50de1b7d8a586adc18d2395c19de7d6058e6030\" \"a50de1b\" 1783148766 \"{s}\" 7 ]", .{nar_hash});
+    defer std.testing.allocator.free(expected);
+    try std.testing.expectEqualStrings(expected, out.written());
+}
+
 test "getFlake ties self into the outputs fixpoint" {
     // `self` must reference the flake's own outputs (self.packages, self.lib,
     // …), not just the source-info fields — the fixpoint back-edge.

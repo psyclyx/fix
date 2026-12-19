@@ -74,8 +74,8 @@ pub fn builtinFetchTreeEntry(self: *VM, arg: Value) !Value {
 }
 
 /// A path that is already a valid store-path root is used verbatim, as
-/// Nix's path fetcher does.
-fn adoptStorePath(self: *VM, path: []const u8, locked_nar_hash: ?[]const u8, last_modified: i64) !?Value {
+/// Nix's path fetcher does. `rev`/`rev_count` are the input's own pins.
+fn adoptStorePath(self: *VM, path: []const u8, locked_nar_hash: ?[]const u8, last_modified: i64, rev: ?[]const u8, rev_count: ?i64) !?Value {
     const store_dir = self.realization.store_dir;
     if (!std.mem.startsWith(u8, path, store_dir)) return null;
     if (path.len <= store_dir.len + 1 or path[store_dir.len] != '/') return null;
@@ -85,7 +85,7 @@ fn adoptStorePath(self: *VM, path: []const u8, locked_nar_hash: ?[]const u8, las
         // A store-shaped name the daemon doesn't know is just a directory.
         if (!try self.realization.pathIsValid(path)) return null;
     }
-    return try pathTreeValue(self, path, locked_nar_hash orelse "", last_modified);
+    return try fetch.tarballTreeValue(self, path, locked_nar_hash orelse "", last_modified, rev, rev_count);
 }
 
 /// An indirect flake reference (`nixpkgs`, `flake:nixpkgs/branch`)
@@ -104,14 +104,12 @@ pub fn resolveIndirect(self: *VM, ref_attrs: Value) !Value {
     vm_force.rootKeep(self, ref_attrs);
     const id = try requiredStringAttr(self, id_attrs, "id");
     defer self.allocator.free(id);
-    const target = (try flake_registry.resolve(self, id)) orelse {
+    const resolved = (try flake_registry.resolve(self, id)) orelse {
         const message = try std.fmt.allocPrint(self.allocator, "cannot find flake 'flake:{s}' in the flake registries", .{id});
         defer self.allocator.free(message);
         try vm_trace.setErrorMessage(self, message);
         return error.InvalidFlakeRef;
     };
-    defer self.allocator.free(target);
-    const resolved = try builtinParseFlakeRef(self, Value.string(try self.intern.intern(target)));
     vm_force.rootKeep(self, resolved);
 
     const overrides = [_][]const u8{ "ref", "rev", "dir" };
@@ -156,7 +154,7 @@ fn fetchTreeImpl(self: *VM, arg: Value, fetch_tree_defaults: bool) !Value {
     const attrs = try vm_force.forceValue(self, arg);
     if (attrs.isPath()) {
         const path = self.intern.get(attrs.asInternId());
-        if (try adoptStorePath(self, path, null, fetch.sourceLastModified(self, path))) |adopted| return adopted;
+        if (try adoptStorePath(self, path, null, fetch.sourceLastModified(self, path), null, null)) |adopted| return adopted;
         const out = try ingestFetchedTree(self, path, "source", .none);
         defer out.deinit(self.allocator);
         return pathTreeValue(self, out.out_path, out.nar_hash, fetch.sourceLastModified(self, path));
@@ -191,10 +189,15 @@ fn fetchTreeImpl(self: *VM, arg: Value, fetch_tree_defaults: bool) !Value {
         const last_modified = (try optionalIntAttr(self, attrs_id, "lastModified")) orelse fetch.sourceLastModified(self, path);
         const locked_hash = try optionalStringAttr(self, attrs_id, "narHash");
         defer if (locked_hash) |h| self.allocator.free(h);
-        if (try adoptStorePath(self, path, locked_hash, last_modified)) |adopted| return adopted;
+        // A path input reports the `rev`/`revCount` it was given (a registry
+        // or lock entry pinning a store copy of a git checkout), as in Nix.
+        const rev = try optionalStringAttr(self, attrs_id, "rev");
+        defer if (rev) |r| self.allocator.free(r);
+        const rev_count = try optionalIntAttr(self, attrs_id, "revCount");
+        if (try adoptStorePath(self, path, locked_hash, last_modified, rev, rev_count)) |adopted| return adopted;
         const out = try ingestFetchedTree(self, path, "source", .none);
         defer out.deinit(self.allocator);
-        return pathTreeValue(self, out.out_path, out.nar_hash, last_modified);
+        return fetch.tarballTreeValue(self, out.out_path, out.nar_hash, last_modified, rev, rev_count);
     }
 
     if (std.mem.eql(u8, type_value, "file")) {
@@ -1479,7 +1482,7 @@ fn buildNodeThunk(self: *VM, nodes: std.json.ObjectMap, node_name: []const u8, r
 
     const locked_v = node.get("locked") orelse return error.InvalidFlakeLock;
     if (locked_v != .object) return error.InvalidFlakeLock;
-    const ref_attrs = try jsonObjectToAttrs(self, locked_v.object);
+    const ref_attrs = try flake_ref.fromJson(self, locked_v.object);
     vm_force.rootKeep(self, ref_attrs);
 
     const is_flake = switch (node.get("flake") orelse std.json.Value{ .bool = true }) {
@@ -1587,9 +1590,11 @@ fn flakeInputFromStore(self: *VM, attrs: Value) !?Value {
     // The store-path name must match what the fetch would use (see builtinFetchTree).
     const path_attr = if (is_path) (try optionalStringAttr(self, id, "path")) else null;
     defer if (path_attr) |p| self.allocator.free(p);
+    const locked_rev = try optionalStringAttr(self, id, "rev");
+    defer if (locked_rev) |r| self.allocator.free(r);
     if (path_attr) |p| {
         const lm = (try optionalIntAttr(self, id, "lastModified")) orelse 0;
-        if (try adoptStorePath(self, p, nar_hash, lm)) |adopted| return adopted;
+        if (try adoptStorePath(self, p, nar_hash, lm, locked_rev, try optionalIntAttr(self, id, "revCount"))) |adopted| return adopted;
     }
     if (is_path and path_attr == null) return null;
     const name_attr = if (!is_path) (try optionalStringAttr(self, id, "name")) else null;
@@ -1609,48 +1614,20 @@ fn flakeInputFromStore(self: *VM, attrs: Value) !?Value {
     // No fetch happens here, so the locked `lastModified` pin is the only
     // timestamp source.
     const last_modified = (try optionalIntAttr(self, id, "lastModified")) orelse 0;
-    if (is_forge) {
-        const rev = try optionalStringAttr(self, id, "rev");
-        defer if (rev) |r| self.allocator.free(r);
-        return try githubTreeValue(self, store_path, nar_hash, rev, null, last_modified);
-    }
+    if (is_forge) return try githubTreeValue(self, store_path, nar_hash, locked_rev, null, last_modified);
     if (is_git) {
         // A git tree also exposes rev-derived attrs, which package definitions
         // read; the lock pins are exactly what the fetch would have reported.
         // Anything missing (e.g. a shallow lock has no revCount) falls back to
         // the fetch.
-        const rev = (try optionalStringAttr(self, id, "rev")) orelse return null;
-        defer self.allocator.free(rev);
+        const rev = locked_rev orelse return null;
         const rev_count = (try optionalIntAttr(self, id, "revCount")) orelse return null;
         const locked_modified = (try optionalIntAttr(self, id, "lastModified")) orelse return null;
         const submodules = (try optionalBoolAttr(self, id, "submodules")) orelse false;
         return try gitTreeValue(self, store_path, nar_hash, rev, rev_count, locked_modified, submodules);
     }
-    if (is_tarball) {
-        const rev = try optionalStringAttr(self, id, "rev");
-        defer if (rev) |r| self.allocator.free(r);
-        return try fetch.tarballTreeValue(self, store_path, nar_hash, last_modified, rev, try optionalIntAttr(self, id, "revCount"));
-    }
-    return try pathTreeValue(self, store_path, nar_hash, last_modified);
-}
-
-/// Build a Nix attrset from a flake.lock `locked` node's JSON (string + integer
-/// fields — type/owner/repo/rev/url/path/narHash/lastModified/...), suitable as
-/// input to `builtinFetchTree`.
-fn jsonObjectToAttrs(self: *VM, obj: std.json.ObjectMap) !Value {
-    var entries: std.ArrayListUnmanaged(heap_mod.AttrEntry) = .empty;
-    defer entries.deinit(self.allocator);
-    var it = obj.iterator();
-    while (it.next()) |e| {
-        const v: Value = switch (e.value_ptr.*) {
-            .string => |s| Value.string(try self.intern.intern(s)),
-            .integer => |n| Value.int(n),
-            .bool => |b| Value.boolVal(b), // e.g. locked `submodules`/`shallow`
-            else => continue, // skip null/nested — fetch specs only read scalars
-        };
-        try entries.append(self.allocator, .{ .name = try self.intern.intern(e.key_ptr.*), .value = v });
-    }
-    return Value.attrs(try self.heap.addAttrs(entries.items));
+    // Tarball and path inputs both report the rev pins they were given.
+    return try fetch.tarballTreeValue(self, store_path, nar_hash, last_modified, locked_rev, try optionalIntAttr(self, id, "revCount"));
 }
 
 /// Publish a value into a pre-captured binding cell, mirroring the `cell_set`
