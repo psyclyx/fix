@@ -63,9 +63,10 @@ pub fn run(process: @import("../process_context.zig").ProcessContext, init: std.
     // evaluation.
     if (options.watch or options.incremental) try ev.enableIncremental();
     if (options.read_write_mode) {
-        // Store writes are observable. Keep them on the demand path so helper
-        // speculation cannot instantiate derivations the user never demanded.
-        ev.setParallelismToggles(true, true);
+        // Store writes are observable. Disable speculative forcing so helpers
+        // cannot instantiate undemanded derivations, while keeping demand-driven
+        // fan-out enabled for strictly walked lists and attrsets.
+        ev.setParallelismToggles(true, options.disable_fanout);
         ev.enableReadWriteEvaluation();
     }
 
