@@ -26,6 +26,7 @@
 //! image can never produce a stale answer.
 
 const std = @import("std");
+const base_mod = @import("base");
 const builtin = @import("builtin");
 const runtime = @import("runtime");
 const store_domain = @import("store");
@@ -562,7 +563,7 @@ fn writeImageFile(engine: *Engine, tmp_path: [:0]const u8, path: [:0]const u8, k
         try sw.alignPage();
         const meta_offset = sw.pos;
         const meta_len: u64 = meta.buf.items.len;
-        const meta_checksum = std.hash.XxHash3.hash(checksum_seed, meta.buf.items);
+        const meta_checksum = base_mod.XxHash3.hash(checksum_seed, meta.buf.items);
         try sw.writeAllRaw(meta.buf.items);
         const footer: FileFooter = .{ .cookie = cookie, .magic = footer_magic };
         try sw.writeAllRaw(std.mem.asBytes(&footer));
@@ -1833,7 +1834,7 @@ pub fn load(engine: *Engine, io: std.Io, path: []const u8, key_text: []const u8)
     if (footer.cookie != header.cookie or !std.mem.eql(u8, &footer.magic, &footer_magic)) return .mismatch;
 
     const meta_slice = mapped[@intCast(header.meta_offset)..][0..@intCast(header.meta_len)];
-    if (std.hash.XxHash3.hash(checksum_seed, meta_slice) != header.meta_checksum) return .mismatch;
+    if (base_mod.XxHash3.hash(checksum_seed, meta_slice) != header.meta_checksum) return .mismatch;
     const t_ck = if (prof) nowNs() else 0;
     if (prof) std.debug.print("inc-prof load: size={d:.2}MB lock={d:.1}ms mmap={d:.2}ms meta_ck={d:.2}ms (meta={d:.2}MB)\n", .{
         @as(f64, @floatFromInt(size)) / (1024.0 * 1024.0),

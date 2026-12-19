@@ -121,7 +121,7 @@ pub fn openVerifiedDelta(allocator: std.mem.Allocator, io: std.Io, path: []const
     if (ftr.delta_cookie != hdr.delta_cookie or !std.mem.eql(u8, &ftr.magic, &delta_footer_magic)) return null;
 
     const body = raw[@sizeOf(DeltaHeader) .. size - @sizeOf(DeltaFooter)];
-    if (std.hash.XxHash3.hash(image.checksum_seed, body) != hdr.body_checksum) return null;
+    if (base_mod.XxHash3.hash(image.checksum_seed, body) != hdr.body_checksum) return null;
 
     var in: image.MetaIn = .{ .data = body };
     const stored_key = in.bytes() catch return null;
@@ -294,7 +294,7 @@ pub fn trySaveDelta(
     var dst_buf: [std.fs.max_path_bytes]u8 = undefined;
     const dst_path = try formatDeltaPath(&dst_buf, path);
 
-    const body_checksum = std.hash.XxHash3.hash(image.checksum_seed, out.buf.items);
+    const body_checksum = base_mod.XxHash3.hash(image.checksum_seed, out.buf.items);
     const total_size: u64 = @sizeOf(DeltaHeader) + out.buf.items.len + @sizeOf(DeltaFooter);
     const hdr: DeltaHeader = .{
         .magic = delta_magic,

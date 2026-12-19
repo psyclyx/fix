@@ -32,6 +32,8 @@ pub const timebase = @import("timebase.zig");
 pub const pagemap = @import("pagemap.zig");
 pub const file_io = @import("file_io.zig");
 pub const env = @import("env.zig");
+pub const xxhash3 = @import("xxhash3.zig");
+pub const XxHash3 = xxhash3.XxHash3;
 
 // Common flat re-exports for the most-used types.
 pub const Deque = deque.Deque;

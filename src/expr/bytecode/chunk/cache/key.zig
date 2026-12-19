@@ -1,6 +1,7 @@
 //! Cache generation identity and deterministic compile-unit keys.
 
 const std = @import("std");
+const base_mod = @import("base");
 const common = @import("wire.zig");
 
 /// The running binary's GNU build-id as lowercase hex, read from the
@@ -102,7 +103,7 @@ pub fn computeKey(source: []const u8, source_path: []const u8, ctx: KeyContext) 
         source.len,
     };
 
-    var meta_xx = std.hash.XxHash3.init(0x9E37_79B9_7F4A_7C15);
+    var meta_xx = base_mod.XxHash3.init(0x9E37_79B9_7F4A_7C15);
     meta_xx.update(std.mem.sliceAsBytes(&fixed));
     if (ctx.home) |h| meta_xx.update(h);
     meta_xx.update(source_path);
@@ -114,7 +115,7 @@ pub fn computeKey(source: []const u8, source_path: []const u8, ctx: KeyContext) 
     meta_wy.update(source_path);
     const meta1 = meta_wy.final();
 
-    const src0 = std.hash.XxHash3.hash(meta0, source);
+    const src0 = base_mod.XxHash3.hash(meta0, source);
     const src1 = std.hash.Wyhash.hash(meta1, source);
 
     var out: Key = undefined;
