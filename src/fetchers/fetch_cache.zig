@@ -1776,18 +1776,18 @@ test "a remote git fetch reports cached only when it skips the remote" {
 
     // `file://` takes the local snapshot path, which reads the repository
     // every time and so is never a cache hit.
-    const local = try fc.fetchGit(&files, .{ .url = url }, null);
+    const local = try fc.fetchGit(&files, .{ .url = url }, null, null);
     defer local.deinit(testing.allocator);
     try testing.expect(!local.cached);
-    const local_again = try fc.fetchGit(&files, .{ .url = url }, null);
+    const local_again = try fc.fetchGit(&files, .{ .url = url }, null, null);
     defer local_again.deinit(testing.allocator);
     try testing.expect(!local_again.cached);
 
     // The remote path, driven over the same repository.
-    const first = try fc.remoteGit(&files, .{ .url = url, .rev = local.rev }, null);
+    const first = try fc.remoteGit(&files, .{ .url = url, .rev = local.rev }, null, null);
     defer first.deinit(testing.allocator);
     try testing.expect(!first.cached);
-    const second = try fc.remoteGit(&files, .{ .url = url, .rev = local.rev }, null);
+    const second = try fc.remoteGit(&files, .{ .url = url, .rev = local.rev }, null, null);
     defer second.deinit(testing.allocator);
     try testing.expect(second.cached);
     try testing.expectEqualStrings(first.rev, second.rev);
