@@ -2,6 +2,7 @@ const std = @import("std");
 const std_testing = std.testing;
 const renderForTest = @import("../test_helpers.zig").renderForTest;
 const renderPathForTest = @import("../test_helpers.zig").renderPathForTest;
+const renderStrictForTest = @import("../test_helpers.zig").renderStrictForTest;
 
 test "hasAttr and getAttr reject non-attrs and non-string names" {
     try std_testing.expectError(error.TypeError, renderForTest("builtins.hasAttr \"a\" 1"));
@@ -122,4 +123,22 @@ test "shaped strict merge still reports duplicate attribute error on colliding n
         error.DuplicateAttribute,
         renderForTest("{ a = 1; ${\"a\"} = 2; }"),
     );
+}
+
+fn expectRender(expected: []const u8, source: []const u8) !void {
+    const out = try renderForTest(source);
+    defer std_testing.allocator.free(out);
+    try std_testing.expectEqualStrings(expected, out);
+}
+
+fn expectStrictRender(expected: []const u8, source: []const u8) !void {
+    const out = try renderStrictForTest(source);
+    defer std_testing.allocator.free(out);
+    try std_testing.expectEqualStrings(expected, out);
+}
+
+test "a parenthesized set value still merges with nested attrpaths" {
+    try expectStrictRender("{ a = { b = 1; c = 2; }; }", "{ a = ({ b = 1; }); a.c = 2; }");
+    try expectStrictRender("{ a = { b = 1; c = 2; }; }", "{ a.c = 2; a = (({ b = 1; })); }");
+    try expectStrictRender("2", "let a = ({ b = 1; }); a.c = 2; in a.c");
 }

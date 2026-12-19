@@ -1246,7 +1246,16 @@ pub const Parser = struct {
     /// Lower a bind `attrpath = expr` into a single `AttrSetEntry`, nesting any
     /// dynamic segments after a static prefix into wrapper attribute sets — the
     /// same shape the recursive-descent parser produced.
-    fn foldBind(self: *Parser, segs: []const Seg, expr: *Node) anyerror!Node.AttrSetEntry {
+    fn foldBind(self: *Parser, segs: []const Seg, expr_in: *Node) anyerror!Node.AttrSetEntry {
+        // Nix's parser has no parenthesis node, so `a = ({ b = 1; }); a.c = 2;`
+        // merges like the unparenthesized set. Drop the wrapper so the merge
+        // (which looks for an attr-set literal value) sees the set.
+        var expr = expr_in;
+        while (expr.tag == .parens) {
+            const inner = expr.data.parens;
+            if (ast.unwrapParens(inner).tag != .attr_set) break;
+            expr = inner;
+        }
         const start = switch (segs[0]) {
             .static => |name| name.offset,
             .dynamic => |dynamic| dynamic.offset,
