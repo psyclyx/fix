@@ -26,6 +26,7 @@
 //! image can never produce a stale answer.
 
 const std = @import("std");
+const builtin = @import("builtin");
 const runtime = @import("runtime");
 const store_domain = @import("store");
 const Engine = @import("../evaluator.zig").Engine;
@@ -132,12 +133,12 @@ comptime {
 pub fn readHeaderCookie(path: []const u8) ?u64 {
     var path_buf: [std.fs.max_path_bytes]u8 = undefined;
     const path_z = std.fmt.bufPrintZ(&path_buf, "{s}", .{path}) catch return null;
-    const fd = c.open(path_z.ptr, @bitCast(std.posix.O{ .ACCMODE = .RDONLY, .CLOEXEC = true }), @as(c_uint, 0));
+    const fd = sys.open(path_z.ptr, @bitCast(std.posix.O{ .ACCMODE = .RDONLY, .CLOEXEC = true }), @as(c_uint, 0));
     if (fd < 0) return null;
-    defer _ = c.close(fd);
+    defer _ = sys.close(fd);
     var hdr: FileHeader = undefined;
     const dst = std.mem.asBytes(&hdr);
-    const r = c.pread(fd, dst.ptr, dst.len, 0);
+    const r = sys.pread(fd, dst.ptr, dst.len, 0);
     if (r != dst.len) return null;
     if (!std.mem.eql(u8, &hdr.magic, &magic) or hdr.version != format_version) return null;
     return hdr.cookie;
@@ -219,13 +220,13 @@ const SectionWriter = struct {
     pos: u64 = page_size,
 
     fn init(fd: c_int) !SectionWriter {
-        if (c.lseek(fd, @intCast(page_size), seek_set) < 0) return error.ImageWriteFailed;
+        if (sys.lseek(fd, @intCast(page_size), seek_set) < 0) return error.ImageWriteFailed;
         return .{ .fd = fd, .pos = page_size };
     }
 
     fn seekTo(self: *SectionWriter, target: u64) !void {
         if (target == self.pos) return;
-        if (c.lseek(self.fd, @intCast(target), seek_set) < 0) return error.ImageWriteFailed;
+        if (sys.lseek(self.fd, @intCast(target), seek_set) < 0) return error.ImageWriteFailed;
         self.pos = target;
     }
 
@@ -237,7 +238,7 @@ const SectionWriter = struct {
     fn writeAllRaw(self: *SectionWriter, data: []const u8) !void {
         var off: usize = 0;
         while (off < data.len) {
-            const r = c.write(self.fd, data[off..].ptr, data.len - off);
+            const r = sys.write(self.fd, data[off..].ptr, data.len - off);
             if (r <= 0) return error.ImageWriteFailed;
             off += @intCast(r);
         }
@@ -508,14 +509,14 @@ pub fn save(engine: *Engine, io: std.Io, path: []const u8, key_text: []const u8,
     const lock = try lockImage(path, .exclusive);
     const stopped = engine.stopWorldForFork();
     if (effective_mode == .detached) {
-        const pid = c.fork();
+        const pid = sys.fork();
         if (pid == 0) {
-            const devnull = c.open("/dev/null", @bitCast(std.posix.O{ .ACCMODE = .RDWR }), @as(c_uint, 0));
+            const devnull = sys.open("/dev/null", @bitCast(std.posix.O{ .ACCMODE = .RDWR }), @as(c_uint, 0));
             if (devnull >= 0) {
-                _ = c.dup2(devnull, 0);
-                _ = c.dup2(devnull, 1);
-                _ = c.dup2(devnull, 2);
-                if (devnull > 2) _ = c.close(devnull);
+                _ = sys.dup2(devnull, 0);
+                _ = sys.dup2(devnull, 1);
+                _ = sys.dup2(devnull, 2);
+                if (devnull > 2) _ = sys.close(devnull);
             }
             const ok = blk: {
                 const saved_delta = image_delta.trySaveDelta(engine, path, key_text, cookie, random[0..8]) catch break :blk false;
@@ -526,16 +527,16 @@ pub fn save(engine: *Engine, io: std.Io, path: []const u8, key_text: []const u8,
                 }
                 break :blk true;
             };
-            c._exit(if (ok) 0 else 1);
+            sys._exit(if (ok) 0 else 1);
         }
         if (pid > 0) {
             if (stopped) engine.resumeWorldAfterFork();
-            _ = c.close(lock);
+            _ = sys.close(lock);
             return;
         }
     }
     defer if (stopped) engine.resumeWorldAfterFork();
-    defer _ = c.close(lock);
+    defer _ = sys.close(lock);
     if (!try image_delta.trySaveDelta(engine, path, key_text, cookie, random[0..8])) {
         try normalizeForSave(engine);
         try writeImageFile(engine, tmp_path, path_z, key_text, cookie);
@@ -544,14 +545,14 @@ pub fn save(engine: *Engine, io: std.Io, path: []const u8, key_text: []const u8,
 }
 
 fn writeImageFile(engine: *Engine, tmp_path: [:0]const u8, path: [:0]const u8, key_text: []const u8, cookie: u64) !void {
-    const fd = c.open(tmp_path.ptr, @bitCast(std.posix.O{ .ACCMODE = .WRONLY, .CREAT = true, .TRUNC = true, .CLOEXEC = true }), @as(c_uint, 0o644));
+    const fd = sys.open(tmp_path.ptr, @bitCast(std.posix.O{ .ACCMODE = .WRONLY, .CREAT = true, .TRUNC = true, .CLOEXEC = true }), @as(c_uint, 0o644));
     if (fd < 0) return error.ImageWriteFailed;
     var renamed = false;
     defer if (!renamed) {
-        _ = c.unlink(tmp_path.ptr);
+        _ = sys.unlink(tmp_path.ptr);
     };
     {
-        defer _ = c.close(fd);
+        defer _ = sys.close(fd);
         var sw = try SectionWriter.init(fd);
         var meta: MetaOut = .{ .allocator = engine.allocator };
         defer meta.deinit();
@@ -577,9 +578,9 @@ fn writeImageFile(engine: *Engine, tmp_path: [:0]const u8, path: [:0]const u8, k
             .meta_checksum = meta_checksum,
         };
         const hdr_bytes = std.mem.asBytes(&header);
-        if (c.pwrite(fd, hdr_bytes.ptr, hdr_bytes.len, 0) != hdr_bytes.len) return error.ImageWriteFailed;
+        if (sys.pwrite(fd, hdr_bytes.ptr, hdr_bytes.len, 0) != hdr_bytes.len) return error.ImageWriteFailed;
     }
-    if (c.rename(tmp_path.ptr, path.ptr) != 0) return error.ImageWriteFailed;
+    if (sys.rename(tmp_path.ptr, path.ptr) != 0) return error.ImageWriteFailed;
     renamed = true;
 }
 
@@ -590,16 +591,66 @@ const LockMode = enum { shared, exclusive };
 fn lockImage(path: []const u8, mode: LockMode) !c_int {
     var buf: [std.fs.max_path_bytes]u8 = undefined;
     const lock_path = try std.fmt.bufPrintZ(&buf, "{s}.lock", .{path});
-    const fd = c.open(lock_path.ptr, @bitCast(std.posix.O{ .ACCMODE = .RDWR, .CREAT = true, .CLOEXEC = true }), @as(c_uint, 0o644));
+    const fd = sys.open(lock_path.ptr, @bitCast(std.posix.O{ .ACCMODE = .RDWR, .CREAT = true, .CLOEXEC = true }), @as(c_uint, 0o644));
     if (fd < 0) return error.ImageLockFailed;
     const op: c_int = if (mode == .exclusive) 2 else 1; // LOCK_EX / LOCK_SH
-    while (c.flock(fd, op) != 0) {}
+    while (sys.flock(fd, op) != 0) {}
     return fd;
 }
 
-pub const c_api = c;
+/// Raw file and process primitives for the save path, in libc convention
+/// (`-1` on failure, otherwise the result) so callers read the same on every
+/// target. Linux links no libc, so it issues the syscalls directly; Darwin
+/// always links libSystem and calls it. No primitive retries `EINTR`.
+pub const sys = if (builtin.os.tag == .linux) linux_sys else libc_sys;
 
-const c = struct {
+const linux_sys = struct {
+    const linux = std.os.linux;
+
+    /// Map a raw syscall return (negative errno in `usize`) to libc convention.
+    fn ret(comptime T: type, rc: usize) T {
+        return if (linux.errno(rc) == .SUCCESS) @intCast(rc) else -1;
+    }
+
+    pub fn fork() c_int {
+        return ret(c_int, linux.fork());
+    }
+    pub fn open(path: [*:0]const u8, flags: c_int, mode: c_uint) c_int {
+        return ret(c_int, linux.openat(linux.AT.FDCWD, path, @bitCast(flags), mode));
+    }
+    pub fn write(fd: c_int, buf: [*]const u8, n: usize) isize {
+        return ret(isize, linux.write(fd, buf, n));
+    }
+    pub fn pwrite(fd: c_int, buf: [*]const u8, n: usize, offset: i64) isize {
+        return ret(isize, linux.pwrite(fd, buf, n, offset));
+    }
+    pub fn pread(fd: c_int, buf: [*]u8, n: usize, offset: i64) isize {
+        return ret(isize, linux.pread(fd, buf, n, offset));
+    }
+    pub fn lseek(fd: c_int, offset: i64, whence: c_int) i64 {
+        return ret(i64, linux.lseek(fd, offset, @intCast(whence)));
+    }
+    pub fn close(fd: c_int) c_int {
+        return ret(c_int, linux.close(fd));
+    }
+    pub fn rename(old: [*:0]const u8, new: [*:0]const u8) c_int {
+        return ret(c_int, linux.renameat(linux.AT.FDCWD, old, linux.AT.FDCWD, new));
+    }
+    pub fn unlink(path: [*:0]const u8) c_int {
+        return ret(c_int, linux.unlinkat(linux.AT.FDCWD, path, 0));
+    }
+    pub fn dup2(old: c_int, new: c_int) c_int {
+        return ret(c_int, linux.dup2(old, new));
+    }
+    pub fn flock(fd: c_int, op: c_int) c_int {
+        return ret(c_int, linux.flock(fd, op));
+    }
+    pub fn _exit(code: c_int) noreturn {
+        linux.exit_group(code);
+    }
+};
+
+const libc_sys = struct {
     pub extern "c" fn fork() c_int;
     pub extern "c" fn open(path: [*:0]const u8, flags: c_int, ...) c_int;
     pub extern "c" fn write(fd: c_int, buf: [*]const u8, n: usize) isize;
@@ -1745,7 +1796,7 @@ pub fn load(engine: *Engine, io: std.Io, path: []const u8, key_text: []const u8)
     const prof = profEnabled();
     const t0 = if (prof) nowNs() else 0;
     if (lockImage(path, .shared)) |lock| {
-        _ = c.close(lock);
+        _ = sys.close(lock);
     } else |_| {}
     const t_lock = if (prof) nowNs() else 0;
     var file = std.Io.Dir.cwd().openFile(io, path, .{}) catch |err| switch (err) {

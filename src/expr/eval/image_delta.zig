@@ -91,7 +91,7 @@ fn formatDeltaTmpPath(buf: *[std.fs.max_path_bytes]u8, path: []const u8, rand: *
 pub fn unlinkDelta(path: []const u8) void {
     var buf: [std.fs.max_path_bytes]u8 = undefined;
     const dp = std.fmt.bufPrintZ(&buf, "{s}.delta", .{path}) catch return;
-    _ = image.c_api.unlink(dp.ptr);
+    _ = image.sys.unlink(dp.ptr);
 }
 
 /// Open and validate `<path>.delta` against `base_cookie` and `key_text`.
@@ -309,19 +309,19 @@ pub fn trySaveDelta(
         .magic = delta_footer_magic,
     };
 
-    const fd = image.c_api.open(tmp_path.ptr, @bitCast(std.posix.O{ .ACCMODE = .WRONLY, .CREAT = true, .TRUNC = true, .CLOEXEC = true }), @as(c_uint, 0o644));
+    const fd = image.sys.open(tmp_path.ptr, @bitCast(std.posix.O{ .ACCMODE = .WRONLY, .CREAT = true, .TRUNC = true, .CLOEXEC = true }), @as(c_uint, 0o644));
     if (fd < 0) return error.ImageWriteFailed;
     var renamed = false;
     defer if (!renamed) {
-        _ = image.c_api.unlink(tmp_path.ptr);
+        _ = image.sys.unlink(tmp_path.ptr);
     };
     {
-        defer _ = image.c_api.close(fd);
+        defer _ = image.sys.close(fd);
         try writeAllFd(fd, std.mem.asBytes(&hdr));
         try writeAllFd(fd, out.buf.items);
         try writeAllFd(fd, std.mem.asBytes(&ftr));
     }
-    if (image.c_api.rename(tmp_path.ptr, dst_path.ptr) != 0) return error.ImageWriteFailed;
+    if (image.sys.rename(tmp_path.ptr, dst_path.ptr) != 0) return error.ImageWriteFailed;
     renamed = true;
 
     if (prof) {
@@ -345,7 +345,7 @@ pub fn trySaveDelta(
 fn writeAllFd(fd: c_int, data: []const u8) !void {
     var off: usize = 0;
     while (off < data.len) {
-        const r = image.c_api.write(fd, data[off..].ptr, data.len - off);
+        const r = image.sys.write(fd, data[off..].ptr, data.len - off);
         if (r <= 0) return error.ImageWriteFailed;
         off += @intCast(r);
     }
