@@ -1631,7 +1631,7 @@ fn mapPopulated(comptime T: type, count: usize) ![]T {
         null,
         bytes,
         .{ .READ = true, .WRITE = true },
-        .{ .TYPE = .PRIVATE, .ANONYMOUS = true, .POPULATE = true },
+        if (@hasField(std.posix.MAP, "POPULATE")) .{ .TYPE = .PRIVATE, .ANONYMOUS = true, .POPULATE = true } else .{ .TYPE = .PRIVATE, .ANONYMOUS = true },
         -1,
         0,
     );
