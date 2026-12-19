@@ -1230,8 +1230,27 @@ test "pure evaluation sandboxes env, out-of-tree reads, search paths, and unlock
     // `<nix/fetchurl.nix>` stays importable (it resolves to embedded source,
     // not a search-path entry or an on-disk read).
     try std.testing.expectEqual(@as(i64, 0), (try ev.evaluate("builtins.length builtins.nixPath")).asInt());
-    try std.testing.expectError(error.NixThrow, ev.evaluate("builtins.findFile [ { prefix = \"\"; path = \"/\"; } ] \"etc\""));
     try std.testing.expect(!(try ev.evaluate("(builtins.tryEval <nixpkgs-overlays>).success")).asBool());
+    // Only the default search path is emptied: an explicit list still resolves
+    // inside the readable roots, directly or through a lexical `__nixPath`, and
+    // a miss there is the same catchable not-found throw.
+    const found_src = try std.fmt.allocPrint(std.testing.allocator, "toString (builtins.findFile [ {{ prefix = \"\"; path = \"{s}\"; }} ] \"inside.txt\")", .{dir});
+    defer std.testing.allocator.free(found_src);
+    try std.testing.expectEqualStrings(inside, ev.intern.get((try ev.evaluate(found_src)).asInternId()));
+    const lexical_src = try std.fmt.allocPrint(std.testing.allocator, "let __nixPath = [ {{ prefix = \"here\"; path = \"{s}\"; }} ]; in builtins.readFile <here/inside.txt>", .{dir});
+    defer std.testing.allocator.free(lexical_src);
+    try std.testing.expectEqualStrings("INSIDE", ev.intern.get((try ev.evaluate(lexical_src)).asInternId()));
+    const missing_src = try std.fmt.allocPrint(std.testing.allocator, "(builtins.tryEval (builtins.findFile [ {{ prefix = \"\"; path = \"{s}\"; }} ] \"absent\")).success", .{dir});
+    defer std.testing.allocator.free(missing_src);
+    try std.testing.expect(!(try ev.evaluate(missing_src)).asBool());
+    // A base outside the readable roots is refused rather than probed (Nix:
+    // "access to absolute path '/etc' is forbidden in pure evaluation mode"),
+    // and so is a name that walks out of an allowed base.
+    try std.testing.expectError(error.RestrictedInPureEval, ev.evaluate("builtins.findFile [ { prefix = \"\"; path = \"/etc\"; } ] \"hostname\""));
+    try std.testing.expectError(error.RestrictedInPureEval, ev.evaluate("builtins.findFile [ { prefix = \"\"; path = \"/\"; } ] \"etc\""));
+    const escape_src = try std.fmt.allocPrint(std.testing.allocator, "builtins.findFile [ {{ prefix = \"\"; path = \"{s}\"; }} ] \"../outside\"", .{dir});
+    defer std.testing.allocator.free(escape_src);
+    try std.testing.expectError(error.RestrictedInPureEval, ev.evaluate(escape_src));
     const fetchurl_fn = try ev.evaluate("builtins.isFunction (import <nix/fetchurl.nix>)");
     try std.testing.expect(fetchurl_fn.asBool());
     try std.testing.expectError(

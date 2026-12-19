@@ -303,9 +303,11 @@ pub fn builtinFindFile(self: *VM, search_path_arg: Value, name_arg: Value) !Valu
     const path_id = try self.intern.intern("path");
     const prefix_id = try self.intern.intern("prefix");
     const list_id = search_path.asObjectId();
-    // Pure eval sees an empty search path, as in Nix: `<...>` is a catchable
-    // not-found throw (nixpkgs' impure-overlays.nix `tryEval`s one).
-    const n = if (purity.pure(self) and !is_corepkgs) 0 else try self.heap.getListLen(list_id);
+    // Pure eval exposes an empty `builtins.nixPath` (`builtins.buildAttrSet`),
+    // so `<...>` finds nothing and fails with the catchable not-found throw
+    // below, as in Nix (nixpkgs' impure-overlays.nix `tryEval`s one). An
+    // explicit list is still searched; `findFileCandidate` confines its reads.
+    const n = try self.heap.getListLen(list_id);
     var idx: usize = 0;
     while (idx < n) : (idx += 1) {
         const item = try self.heap.getListItem(list_id, idx);
@@ -367,9 +369,18 @@ pub fn builtinFindFile(self: *VM, search_path_arg: Value, name_arg: Value) !Valu
 }
 
 pub fn findFileCandidate(self: *VM, base: []const u8, prefix: []const u8, name: []const u8) !?[]u8 {
+    // A search-path base is a filesystem read like any other, so pure eval
+    // confines it to the store and the flake's own sources. Nix refuses
+    // `builtins.findFile [{ prefix = ""; path = "/etc"; }] "hostname"` with
+    // "access to absolute path '/etc' is forbidden in pure evaluation mode"
+    // rather than disclosing whether the file exists.
+    try purity.enforceReadPath(self, base);
     const suffix = path_ops.searchPathSuffix(prefix, name) orelse return null;
     const candidate = try std.fs.path.resolve(self.allocator, &.{ base, suffix });
     errdefer self.allocator.free(candidate);
+    // The resolved path too: a `name` carrying `..` must not walk out of an
+    // allowed base.
+    try purity.enforceReadPath(self, candidate);
     if (try self.files.pathExists(candidate)) return candidate;
     self.allocator.free(candidate);
     return null;
