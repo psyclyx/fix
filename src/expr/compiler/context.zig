@@ -126,6 +126,11 @@ pub const Compiler = struct {
     /// Current recursion depth of compile-time constant folding; see
     /// `fold.max_fold_depth`.
     fold_depth: u16 = 0,
+    /// Current `compileNode` recursion depth, carried into child compilers.
+    /// Sub-parses started mid-compile (string interpolation, elided bodies)
+    /// start their nesting count here, so `Parser.max_nesting_depth` bounds
+    /// the whole native recursion rather than each fragment separately.
+    node_depth: u32 = 0,
     slot_count: u16,
     /// Count of attr value bodies deferred during this compile (lazy
     /// per-attr compilation). Tracked on the ROOT compiler (children
@@ -314,6 +319,7 @@ pub const Compiler = struct {
             self.heap,
         );
         child.parent = self;
+        child.node_depth = self.node_depth;
         child.scoped_base = self.scoped_base;
         child.emit_wide_ids = self.emit_wide_ids;
         child.base_path = self.base_path;

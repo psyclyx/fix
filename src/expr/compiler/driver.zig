@@ -91,6 +91,8 @@ fn compileAmbientScope(self: *Compiler, node: *const Node, scope_value: Value) !
 }
 
 fn compileNode(self: *Compiler, node: *const Node) anyerror!void {
+    self.node_depth += 1;
+    defer self.node_depth -= 1;
     const start = self.builder.code.items.len;
     try compileNodeImpl(self, node);
     const end = self.builder.code.items.len;

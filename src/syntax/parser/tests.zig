@@ -1185,3 +1185,33 @@ test "elision: disabled by default" {
         try std.testing.expect(entry.expr.tag != .elided);
     }
 }
+
+fn parseNested(a: std.mem.Allocator, open: []const u8, close: []const u8, depth: usize, base_depth: u32) !void {
+    var src: std.ArrayListUnmanaged(u8) = .empty;
+    defer src.deinit(a);
+    for (0..depth) |_| try src.appendSlice(a, open);
+    try src.append(a, '1');
+    for (0..depth) |_| try src.appendSlice(a, close);
+
+    var arena = ast.AstArena.init(a);
+    defer arena.deinit();
+    var parser = Parser.init(a, &arena, src.items);
+    defer parser.deinit();
+    parser.base_depth = base_depth;
+    _ = try parser.parse();
+}
+
+test "nesting past max_nesting_depth is a parse error, not a deep tree" {
+    const a = std.testing.allocator;
+    const max = Parser.max_nesting_depth;
+    try parseNested(a, "(", ")", max - 1, 0);
+    try std.testing.expectError(error.ParseError, parseNested(a, "(", ")", max + 1, 0));
+    try std.testing.expectError(error.ParseError, parseNested(a, "[", "]", 200_000, 0));
+    // A left-nested operator chain is as deep as it is long.
+    try std.testing.expectError(error.ParseError, parseNested(a, "1+", "", max + 1, 0));
+    // Sibling lists don't nest.
+    try parseNested(a, "[ 1 ", "]", 1, 0);
+    // A fragment parsed mid-compile shares the budget with its context.
+    try parseNested(a, "(", ")", 10, 0);
+    try std.testing.expectError(error.ParseError, parseNested(a, "(", ")", 10, max - 5));
+}

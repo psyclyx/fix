@@ -161,6 +161,10 @@ pub const Parser = struct {
     arena: *ast.AstArena,
     source: []const u8,
     had_error: bool,
+    /// Nesting already on the native stack when this parse's tree will be
+    /// compiled — nonzero for fragments sub-parsed mid-compile. Counts against
+    /// `max_nesting_depth` together with the fragment's own depth.
+    base_depth: u32 = 0,
     diagnostics: std.ArrayListUnmanaged(Diagnostic),
     /// Whether any `|>`/`<|` pipe operator was parsed. Enforcement that the
     /// `pipe-operators` feature is enabled happens at the compile chokepoint
@@ -421,6 +425,38 @@ pub const Parser = struct {
         clauses: u32 = 0,
     };
 
+    /// Deepest expression nesting a parse accepts. The table-driven parse
+    /// itself is iterative, but every compiler pass after it (scope and let
+    /// analysis, folding, code generation) recurses over the tree on the
+    /// native stack — for the root file, the main thread's 8 MiB. In a release
+    /// build the costliest shapes take ~1.2 KiB (nested list literals) to
+    /// ~3.2 KiB (nested pattern lambdas, weighted double) of stack per level
+    /// and fault near 6,700 and 2,500 levels, so this cap keeps the worst case
+    /// near 3 MiB: a clean parse error instead of a segfault. Real code nests
+    /// a few dozen levels; Nix has no limit here and overruns its stack.
+    pub const max_nesting_depth: u32 = 2048;
+
+    /// How much reducing production `p` deepens the tree. Unit productions
+    /// (`pass`) only rename a nonterminal, and the list-shaped nonterminals
+    /// (bindings, clauses, list items, attribute paths) accumulate siblings,
+    /// so neither adds a level. A pattern lambda compiles through a child
+    /// compiler plus formal-binding frames — the heaviest level there is.
+    fn nestingWeight(p: u32) u32 {
+        return switch (grammar.act_of_prod[p]) {
+            .pass => 0,
+            .lambda_no_bind, .lambda_bind_before, .lambda_bind_after => 2,
+            else => {
+                const lhs = Tab.prod_lhs[p];
+                // The augmented start production's lhs lies past the real ones.
+                if (lhs >= std.enums.values(grammar.Nonterminal).len) return 0;
+                return switch (@as(grammar.Nonterminal, @fromBackingInt(@intCast(lhs)))) {
+                    .expr, .expr_if, .expr_op, .expr_app, .expr_select, .expr_simple => 1,
+                    else => 0,
+                };
+            },
+        };
+    }
+
     fn drive(self: *Parser, scanner: *Scanner) !?*Node {
         const gpa = self.allocator;
         // Tokens stream straight from the scanner — no token array. The
@@ -432,10 +468,15 @@ pub const Parser = struct {
         defer gpa.free(states);
         var vals = try gpa.alloc(Value, cap);
         defer gpa.free(vals);
+        // Expression nesting depth of each stack entry's value (0 for tokens
+        // and list accumulators' own level): see `max_nesting_depth`.
+        var depths = try gpa.alloc(u32, cap);
+        defer gpa.free(depths);
 
         var sp: usize = 0; // number of entries on the stack
         states[sp] = Tab.start_state;
         vals[sp] = .{ .nil = {} };
+        depths[sp] = 0;
         sp += 1;
 
         // Body-span elision bookkeeping (only maintained when enabled —
@@ -463,6 +504,7 @@ pub const Parser = struct {
                         cap *= 2;
                         states = try gpa.realloc(states, cap);
                         vals = try gpa.realloc(vals, cap);
+                        depths = try gpa.realloc(depths, cap);
                     }
                     if (self.elide_bodies) elide: {
                         // Grammar-wide, `=` appears only in the two bind
@@ -483,10 +525,13 @@ pub const Parser = struct {
                         // lookahead becomes the terminating `;`.
                         states[sp] = eq_state;
                         vals[sp] = .{ .tok = tok };
+                        depths[sp] = 0;
                         sp += 1;
                         const node = try self.arena.createNode(.elided, .{ .atom = res.span });
                         states[sp] = @intCast(g);
                         vals[sp] = .{ .node = node };
+                        // The body is sub-parsed (and depth-checked) on its own.
+                        depths[sp] = 1;
                         sp += 1;
                         scanner.* = res.scanner;
                         tok = res.semi;
@@ -495,6 +540,7 @@ pub const Parser = struct {
                     }
                     states[sp] = lr.cellArg(c);
                     vals[sp] = .{ .tok = tok };
+                    depths[sp] = 0;
                     sp += 1;
                     if (self.elide_bodies) {
                         switch (tok.type) {
@@ -530,6 +576,13 @@ pub const Parser = struct {
                     const p = lr.cellArg(c);
                     const n = Tab.prod_rhs_len[p];
                     const base = sp - n;
+                    var depth: u32 = 0;
+                    for (depths[base .. base + n]) |d| depth = @max(depth, d);
+                    depth += nestingWeight(p);
+                    if (depth +| self.base_depth > max_nesting_depth) {
+                        try self.report(tok, "Expression nested too deeply.");
+                        return null;
+                    }
                     const result = try self.runAction(grammar.act_of_prod[p], vals[base .. base + n]);
                     sp = base;
                     const g = Tab.goto_table[states[sp - 1] * Tab.num_nonterminals + Tab.prod_lhs[p]];
@@ -541,9 +594,11 @@ pub const Parser = struct {
                         cap *= 2;
                         states = try gpa.realloc(states, cap);
                         vals = try gpa.realloc(vals, cap);
+                        depths = try gpa.realloc(depths, cap);
                     }
                     states[sp] = @intCast(g);
                     vals[sp] = result;
+                    depths[sp] = depth;
                     sp += 1;
                 },
                 lr.action_accept => {

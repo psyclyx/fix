@@ -208,6 +208,7 @@ pub fn materializeElided(self: *Compiler, node: *const Node) anyerror!*Node {
     const body_source = self.source[atom.offset .. atom.offset + atom.len];
     var parser = parser_mod.Parser.init(self.allocator, arena, body_source);
     defer parser.deinit();
+    parser.base_depth = self.node_depth;
     const expr = parser.parse() catch |err| {
         try diagnostics.absorbParserDiagnostics(self, parser.diagnostics.items, atom.offset);
         return err;
@@ -237,6 +238,7 @@ fn compileInterpolatedExprWithToString(
 
     var parser = parser_mod.Parser.init(self.allocator, &arena, expr_source);
     defer parser.deinit();
+    parser.base_depth = self.node_depth;
     const expr = parser.parse() catch |err| {
         try diagnostics.absorbParserDiagnostics(self, parser.diagnostics.items, source_offset);
         return err;

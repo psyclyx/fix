@@ -75,8 +75,8 @@ pub fn kindAt(source: []const u8, start: usize) ?LiteralKind {
 
 pub fn scanLiteral(source: []const u8, start: usize, kind: LiteralKind) ?usize {
     return switch (kind) {
-        .double_quoted => scanDoubleQuoted(source, start),
-        .indented => scanIndented(source, start),
+        .double_quoted => scanDoubleQuoted(source, start, 0),
+        .indented => scanIndented(source, start, 0),
     };
 }
 
@@ -112,7 +112,7 @@ pub fn parseLiteral(
     };
 }
 
-fn scanDoubleQuoted(source: []const u8, start: usize) ?usize {
+fn scanDoubleQuoted(source: []const u8, start: usize, nesting: u32) ?usize {
     if (start >= source.len or source[start] != '"') return null;
     var i = start + 1;
     while (i < source.len) {
@@ -125,7 +125,7 @@ fn scanDoubleQuoted(source: []const u8, start: usize) ?usize {
                 const run_start = i;
                 while (i < source.len and source[i] == '$') i += 1;
                 if (i < source.len and source[i] == '{' and (i - run_start) % 2 == 1) {
-                    const end = findInterpolationEnd(source, i + 1) orelse return null;
+                    const end = findInterpolationEndAt(source, i + 1, nesting) orelse return null;
                     i = end + 1;
                 }
             },
@@ -135,7 +135,7 @@ fn scanDoubleQuoted(source: []const u8, start: usize) ?usize {
     return null;
 }
 
-fn scanIndented(source: []const u8, start: usize) ?usize {
+fn scanIndented(source: []const u8, start: usize, nesting: u32) ?usize {
     if (start + 1 >= source.len or source[start] != '\'' or source[start + 1] != '\'') return null;
     var i = start + 2;
     while (i < source.len) {
@@ -145,7 +145,7 @@ fn scanIndented(source: []const u8, start: usize) ?usize {
             const run_start = i;
             while (i < source.len and source[i] == '$') i += 1;
             if (i < source.len and source[i] == '{' and (i - run_start) % 2 == 1) {
-                const end = findInterpolationEnd(source, i + 1) orelse return null;
+                const end = findInterpolationEndAt(source, i + 1, nesting) orelse return null;
                 i = end + 1;
             }
             continue;
@@ -164,18 +164,28 @@ fn scanIndented(source: []const u8, start: usize) ?usize {
     return null;
 }
 
+/// Deepest string-within-interpolation nesting the scan follows. The scan
+/// recurses once per nested string literal; past this it reports no end, so
+/// the literal is rejected as malformed instead of overrunning the stack.
+pub const max_string_nesting: u32 = 1024;
+
 pub fn findInterpolationEnd(source: []const u8, start: usize) ?usize {
+    return findInterpolationEndAt(source, start, 0);
+}
+
+fn findInterpolationEndAt(source: []const u8, start: usize, nesting: u32) ?usize {
+    if (nesting >= max_string_nesting) return null;
     var depth: usize = 1;
     var i = start;
     while (i < source.len) {
         i = skipToAnyOf(source, i, "\"'#/{}");
         if (i >= source.len) break;
         if (source[i] == '"') {
-            i = scanDoubleQuoted(source, i) orelse return null;
+            i = scanDoubleQuoted(source, i, nesting + 1) orelse return null;
             continue;
         }
         if (source[i] == '\'' and i + 1 < source.len and source[i + 1] == '\'') {
-            i = scanIndented(source, i) orelse return null;
+            i = scanIndented(source, i, nesting + 1) orelse return null;
             continue;
         }
         if (source[i] == '#') {
@@ -571,6 +581,19 @@ test "literal parsing handles every allocation failure" {
 test "scans nested interpolation strings" {
     const source = "\"a${{ x = \"}\"; }.x}b\"";
     try std.testing.expectEqual(source.len, scanLiteral(source, 0, .double_quoted).?);
+}
+
+test "string-in-interpolation nesting past max_string_nesting has no end" {
+    const a = std.testing.allocator;
+    var src: std.ArrayListUnmanaged(u8) = .empty;
+    defer src.deinit(a);
+    const depth = max_string_nesting + 1;
+    for (0..depth) |_| try src.appendSlice(a, "\"${");
+    try src.appendSlice(a, "1");
+    for (0..depth) |_| try src.appendSlice(a, "}\"");
+    try std.testing.expectEqual(null, scanLiteral(src.items, 0, .double_quoted));
+    // One level in, the same text is just within the limit.
+    try std.testing.expectEqual(src.items.len - 2, scanLiteral(src.items, 3, .double_quoted).?);
 }
 
 test "parses double quoted text and interpolation" {
