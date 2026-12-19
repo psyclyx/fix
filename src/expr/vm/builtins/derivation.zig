@@ -233,11 +233,18 @@ fn buildLazyValueForOutput(
     const original_attrs = try self.heap.materializeAttrs(attrs_id);
     var entries: std.ArrayListUnmanaged(heap_mod.AttrEntry) = .empty;
     defer entries.deinit(self.allocator);
+    // The attributes `derivation` adds carry CppNix's positions (see
+    // `InternalPos`). The caller's own attributes do not keep theirs here:
+    // resolving them through a layered argument set costs more than the
+    // rare `unsafeGetAttrPos` on a derivation is worth.
+    var positions: std.ArrayListUnmanaged(heap_mod.AttrPosEntry) = .empty;
+    defer positions.deinit(self.allocator);
 
     for (original_attrs.names, original_attrs.values) |entry_name, entry_value| {
         if (derivation.isSyntheticName(self.intern, self.intern.get(entry_name), outputs)) continue;
         try entries.append(self.allocator, .{ .name = entry_name, .value = entry_value });
     }
+    const internal = try InternalPos.init(self);
 
     try entries.append(self.allocator, .{
         .name = try self.intern.wellKnown(.type_),
@@ -251,6 +258,15 @@ fn buildLazyValueForOutput(
         .name = try self.intern.wellKnown(.drv_attrs),
         .value = Value.attrs(try self.heap.addAttrsView(original_attrs)),
     });
+    try positions.appendSlice(self.allocator, &.{
+        internal.at(try self.intern.wellKnown(.type_), .type_),
+        internal.at(try self.intern.wellKnown(.output_name), .output_name),
+        internal.at(try self.intern.wellKnown(.drv_attrs), .drv_attrs),
+        internal.at(try self.intern.wellKnown(.drv_path), .drv_path),
+        internal.at(try self.intern.wellKnown(.out_path), .out_path),
+        internal.at(try self.intern.wellKnown(.all), .all),
+    });
+    for (names) |output_name| try positions.append(self.allocator, internal.at(output_name, .output));
 
     try appendLazyDerivationAttrId(self, &entries, attrs_id, try self.intern.wellKnown(.drv_path));
     if (selected_index != 0) {
@@ -274,8 +290,34 @@ fn buildLazyValueForOutput(
     }
     try entries.append(self.allocator, .{ .name = try self.intern.wellKnown(.all), .value = all });
 
-    return Value.attrs(try self.heap.addAttrs(entries.items));
+    return Value.attrs(try self.heap.addAttrsWithPositions(entries.items, positions.items));
 }
+
+/// Where CppNix's `derivation` (its corelib `derivation-internal.nix`)
+/// defines the attributes it adds, which `unsafeGetAttrPos` reports.
+/// Lix answers null for these; fix follows CppNix.
+const InternalPos = struct {
+    file: InternId,
+
+    const Attr = enum { all, drv_attrs, output, out_path, drv_path, type_, output_name };
+
+    fn init(self: *VM) !InternalPos {
+        return .{ .file = try self.intern.intern("/derivation-internal.nix") };
+    }
+
+    fn at(self: InternalPos, name: InternId, attr: Attr) heap_mod.AttrPosEntry {
+        const line_col: [2]u32 = switch (attr) {
+            .all => .{ 43, 7 }, // `all = map (x: x.value) outputsList;`
+            .drv_attrs => .{ 44, 15 }, // `inherit drvAttrs;`
+            .output => .{ 49, 5 }, // `value = commonAttrs // { ... };` (via listToAttrs)
+            .out_path => .{ 50, 7 },
+            .drv_path => .{ 51, 7 },
+            .type_ => .{ 52, 7 },
+            .output_name => .{ 53, 15 }, // `inherit outputName;`
+        };
+        return .{ .name = name, .pos = .{ .file = self.file, .line = line_col[0], .column = line_col[1] } };
+    }
+};
 
 fn appendLazyDerivationAttrId(
     self: *VM,

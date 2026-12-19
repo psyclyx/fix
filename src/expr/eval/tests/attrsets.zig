@@ -170,3 +170,22 @@ test "an absent formal's computed fallback stays an unforced thunk" {
     try expectRender("[ 12 1 ]", "let x = 1; in ({ a ? 12, b ? x }: [ a b ]) { }");
     try expectRender("[ 3 ]", "({ foo ? bar, bar ? 12 + 1 }: [ foo ]) { bar = 3; }");
 }
+
+test "the attributes derivation adds have CppNix's positions" {
+    const src =
+        \\let d = derivation {
+        \\  name = "foo";
+        \\  builder = "/bin/sh";
+        \\  system = "x86_64-linux";
+        \\}; in map (n: builtins.unsafeGetAttrPos n d) [ "drvPath" "outPath" "out" "type" ]
+    ;
+    const out = try renderPathForTest(src, "/test/drv.nix");
+    defer std_testing.allocator.free(out);
+    try std_testing.expectEqualStrings(
+        "[ { column = 7; file = \"/derivation-internal.nix\"; line = 51; } " ++
+            "{ column = 7; file = \"/derivation-internal.nix\"; line = 50; } " ++
+            "{ column = 5; file = \"/derivation-internal.nix\"; line = 49; } " ++
+            "{ column = 7; file = \"/derivation-internal.nix\"; line = 52; } ]",
+        out,
+    );
+}
