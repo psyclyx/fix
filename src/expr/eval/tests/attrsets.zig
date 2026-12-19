@@ -121,7 +121,7 @@ test "shaped attrsets preserve Shape IC positive/negative hits, MergePlans, lex 
 test "shaped strict merge still reports duplicate attribute error on colliding non-attrs" {
     try std_testing.expectError(
         error.DuplicateAttribute,
-        renderForTest("{ a = 1; ${\"a\"} = 2; }"),
+        renderForTest("let k = \"a\"; in { a = 1; ${k} = 2; }"),
     );
 }
 
@@ -141,4 +141,23 @@ test "a parenthesized set value still merges with nested attrpaths" {
     try expectStrictRender("{ a = { b = 1; c = 2; }; }", "{ a = ({ b = 1; }); a.c = 2; }");
     try expectStrictRender("{ a = { b = 1; c = 2; }; }", "{ a.c = 2; a = (({ b = 1; })); }");
     try expectStrictRender("2", "let a = ({ b = 1; }); a.c = 2; in a.c");
+}
+
+test "a constant dynamic attribute name is static" {
+    // Nix folds `${"a"}` to the name `a` while parsing, so it merges...
+    try expectStrictRender("{ a = { b = 1; c = 2; }; }", "{ ${\"a\"}.b = 1; a.c = 2; }");
+    try expectStrictRender("{ a = { b = 1; c = 2; }; }", "{ a.${(\"b\")} = 1; a.c = 2; }");
+    // ...and conflicts at parse time.
+    try std_testing.expectError(error.ParseError, renderForTest("{ ${\"a\"} = 1; a = 2; }"));
+}
+
+test "inherit accepts constant string names" {
+    try expectStrictRender("{ a = 1; }", "let a = 1; in { inherit \"a\"; }");
+    try expectStrictRender("{ a = 1; }", "let a = 1; in { inherit ${\"a\"}; }");
+    try expectStrictRender("{ a = 1; }", "let a = 1; in { inherit ${(\"a\")}; }");
+    try expectStrictRender("{ x = 1; }", "let s = { x = 1; }; in { inherit (s) ${\"x\"}; }");
+    try expectStrictRender("1", "let s = { a = 1; }; inherit (s) ${\"a\"}; in a");
+    // Anything that is not a constant string is a dynamic attribute.
+    try std_testing.expectError(error.ParseError, renderForTest("let a = 1; in { inherit ${\"a\" + \"\"}; }"));
+    try std_testing.expectError(error.ParseError, renderForTest("let a = 1; b = \"\"; in { inherit \"a${b}\"; }"));
 }

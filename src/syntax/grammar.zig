@@ -156,6 +156,7 @@ pub const Act = enum {
     bind_inherit_from, // inherit ( Expr ) InheritNames
     inherit_names_empty,
     inherit_names_append,
+    inherit_names_append_dynamic,
 
     // List
     list_items_empty,
@@ -281,6 +282,9 @@ const productions = [_]Production{
     .{ .lhs = .inherit_names, .rhs = &.{ n(.inherit_names), t(.identifier) }, .act = .inherit_names_append },
     .{ .lhs = .inherit_names, .rhs = &.{ n(.inherit_names), t(.kw_or) }, .act = .inherit_names_append },
     .{ .lhs = .inherit_names, .rhs = &.{ n(.inherit_names), t(.string) }, .act = .inherit_names_append },
+    // `inherit ${"a"}`: Nix's `string_attr`, accepted only when the
+    // expression is a constant string literal.
+    .{ .lhs = .inherit_names, .rhs = &.{ n(.inherit_names), t(.dollar_curly), n(.expr), t(.right_brace) }, .act = .inherit_names_append_dynamic },
 
     // List
     .{ .lhs = .list_items, .rhs = &.{}, .act = .list_items_empty },

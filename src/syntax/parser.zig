@@ -303,6 +303,18 @@ pub const Parser = struct {
         return self.source[at.offset..][0..at.len];
     }
 
+    /// The name an attribute atom denotes, for duplicate detection: a quoted
+    /// name without escapes or interpolation (`"a"`, or a folded `${"a"}`)
+    /// is the same attribute as the identifier `a`.
+    fn attrNameKey(self: *Parser, at: Node.Atom) []const u8 {
+        const text = self.atomText(at);
+        if (text.len >= 2 and text[0] == '"' and text[text.len - 1] == '"') {
+            const inner = text[1 .. text.len - 1];
+            if (std.mem.indexOfAny(u8, inner, "\\$\"") == null) return inner;
+        }
+        return text;
+    }
+
     /// Reject duplicate attribute definitions the way Nix does at parse time,
     /// following its attrpath-merge rule: nested paths (`a.b`, `a.c`) and set
     /// literals merge; only a genuinely repeated leaf, or a leaf clashing with a
@@ -327,7 +339,7 @@ pub const Parser = struct {
         // Descend prefix segments, creating/merging subtrees. Meeting a leaf
         // where a set is required is a conflict.
         for (entry.path[0 .. entry.path.len - 1]) |seg| {
-            const name = self.atomText(seg);
+            const name = self.attrNameKey(seg);
             pfx = try dotJoin(a, pfx, name);
             const gop = try cur.map.getOrPut(a, name);
             if (!gop.found_existing) {
@@ -342,7 +354,7 @@ pub const Parser = struct {
             }
         }
         const last = entry.path[entry.path.len - 1];
-        const name = self.atomText(last);
+        const name = self.attrNameKey(last);
         const full = try dotJoin(a, pfx, name);
         // Any set literal (recursive or not) merges into the tree; anything else
         // is a leaf.
@@ -928,7 +940,12 @@ pub const Parser = struct {
                 if (rhs[0].tok.type == .kw_or) try self.noteWarning(.or_as_identifier, rhs[0].tok);
                 return .{ .seg = .{ .static = .{ .offset = rhs[0].tok.offset, .len = rhs[0].tok.len } } };
             },
-            .attr_dynamic => return .{ .seg = .{ .dynamic = .{ .node = rhs[1].node, .offset = rhs[0].tok.offset } } },
+            // `${"a"}` with a constant string is the static name `"a"`, as in
+            // Nix's parser: it merges and conflicts like `a` at parse time.
+            .attr_dynamic => return .{ .seg = if (try self.constStringAttrAtom(rhs[1].node)) |name|
+                .{ .static = name }
+            else
+                .{ .dynamic = .{ .node = rhs[1].node, .offset = rhs[0].tok.offset } } },
 
             // ---- brace / clauses (unified attrset-or-pattern body) ----
             .brace_group => return .{ .brace = .{ .clauses = rhs[1].clauses, .lbrace = rhs[0].tok } },
@@ -1007,7 +1024,21 @@ pub const Parser = struct {
             .inherit_names_empty => return .{ .names = .empty },
             .inherit_names_append => {
                 var names = rhs[0].names;
-                try names.append(a, .{ .offset = rhs[1].tok.offset, .len = rhs[1].tok.len });
+                const name: Node.Atom = .{ .offset = rhs[1].tok.offset, .len = rhs[1].tok.len };
+                if (rhs[1].tok.type == .string and !try self.isConstStringAtom(name)) {
+                    try self.report(rhs[1].tok, "dynamic attributes not allowed in inherit");
+                    return error.ParseError;
+                }
+                try names.append(a, name);
+                return .{ .names = names };
+            },
+            .inherit_names_append_dynamic => {
+                var names = rhs[0].names;
+                const name = try self.constStringAttrAtom(rhs[2].node) orelse {
+                    try self.report(rhs[1].tok, "dynamic attributes not allowed in inherit");
+                    return error.ParseError;
+                };
+                try names.append(a, name);
                 return .{ .names = names };
             },
 
@@ -1316,7 +1347,7 @@ pub const Parser = struct {
             const expr: *Node = if (source) |src|
                 try self.inheritSourceAttr(src, name)
             else
-                try self.arena.createNode(.identifier, .{ .atom = name });
+                try self.arena.createNode(.identifier, .{ .atom = try self.stringNameIdentAtom(name) });
             entry.* = .{
                 .path = path,
                 .expr = expr,
@@ -1332,22 +1363,51 @@ pub const Parser = struct {
     /// same way a plain `"x" = ...;` binding stores it. Otherwise null (a
     /// genuine dynamic key). Drives Nix's `${"x"}` → static fold for let
     /// bindings, where a real dynamic attribute is rejected.
+    /// Parentheses are transparent (`${("x")}`), as in Nix, whose parser has
+    /// no parenthesis node.
     fn constStringAttrAtom(self: *Parser, node: ?*Node) !?Node.Atom {
-        const n = node orelse return null;
+        const n = ast.unwrapParens(node orelse return null);
         if (n.tag != .string) return null;
         const str_atom = n.data.atom;
+        return if (try self.isConstStringAtom(str_atom)) str_atom else null;
+    }
+
+    /// Whether the string literal at `str_atom` has no interpolation.
+    fn isConstStringAtom(self: *Parser, str_atom: Node.Atom) !bool {
         const parsed = string_syntax.parseLiteral(self.allocator, self.source, .{
             .start = str_atom.offset,
             .end = str_atom.offset + str_atom.len,
         }) catch |err| switch (err) {
             error.OutOfMemory => return error.OutOfMemory,
-            else => return null,
+            else => return false,
         };
         defer parsed.deinit();
         for (parsed.parts) |part| {
-            if (part == .interpolation) return null;
+            if (part == .interpolation) return false;
         }
-        return str_atom;
+        return true;
+    }
+
+    /// The variable an inherited name refers to. An identifier is its own
+    /// atom; a constant string literal (`inherit "a";`, `inherit ${"a"};`)
+    /// names the variable spelled by its contents, so return the source span
+    /// of that text inside the literal (`a` within `"a"`).
+    fn stringNameIdentAtom(self: *Parser, name: Node.Atom) !Node.Atom {
+        const name_src = self.source[name.offset .. name.offset + name.len];
+        if (name_src.len == 0 or (name_src[0] != '"' and name_src[0] != '\'')) return name;
+        const parsed = string_syntax.parseLiteral(self.allocator, self.source, .{
+            .start = name.offset,
+            .end = name.offset + name.len,
+        }) catch |err| switch (err) {
+            error.OutOfMemory => return error.OutOfMemory,
+            else => return name,
+        };
+        defer parsed.deinit();
+        if (parsed.parts.len != 1 or parsed.parts[0] != .text) return name;
+        const text = parsed.parts[0].text.slice();
+        const at = std.mem.indexOf(u8, name_src, text) orelse return name;
+        if (text.len == 0) return name;
+        return .{ .offset = name.offset + @as(u32, @intCast(at)), .len = @intCast(text.len) };
     }
 
     fn inheritSourceAttr(self: *Parser, source: *Node, name: Node.Atom) !*Node {

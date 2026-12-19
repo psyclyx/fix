@@ -526,7 +526,7 @@ test "strict attrset merge empty identity preserves entries and positions" {
     , "/test/pos.nix");
     try std.testing.expect(nested.asBool());
 
-    try std.testing.expectError(error.DuplicateAttribute, ev.evaluate("{ a = 1; ${\"a\"} = 2; }"));
+    try std.testing.expectError(error.DuplicateAttribute, ev.evaluate("let k = \"a\"; in { a = 1; ${k} = 2; }"));
 }
 
 test "lazy attrset merge idempotence reuses the operand object" {

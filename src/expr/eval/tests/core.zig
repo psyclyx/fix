@@ -421,8 +421,11 @@ test "evaluate dynamic attr paths with static tails" {
     defer std.testing.allocator.free(merged_dynamic_root);
     try std.testing.expectEqualStrings("[ \"b\" \"c\" ]", merged_dynamic_root);
 
-    try std.testing.expectError(error.DuplicateAttribute, renderForTest("{ ${\"a\"} = 1; a = 2; } ? a"));
-    try std.testing.expectError(error.DuplicateAttribute, renderForTest("{ ${\"a\"}.b = 1; a.b = 2; } ? a"));
+    // A constant `${"a"}` is the static name `a`: the clash is a parse error.
+    try std.testing.expectError(error.ParseError, renderForTest("{ ${\"a\"} = 1; a = 2; } ? a"));
+    try std.testing.expectError(error.ParseError, renderForTest("{ ${\"a\"}.b = 1; a.b = 2; } ? a"));
+    try std.testing.expectError(error.DuplicateAttribute, renderForTest("let k = \"a\"; in { ${k} = 1; a = 2; } ? a"));
+    try std.testing.expectError(error.DuplicateAttribute, renderForTest("let k = \"a\"; in { ${k}.b = 1; a.c = 2; } ? a"));
     try std.testing.expectError(error.DuplicateAttribute, renderForTest("let x = \"b\"; in { a.${x} = 1; a.b = 2; }.a"));
     try std.testing.expectError(error.DuplicateAttribute, renderForTest("let x = \"b\"; in { a.\"${x}\" = 1; a.b = 2; }.a"));
 }
