@@ -497,6 +497,16 @@ const fan_out_min_items: usize = 4;
 /// Keep tasks coarse enough to limit queue traffic while retaining fan-out.
 const fan_out_batch_items: u8 = 16;
 
+/// Adaptive batch size for shallow demand-driven fan-out: aim for at least
+/// `2 * worker_count` tasks so medium collections of heavy thunks (e.g. 16-40
+/// NixOS system evaluations or top-level hydra jobs) spread across every
+/// worker instead of serializing up to 16 heavy items inside one fiber, while
+/// clamping large collections to `fan_out_batch_items` to bound queue traffic.
+fn fanOutBatchCap(len: usize, worker_count: u8) usize {
+    const target_batches = @as(usize, @max(worker_count, 1)) * 2;
+    return @min(@as(usize, fan_out_batch_items), @max(@as(usize, 1), len / target_batches));
+}
+
 /// True when handing `value` to a helper can do any work: a thunk still
 /// unresolved. Racy-benign monotonic read — a resolve racing the check at
 /// worst skips a batch the caller's own walk resolves anyway, or submits
@@ -517,10 +527,11 @@ pub fn fanOutListShallow(self: *VM, list_id: ObjectId, items: []const Value) voi
     if (items.len < fan_out_min_items) return;
     const demand = self.allowDemandFanout();
     const wid = self.workerId();
+    const batch_cap = fanOutBatchCap(items.len, self.workers.workerCount());
     var offset: u32 = 0;
     while (offset < items.len) {
         const remaining = items.len - offset;
-        const this_len: u8 = @intCast(@min(@as(usize, fan_out_batch_items), remaining));
+        const this_len: u8 = @intCast(@min(batch_cap, remaining));
         // A batch with nothing to force (plain values, or thunks already
         // resolved) is pure queue/wake/steal freight — skip it. The scan
         // touches memory the caller's own strict walk is about to read.
@@ -545,7 +556,7 @@ pub fn forceListWorkAccelerate(self: *VM, list_id: ObjectId, items: []const Valu
     if (self.solo or items.len < fan_out_min_items) return;
     const demand = self.allowDemandFanout();
     const wid = self.workerId();
-    const batch_cap: usize = @min(@as(usize, fan_out_batch_items), @max(@as(usize, 4), items.len / 32));
+    const batch_cap = fanOutBatchCap(items.len, self.workers.workerCount());
     var offset: u32 = 0;
     while (offset < items.len) {
         const remaining = items.len - offset;
@@ -566,10 +577,11 @@ pub fn fanOutAttrsShallow(self: *VM, attrs_id: ObjectId, entries: []const Value)
     const wid = self.workerId();
     // Attrs are positional heap slices, so the list range task shape also
     // amortizes queue and wake overhead here.
+    const batch_cap = fanOutBatchCap(entries.len, self.workers.workerCount());
     var offset: u32 = 0;
     while (offset < entries.len) {
         const remaining = entries.len - offset;
-        const this_len: u8 = @intCast(@min(@as(usize, fan_out_batch_items), remaining));
+        const this_len: u8 = @intCast(@min(batch_cap, remaining));
         // Same zero-work batch gate as `fanOutListShallow`.
         const batch = entries[offset..][0..this_len];
         const live = for (batch) |entry_value| {
@@ -1788,4 +1800,14 @@ fn publishThunkFailureIn(self: *VM, frame: ?IncFrame, thunk: *thunk_mod.Thunk, t
     }
     if (!self.speculation.active) thunk.markDemanded();
     thunk.markErrored(failure);
+}
+
+test "fanOutBatchCap spreads medium collections across workers and caps large ones" {
+    try std.testing.expectEqual(@as(usize, 1), fanOutBatchCap(16, 16));
+    try std.testing.expectEqual(@as(usize, 1), fanOutBatchCap(40, 16));
+    try std.testing.expectEqual(@as(usize, 2), fanOutBatchCap(64, 16));
+    try std.testing.expectEqual(@as(usize, 4), fanOutBatchCap(128, 16));
+    try std.testing.expectEqual(@as(usize, 16), fanOutBatchCap(1000, 16));
+    try std.testing.expectEqual(@as(usize, 1), fanOutBatchCap(8, 8));
+    try std.testing.expectEqual(@as(usize, 4), fanOutBatchCap(64, 8));
 }
