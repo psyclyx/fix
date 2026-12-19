@@ -397,10 +397,13 @@ pub const Scheduler = struct {
     /// Bump one field of worker `id`'s own counter slot. `field` is the
     /// `Counters` field name. Bounds-guarded so a stray id can never
     /// corrupt memory — a miscounted stat is harmless, an OOB write is
-    /// not. Off the atomics entirely: single-writer per slot.
+    /// not. Single-writer per slot, so no RMW: a monotonic load + store
+    /// (plain movs on x86) keeps `stats()` race-free when it runs while
+    /// helpers are still parking or stealing after an eval returns.
     inline fn bump(self: *Scheduler, id: u8, comptime field: []const u8) void {
         if (id >= self.worker_count) return;
-        @field(self.resources.worker_counters[id], field) += 1;
+        const slot = &@field(self.resources.worker_counters[id], field);
+        @atomicStore(u64, slot, @atomicLoad(u64, slot, .monotonic) + 1, .monotonic);
     }
 
     /// Cumulative scheduler activity counters. Read via `stats()`.
@@ -814,24 +817,14 @@ pub const Scheduler = struct {
     }
 
     pub fn stats(self: *const Scheduler) Stats {
-        // Sum the per-worker slots. Called at report time, after the
-        // eval has quiesced, so plain loads are fine.
+        // Sum the per-worker slots. Usually called after the eval has
+        // quiesced, but idle helpers may still bump `parks`/`steals`
+        // (`bump`), so read each slot with a monotonic load.
         var c: Counters = .{};
-        for (self.resources.worker_counters) |w| {
-            c.spec_ok += w.spec_ok;
-            c.spec_rej += w.spec_rej;
-            c.urgent_ok += w.urgent_ok;
-            c.urgent_rej += w.urgent_rej;
-            c.pops += w.pops;
-            c.steals += w.steals;
-            c.parks += w.parks;
-            c.sweeps += w.sweeps;
-            c.evicts += w.evicts;
-            c.novel_ok += w.novel_ok;
-            c.spec_bails += w.spec_bails;
-            c.spec_adaptive_skipped += w.spec_adaptive_skipped;
-            c.spec_adaptive_promoted += w.spec_adaptive_promoted;
-            c.spec_adaptive_hits += w.spec_adaptive_hits;
+        for (self.resources.worker_counters) |*w| {
+            inline for (@typeInfo(Counters).@"struct".field_names) |name| {
+                @field(c, name) += @atomicLoad(u64, &@field(w, name), .monotonic);
+            }
         }
         return .{
             .speculative_submitted = c.spec_ok,
