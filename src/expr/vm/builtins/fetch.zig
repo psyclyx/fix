@@ -669,9 +669,10 @@ pub fn builtinFetchTarball(self: *VM, arg: Value) !Value {
 }
 
 /// Materialize a deferred `fetchurl`/`fetchTarball` when its content is demanded
-/// (readFile/import). `demanded_path` is the store path being read, or a
-/// `store_path/sub` inside a fetched tree. Runs the download now, validates it
-/// against the recorded hash, and seeds the file cache so the read succeeds.
+/// (readFile/import/readDir/pathExists). `demanded_path` is the store path
+/// being read, or a `store_path/sub` inside a fetched tree. Runs the download
+/// now, validates it against the recorded hash, and serves the store path
+/// from the result (a file is seeded; a tree is mounted over the fetch cache).
 /// Returns true iff a pending fetch was found and materialized. Called from the
 /// path-demand seam so path-only uses never reach here (and never fetch).
 pub fn materializePendingFetch(self: *VM, demanded_path: []const u8) !bool {
@@ -690,16 +691,12 @@ pub fn materializePendingFetch(self: *VM, demanded_path: []const u8) !bool {
         const payload = result.nar_payload orelse unreachable;
         const actual_hash = std.fmt.bytesToHex(payload.digest, .lower);
         try validateFetchedSha256(self, "tarball", pending.url, pending.hash_hex, &actual_hash);
-        // Seed the specific file demanded from the unpacked tree; the entry
-        // stays registered so sibling reads materialize too (the fetch cache
-        // memoizes the download + unpack, so repeats are cheap).
-        const rel_raw = demanded_path[store_root.len..];
-        const rel = if (rel_raw.len > 0 and rel_raw[0] == '/') rel_raw[1..] else rel_raw;
-        const src = try std.fs.path.join(self.allocator, &.{ result.path, rel });
-        defer self.allocator.free(src);
-        var contents = try self.files.retainFile(src);
-        defer contents.release();
-        try self.files.provideRegular(demanded_path, contents);
+        // Serve the whole store root from the unpacked tree, as plain eval
+        // does for every other fetched tree: the demanded path may be a
+        // directory or absent (`pathExists` answers false), and siblings read
+        // through the mount without fetching again.
+        try self.files.mount(store_root, result.path, null);
+        self.realization.removePendingFetch(store_root);
         return true;
     }
 

@@ -35,6 +35,11 @@ All notable changes to `fix` are documented in this file.
 
 ### Fixed
 
+- `pathExists` on an absent path under a hashed `fetchTarball` raised "No
+  such file or directory" instead of returning false when it was the first
+  read of the tree, and `readDir`/`pathExists` on a directory in it failed
+  likewise (#45). nixpkgs' `lib.trivial.versionSuffix` is that probe. A
+  deferred hashed tarball is now mounted whole when first demanded.
 - With precise rooting (`FIX_GC_ROOTS=1`, and every incremental engine), the
   bootstrap boundary was the end of the first object chunk rather than of the
   bootstrap objects, so up to 8K objects the evaluation allocated next were

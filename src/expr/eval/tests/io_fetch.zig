@@ -512,6 +512,66 @@ test "hashed fetchTarball reads a subpath with the specified sha256" {
     try std.testing.expectEqualStrings("payload", ev.intern.get(contents.asInternId()));
 }
 
+test "hashed fetchTarball answers pathExists and readDir on any subpath" {
+    // #45: the first demand of a deferred hashed tarball may name a directory
+    // or an absent path; neither is a regular file to seed.
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.createDir(std.testing.io, "archive-root", .default_dir);
+    try tmp.dir.createDir(std.testing.io, "archive-root/sub", .default_dir);
+    try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "archive-root/file.txt", .data = "payload" });
+    try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "archive-root/sub/inner.txt", .data = "inner" });
+
+    const cwd = try std.process.currentPathAlloc(std.testing.io, std.testing.allocator);
+    defer std.testing.allocator.free(cwd);
+    const base_path = try std.fs.path.resolve(std.testing.allocator, &.{ cwd, ".zig-cache", "tmp", &tmp.sub_path });
+    defer std.testing.allocator.free(base_path);
+    const archive_path = try std.fs.path.resolve(std.testing.allocator, &.{ base_path, "archive.tar.gz" });
+    defer std.testing.allocator.free(archive_path);
+    const tar = try std.process.run(std.testing.allocator, std.testing.io, .{ .argv = &.{ "tar", "-czf", archive_path, "-C", base_path, "archive-root" } });
+    defer std.testing.allocator.free(tar.stdout);
+    defer std.testing.allocator.free(tar.stderr);
+    switch (tar.term) {
+        .exited => |code| try std.testing.expectEqual(@as(u8, 0), code),
+        else => return error.UnexpectedTarFailure,
+    }
+
+    // Each case starts a fresh evaluation, so its first element is the demand
+    // that runs the deferred fetch.
+    const cases = [_]struct { body: []const u8, expected: []const u8 }{
+        .{
+            .body = "[ (builtins.pathExists (t + \"/missing\")) (builtins.pathExists (t + \"/file.txt\")) (builtins.pathExists (t + \"/sub/missing\")) ]",
+            .expected = "[ false true false ]",
+        },
+        .{
+            .body = "[ (builtins.readDir (t + \"/sub\")) (builtins.readFile (t + \"/sub/inner.txt\")) ]",
+            .expected = "[ { \"inner.txt\" = \"regular\"; } \"inner\" ]",
+        },
+        .{
+            .body = "[ (builtins.pathExists (t + \"/sub/\")) (builtins.attrNames (builtins.readDir t)) ]",
+            .expected = "[ true [ \"file.txt\" \"sub\" ] ]",
+        },
+    };
+    for (cases) |case| {
+        const source = try std.fmt.allocPrint(
+            std.testing.allocator,
+            "let t = builtins.fetchTarball {{ url = \"file://{s}\"; name = \"src\"; sha256 = \"861ca6f542051d13995abe0ce7c5d561ae0468d480216a8fcf51df5a232b7e71\"; }}; in {s}",
+            .{ archive_path, case.body },
+        );
+        defer std.testing.allocator.free(source);
+
+        var ev = try Engine.init(std.testing.allocator, .{ .worker_count = 0 });
+        defer ev.deinit();
+        ev.setFileIo(std.testing.io);
+        const value = try ev.evaluate(source);
+        try ev.forceDeep(value);
+        var out: std.Io.Writer.Allocating = .init(std.testing.allocator);
+        defer out.deinit();
+        try ev.writeValue(&out.writer, value);
+        try std.testing.expectEqualStrings(case.expected, out.written());
+    }
+}
+
 test "hashed fetchTarball reports mismatched and malformed sha256" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
