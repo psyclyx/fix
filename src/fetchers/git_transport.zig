@@ -87,7 +87,11 @@ pub fn snapshotLocal(
     var repo = discoverRepository(allocator, io, source_dir, &diag) catch |err| return mapError(err);
     defer repo.deinit();
 
-    const target = resolveObject(allocator, &repo, rev, null, &diag) catch |err| return err;
+    // Unpinned, a work tree is at its own HEAD. `resolveObject`'s default
+    // prefers `refs/remotes/origin/HEAD`, which is right for the fetch cache's
+    // clones but names the upstream tip in a user's checkout, so a local
+    // commit would read as a dirty tree on the old revision.
+    const target = resolveObject(allocator, &repo, rev orelse "HEAD", null, &diag) catch |err| return err;
     const commit_oid = ziggit.peel(allocator, &repo, target, .commit) catch |err| return mapError(err);
     const commit_info = try readCommitInfo(allocator, &repo, commit_oid, &diag);
 
@@ -1239,4 +1243,36 @@ test "an unpinned snapshot reports dirty only for tracked changes" {
             return err;
         };
     }
+}
+
+test "an unpinned snapshot of a clone reports its own HEAD, not origin's" {
+    const testing = std.testing;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.createDirPath(testing.io, "source");
+    try tmp.dir.writeFile(testing.io, .{ .sub_path = "source/f", .data = "one" });
+    const source = try tmp.dir.realPathFileAlloc(testing.io, "source", testing.allocator);
+    defer testing.allocator.free(source);
+    const root = try tmp.dir.realPathFileAlloc(testing.io, ".", testing.allocator);
+    defer testing.allocator.free(root);
+    try createTestCommit(testing.allocator, testing.io, source, "one");
+
+    const first_dest = try std.fs.path.join(testing.allocator, &.{ root, "first" });
+    defer testing.allocator.free(first_dest);
+    const first = try snapshotLocal(testing.allocator, testing.io, source, first_dest, null, false, false);
+
+    // As after `git clone`: origin's HEAD stays on the cloned tip while a
+    // local commit moves HEAD on.
+    try tmp.dir.createDirPath(testing.io, "source/.git/refs/remotes/origin");
+    const origin_head = try std.fmt.allocPrint(testing.allocator, "{s}\n", .{&first.rev});
+    defer testing.allocator.free(origin_head);
+    try tmp.dir.writeFile(testing.io, .{ .sub_path = "source/.git/refs/remotes/origin/HEAD", .data = origin_head });
+    try tmp.dir.writeFile(testing.io, .{ .sub_path = "source/f", .data = "two" });
+    try createTestCommit(testing.allocator, testing.io, source, "two");
+
+    const second_dest = try std.fs.path.join(testing.allocator, &.{ root, "second" });
+    defer testing.allocator.free(second_dest);
+    const second = try snapshotLocal(testing.allocator, testing.io, source, second_dest, null, false, false);
+    try testing.expect(!std.mem.eql(u8, &first.rev, &second.rev));
+    try testing.expect(!second.dirty);
 }
