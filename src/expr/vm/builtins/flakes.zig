@@ -148,7 +148,9 @@ fn fetchTreeImpl(self: *VM, arg: Value, fetch_tree_defaults: bool) !Value {
         defer result.deinit(self.fetchers.allocator);
         const out = try ingestFetchedTree(self, result.path, spec.name, "", null);
         defer out.deinit(self.allocator);
-        return pathTreeValue(self, out.out_path, out.nar_hash, (try optionalIntAttr(self, attrs_id, "lastModified")) orelse 0);
+        const rev = try optionalStringAttr(self, attrs_id, "rev");
+        defer if (rev) |r| self.allocator.free(r);
+        return fetch.tarballTreeValue(self, out.out_path, out.nar_hash, (try optionalIntAttr(self, attrs_id, "lastModified")) orelse 0, rev, try optionalIntAttr(self, attrs_id, "revCount"));
     }
 
     if (std.mem.eql(u8, type_value, "git")) {
@@ -156,7 +158,7 @@ fn fetchTreeImpl(self: *VM, arg: Value, fetch_tree_defaults: bool) !Value {
         defer spec.deinit(self.allocator);
         const result = try offloadFetch(self, .git, spec.borrowed());
         defer result.deinit(self.fetchers.allocator);
-        return gitResultValue(self, spec.name, spec.url, result, spec.shallow);
+        return gitResultValue(self, spec.name, spec.url, result, spec.shallow, false);
     }
 
     if (std.mem.eql(u8, type_value, "github") or std.mem.eql(u8, type_value, "gitlab") or std.mem.eql(u8, type_value, "sourcehut")) {
@@ -1113,14 +1115,15 @@ fn verifyLockedNarHash(self: *VM, ref_attrs: Value, src_info: Value) !void {
     }
 }
 
-/// If store writes are enabled and this ref's narHash names a store path that is
-/// already valid, return the equivalent tree value directly — skipping the
-/// download + ingest. Fail-open: any miss (no narHash, unsupported type,
-/// unparseable hash, path not valid) returns null and the caller fetches.
-/// Reuses the same store-path scheme (`sourcePath`) and value constructors the
-/// real fetch would, so a skipped fetch is indistinguishable from a real one.
+/// If this ref's narHash names a store path that is already present, return the
+/// equivalent tree value directly — skipping the download + ingest. Under store
+/// writes "present" means daemon-valid; in plain eval, which has no daemon, it
+/// means on disk (as `adoptStorePath` trusts store-shaped paths). Fail-open: any
+/// miss (no narHash, unsupported type, unparseable hash, path absent) returns
+/// null and the caller fetches. Reuses the same store-path scheme
+/// (`sourcePath`) and value constructors the real fetch would, so a skipped
+/// fetch is indistinguishable from a real one.
 fn flakeInputFromStore(self: *VM, attrs: Value) !?Value {
-    if (!self.realization.storeWritesEnabled()) return null;
     if (!attrs.isAttrs()) return null;
     const id = attrs.asObjectId();
     const nar_hash = (try optionalStringAttr(self, id, "narHash")) orelse return null;
@@ -1157,7 +1160,11 @@ fn flakeInputFromStore(self: *VM, attrs: Value) !?Value {
     defer self.allocator.free(hex);
     const store_path = try derivation.sourcePath(self.allocator, self.realization.store_dir, name, hex);
     defer self.allocator.free(store_path);
-    if (!try self.realization.pathIsValid(store_path)) return null;
+    const present = if (self.realization.storeWritesEnabled())
+        try self.realization.pathIsValid(store_path)
+    else
+        try self.files.pathExists(store_path);
+    if (!present) return null;
 
     // No fetch happens here, so the locked `lastModified` pin is the only
     // timestamp source.
@@ -1178,6 +1185,11 @@ fn flakeInputFromStore(self: *VM, attrs: Value) !?Value {
         const locked_modified = (try optionalIntAttr(self, id, "lastModified")) orelse return null;
         const submodules = (try optionalBoolAttr(self, id, "submodules")) orelse false;
         return try gitTreeValue(self, store_path, nar_hash, rev, rev_count, locked_modified, submodules);
+    }
+    if (is_tarball) {
+        const rev = try optionalStringAttr(self, id, "rev");
+        defer if (rev) |r| self.allocator.free(r);
+        return try fetch.tarballTreeValue(self, store_path, nar_hash, last_modified, rev, try optionalIntAttr(self, id, "revCount"));
     }
     return try pathTreeValue(self, store_path, nar_hash, last_modified);
 }

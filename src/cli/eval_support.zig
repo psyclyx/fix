@@ -468,13 +468,57 @@ const ResolvedRef = TextRef;
 /// an absolute path against the base path (the cwd). Everything else — scheme
 /// refs (`github:…`, `git+…`) and bare indirect ids (`nixpkgs`) — passes through
 /// to getFlake, which resolves indirect ids via the flake registry itself.
+/// A path inside a git checkout becomes `git+file://<root>?dir=<sub>`, as in
+/// Nix, so only tracked files are seen and `rev`/`dirtyRev` are reported.
 fn resolveFlakeRef(ev: *Engine, flake_ref: []const u8) !ResolvedRef {
     if (flake_ref.len > 0 and (flake_ref[0] == '/' or flake_ref[0] == '.')) {
+        const alloc = ev.hostAllocator();
         const base = ev.basePath() orelse return .{ .borrowed = flake_ref };
-        const abs = try std.fs.path.resolve(ev.hostAllocator(), &.{ base, flake_ref });
+        const abs = try std.fs.path.resolve(alloc, &.{ base, flake_ref });
+        const io = ev.sources.files.io orelse return .{ .owned = abs };
+        if (try gitFileRef(alloc, io, abs)) |git_ref| {
+            alloc.free(abs);
+            return .{ .owned = git_ref };
+        }
         return .{ .owned = abs };
     }
+    if (std.mem.startsWith(u8, flake_ref, "path:") and !std.mem.startsWith(u8, flake_ref, "path:/")) {
+        const base = ev.basePath() orelse return .{ .borrowed = flake_ref };
+        const rest = flake_ref["path:".len..];
+        const query = std.mem.indexOfScalar(u8, rest, '?') orelse rest.len;
+        const abs = try std.fs.path.resolve(ev.hostAllocator(), &.{ base, rest[0..query] });
+        defer ev.hostAllocator().free(abs);
+        return .{ .owned = try std.fmt.allocPrint(ev.hostAllocator(), "path:{s}{s}", .{ abs, rest[query..] }) };
+    }
     return .{ .borrowed = flake_ref };
+}
+
+fn gitFileRef(alloc: std.mem.Allocator, io: std.Io, path: []const u8) !?[]u8 {
+    var root: []const u8 = path;
+    while (true) {
+        const dot_git = try std.fs.path.join(alloc, &.{ root, ".git" });
+        defer alloc.free(dot_git);
+        if (pathExists(io, dot_git)) break;
+        root = std.fs.path.dirname(root) orelse return null;
+    }
+    var out: std.ArrayListUnmanaged(u8) = .empty;
+    errdefer out.deinit(alloc);
+    try out.print(alloc, "git+file://{s}", .{root});
+    var sep: u8 = '?';
+    const sub = std.mem.trimStart(u8, path[root.len..], "/");
+    if (sub.len > 0) {
+        try out.print(alloc, "{c}dir={s}", .{ sep, sub });
+        sep = '&';
+    }
+    const shallow = try std.fs.path.join(alloc, &.{ root, ".git", "shallow" });
+    defer alloc.free(shallow);
+    if (pathExists(io, shallow)) try out.print(alloc, "{c}shallow=1", .{sep});
+    return try out.toOwnedSlice(alloc);
+}
+
+fn pathExists(io: std.Io, path: []const u8) bool {
+    _ = std.Io.Dir.cwd().statFile(io, path, .{}) catch return false;
+    return true;
 }
 
 /// Append `."a"."b"` selections for the dotted `attr_path` to `out`, each
@@ -559,4 +603,29 @@ test "flake installable lowering: profiles, default attr, literal system" {
     const dev_idx = std.mem.indexOf(u8, shell_x, "f.devShells.${s}").?;
     const pkg_idx = std.mem.indexOf(u8, shell_x, "f.packages.${s}").?;
     try std.testing.expect(dev_idx < pkg_idx);
+}
+
+test "a path inside a git checkout resolves to git+file with dir" {
+    const testing = std.testing;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.createDirPath(testing.io, "repo/.git");
+    try tmp.dir.createDirPath(testing.io, "repo/sub/flake");
+    const root = try tmp.dir.realPathFileAlloc(testing.io, "repo", testing.allocator);
+    defer testing.allocator.free(root);
+    const sub = try std.fs.path.join(testing.allocator, &.{ root, "sub", "flake" });
+    defer testing.allocator.free(sub);
+
+    const at_root = (try gitFileRef(testing.allocator, testing.io, root)).?;
+    defer testing.allocator.free(at_root);
+    const want_root = try std.fmt.allocPrint(testing.allocator, "git+file://{s}", .{root});
+    defer testing.allocator.free(want_root);
+    try testing.expectEqualStrings(want_root, at_root);
+
+    try tmp.dir.writeFile(testing.io, .{ .sub_path = "repo/.git/shallow", .data = "" });
+    const nested = (try gitFileRef(testing.allocator, testing.io, sub)).?;
+    defer testing.allocator.free(nested);
+    const want_nested = try std.fmt.allocPrint(testing.allocator, "git+file://{s}?dir=sub/flake&shallow=1", .{root});
+    defer testing.allocator.free(want_nested);
+    try testing.expectEqualStrings(want_nested, nested);
 }

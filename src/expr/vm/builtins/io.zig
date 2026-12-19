@@ -24,7 +24,9 @@ const stringTextInternId = strings.stringTextInternId;
 const isPlainString = strings.isPlainString;
 
 pub fn builtinPathExists(self: *VM, arg: Value) !Value {
-    const path = try demandPathArg(self, arg);
+    // Nix reports a path pure eval may not read as absent rather than failing;
+    // nixpkgs probes `$HOME/.config/nixpkgs/overlays.nix` this way.
+    const path = (try demandPathArgImpl(self, arg, true)) orelse return Value.boolVal(false);
     if (!try self.files.pathExists(path)) return Value.boolVal(false);
     // A trailing `/` or `/.` requires the target to be a directory (Nix): the
     // path model canonicalizes those away, so check the resolved type (a final
@@ -61,6 +63,12 @@ const DemandContext = struct {
 /// state. A missing derivation output is reconstructed solely from the store's
 /// owned recipes and the output descriptor in the context string.
 pub fn demandPathArg(self: *VM, arg: Value) ![]const u8 {
+    return (try demandPathArgImpl(self, arg, false)).?;
+}
+
+/// `demandPathArg`, returning null instead of failing when `restricted_as_null`
+/// and pure eval may not read the path.
+fn demandPathArgImpl(self: *VM, arg: Value, restricted_as_null: bool) !?[]const u8 {
     const gc_roots = vm_force.rootsBegin(self);
     defer vm_force.rootsEnd(self, gc_roots);
     vm_force.rootKeep(self, arg);
@@ -71,6 +79,7 @@ pub fn demandPathArg(self: *VM, arg: Value) ![]const u8 {
     const path = try vm_strings.stringBytes(self, value);
 
     // Pure eval confines filesystem reads to the store and the flake source.
+    if (restricted_as_null and !purity.readPathAllowed(self, path)) return null;
     try purity.enforceReadPath(self, path);
 
     if (!isStorePath(path, self.realization.store_dir)) return path;
@@ -291,14 +300,12 @@ pub fn builtinFindFile(self: *VM, search_path_arg: Value, name_arg: Value) !Valu
     // which case a matching prefixless entry wins over the corepkgs default).
     const is_corepkgs = std.mem.eql(u8, name, corepkgs.fetchurl_name);
 
-    // Pure eval forbids `<...>` / NIX_PATH lookups, except the synthetic
-    // `<nix/fetchurl.nix>` corepkgs file (not a real search-path entry).
-    if (!is_corepkgs) try purity.enforceNoSearchPath(self);
-
     const path_id = try self.intern.intern("path");
     const prefix_id = try self.intern.intern("prefix");
     const list_id = search_path.asObjectId();
-    const n = try self.heap.getListLen(list_id);
+    // Pure eval sees an empty search path, as in Nix: `<...>` is a catchable
+    // not-found throw (nixpkgs' impure-overlays.nix `tryEval`s one).
+    const n = if (purity.pure(self) and !is_corepkgs) 0 else try self.heap.getListLen(list_id);
     var idx: usize = 0;
     while (idx < n) : (idx += 1) {
         const item = try self.heap.getListItem(list_id, idx);

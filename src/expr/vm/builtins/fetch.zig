@@ -259,30 +259,52 @@ pub fn builtinFetchGit(self: *VM, arg: Value) !Value {
     // fetchGit always carries `revCount` (0 for a shallow fetch): Nix's
     // emitTreeAttrs backfills it for the legacy builtin. Only fetchTree
     // omits it (see the flakes call site).
-    return gitResultValue(self, spec.name, spec.url, result, false);
+    return gitResultValue(self, spec.name, spec.url, result, false, true);
 }
 
-pub fn gitResultValue(self: *VM, name: []const u8, url: []const u8, result: FetchService.GitResult, omit_rev_count: bool) !Value {
+/// `empty_rev_fallback` is Nix's emitTreeAttrs flag (set for `fetchGit`): a
+/// dirty worktree then reports an all-zero rev and revCount 0 instead of
+/// omitting them.
+pub fn gitResultValue(self: *VM, name: []const u8, url: []const u8, result: FetchService.GitResult, omit_rev_count: bool, empty_rev_fallback: bool) !Value {
     const out = try ingestFetchedTree(self, result.out_path, name, result.rev, git_filter);
     defer out.deinit(self.allocator);
-    // rev_count -1 marks a truncated history (the repository is shallow but
-    // `shallow = true` was not passed): the attr exists but forcing it errors,
-    // as in Nix. A shallow fetchTree result omits `revCount` entirely instead.
-    const rev_count_value = if (result.rev_count >= 0)
-        Value.int(result.rev_count)
-    else
-        try shared.makeBuiltinThunk(self, .shallow_rev_count, &.{Value.string(try self.intern.intern(url))});
-    const entries = [_]heap_mod.AttrEntry{
+    var entries: std.ArrayListUnmanaged(heap_mod.AttrEntry) = .empty;
+    defer entries.deinit(self.allocator);
+    try entries.appendSlice(self.allocator, &.{
         .{ .name = try self.intern.intern("lastModified"), .value = Value.int(result.last_modified) },
         .{ .name = try self.intern.intern("lastModifiedDate"), .value = Value.string(try self.intern.intern(result.last_modified_date)) },
         .{ .name = try self.intern.intern("narHash"), .value = try treeNarHashValue(self, out.out_path, out.nar_hash, ".git") },
         .{ .name = try self.intern.intern("outPath"), .value = try fetchedPathValue(self, out.out_path) },
-        .{ .name = try self.intern.intern("rev"), .value = Value.string(try self.intern.intern(result.rev)) },
-        .{ .name = try self.intern.intern("shortRev"), .value = Value.string(try self.intern.intern(result.short_rev)) },
         .{ .name = try self.intern.intern("submodules"), .value = Value.boolVal(result.submodules) },
-        .{ .name = try self.intern.intern("revCount"), .value = rev_count_value },
-    };
-    return Value.attrs(try self.heap.addAttrs(entries[0 .. entries.len - @intFromBool(omit_rev_count)]));
+    });
+    if (result.dirty) {
+        const dirty_rev = try std.fmt.allocPrint(self.allocator, "{s}-dirty", .{result.rev});
+        defer self.allocator.free(dirty_rev);
+        const dirty_short_rev = try std.fmt.allocPrint(self.allocator, "{s}-dirty", .{result.short_rev});
+        defer self.allocator.free(dirty_short_rev);
+        try appendStringAttr(self, &entries, "dirtyRev", dirty_rev);
+        try appendStringAttr(self, &entries, "dirtyShortRev", dirty_short_rev);
+        if (empty_rev_fallback) {
+            const zero = "0" ** 40;
+            try appendStringAttr(self, &entries, "rev", zero);
+            try appendStringAttr(self, &entries, "shortRev", zero[0..7]);
+            try entries.append(self.allocator, .{ .name = try self.intern.intern("revCount"), .value = Value.int(0) });
+        }
+        return Value.attrs(try self.heap.addAttrs(entries.items));
+    }
+    try appendStringAttr(self, &entries, "rev", result.rev);
+    try appendStringAttr(self, &entries, "shortRev", result.short_rev);
+    if (!omit_rev_count) {
+        // rev_count -1 marks a truncated history (the repository is shallow but
+        // `shallow = true` was not passed): the attr exists but forcing it errors,
+        // as in Nix. A shallow fetchTree result omits `revCount` entirely instead.
+        const rev_count_value = if (result.rev_count >= 0)
+            Value.int(result.rev_count)
+        else
+            try shared.makeBuiltinThunk(self, .shallow_rev_count, &.{Value.string(try self.intern.intern(url))});
+        try entries.append(self.allocator, .{ .name = try self.intern.intern("revCount"), .value = rev_count_value });
+    }
+    return Value.attrs(try self.heap.addAttrs(entries.items));
 }
 
 pub fn shallowRevCount(self: *VM, url_value: Value) !Value {
@@ -337,6 +359,25 @@ pub fn pathTreeValue(self: *VM, path: []const u8, nar_hash: []const u8, last_mod
         .{ .name = try self.intern.intern("outPath"), .value = try fetchedPathValue(self, path) },
     };
     return Value.attrs(try self.heap.addAttrs(&entries));
+}
+
+/// A tarball's tree attrs plus the lock's `rev`/`revCount` pins, which Nix
+/// reports for tarballs (e.g. channel and FlakeHub tarballs).
+pub fn tarballTreeValue(self: *VM, path: []const u8, nar_hash: []const u8, last_modified: i64, rev: ?[]const u8, rev_count: ?i64) !Value {
+    var entries: std.ArrayListUnmanaged(heap_mod.AttrEntry) = .empty;
+    defer entries.deinit(self.allocator);
+    try entries.appendSlice(self.allocator, &.{
+        .{ .name = try self.intern.intern("lastModified"), .value = Value.int(last_modified) },
+        .{ .name = try self.intern.intern("lastModifiedDate"), .value = Value.string(try self.intern.intern(&clock.formatUtc(last_modified))) },
+        .{ .name = try self.intern.intern("narHash"), .value = try treeNarHashValue(self, path, nar_hash, "") },
+        .{ .name = try self.intern.intern("outPath"), .value = try fetchedPathValue(self, path) },
+    });
+    if (rev) |value| {
+        try appendStringAttr(self, &entries, "rev", value);
+        try appendStringAttr(self, &entries, "shortRev", value[0..@min(value.len, 7)]);
+    }
+    if (rev_count) |n| try entries.append(self.allocator, .{ .name = try self.intern.intern("revCount"), .value = Value.int(n) });
+    return Value.attrs(try self.heap.addAttrs(entries.items));
 }
 
 /// A locked git input whose tree is already valid in the store: the same
