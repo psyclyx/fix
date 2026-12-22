@@ -881,6 +881,7 @@ pub const Engine = struct {
         self.pure_eval_roots = replacement;
         self.policy.pure_eval = pure;
         self.policy.allowed_path_roots = self.pure_eval_roots;
+        self.sources.files.confine_roots = if (pure) self.pure_eval_roots else null;
     }
 
     pub fn languagePolicy(self: *const Engine) LanguagePolicy {

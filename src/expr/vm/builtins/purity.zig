@@ -28,6 +28,14 @@ fn under(path: []const u8, root: []const u8) bool {
     return path.len == r.len or path[r.len] == '/';
 }
 
+fn hasDotSegment(path: []const u8) bool {
+    var parts = std.mem.splitScalar(u8, path, '/');
+    while (parts.next()) |part| {
+        if (std.mem.eql(u8, part, ".") or std.mem.eql(u8, part, "..")) return true;
+    }
+    return false;
+}
+
 /// In pure eval, confine filesystem reads (`readFile`/`readDir`/`pathExists`/
 /// `import`/…) to the store, the flake's own source tree(s), and the synthetic
 /// corepkgs sources (`import <nix/fetchurl.nix>` is pure — there is no on-disk
@@ -43,6 +51,15 @@ pub fn enforceReadPath(self: *VM, path: []const u8) !void {
 /// Whether `enforceReadPath` would allow `path`.
 pub fn readPathAllowed(self: *const VM, path: []const u8) bool {
     if (!self.policy.pure_eval) return true;
+    if (std.fs.path.isAbsolute(path) and hasDotSegment(path)) {
+        const resolved = std.fs.path.resolve(self.allocator, &.{path}) catch return false;
+        defer self.allocator.free(resolved);
+        return allowedPath(self, resolved);
+    }
+    return allowedPath(self, path);
+}
+
+fn allowedPath(self: *const VM, path: []const u8) bool {
     if (under(path, self.realization.store_dir)) return true;
     if (self.fetchers.cache_root) |root| if (under(path, root)) return true;
     if (corepkgs.source(path) != null) return true;
@@ -58,6 +75,15 @@ pub fn attrsHaveLock(self: *VM, attrs: Value) bool {
         if ((self.heap.getAttrValueOpt(attrs.asObjectId(), id) catch null) != null) return true;
     }
     return false;
+}
+
+/// In pure eval, a tree that carries a `narHash` lock must hash to it. An empty
+/// `actual` means the hash was not computed (plain eval defers it), so the lock
+/// is not checked.
+pub fn enforceLockedNarHash(self: *VM, locked: []const u8, actual: []const u8) !void {
+    if (!self.policy.pure_eval or actual.len == 0) return;
+    if (std.mem.eql(u8, locked, actual)) return;
+    return restrict(self, "path input NAR hash mismatch: lock '{s}' but content is '{s}'", .{ locked, actual });
 }
 
 /// Reject an unlocked fetch in pure eval. `locked` is whether the caller has

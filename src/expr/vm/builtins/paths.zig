@@ -15,6 +15,7 @@ const strings = @import("strings.zig");
 const string_context = @import("string_context.zig");
 const io = @import("io.zig");
 const source_store = @import("source_store.zig");
+const purity = @import("purity.zig");
 const vm_force = @import("../force.zig");
 const vm_trace = @import("../trace.zig");
 const vm_strings = @import("../strings.zig");
@@ -191,6 +192,7 @@ pub fn builtinPath(self: *VM, arg: Value) !Value {
     const demanded = try io.demandPathArg(self, try self.heap.getAttrValue(attrs_id, path_id));
     const path = self.intern.get(try self.intern.intern(demanded));
     if (!std.fs.path.isAbsolute(path)) return error.RelativePath;
+    try purity.enforceReadPath(self, path);
 
     const name_value = try optionalAttr(self, attrs_id, "name");
     var store_name = path_ops.baseName(path);

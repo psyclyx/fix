@@ -20,8 +20,21 @@ pub fn readFileAllocFast(
     allocator: std.mem.Allocator,
     limit: std.Io.Limit,
 ) ![]u8 {
+    return readFileAllocOptions(dir, io, sub_path, allocator, limit, true);
+}
+
+/// `readFileAllocFast` that can refuse to follow a symlink at `sub_path`.
+pub fn readFileAllocOptions(
+    dir: std.Io.Dir,
+    io: std.Io,
+    sub_path: []const u8,
+    allocator: std.mem.Allocator,
+    limit: std.Io.Limit,
+    follow_symlinks: bool,
+) ![]u8 {
     var file = try dir.openFile(io, sub_path, .{
         .allow_directory = if (builtin.os.tag == .windows) false else true,
+        .follow_symlinks = follow_symlinks,
     });
     defer file.close(io);
 

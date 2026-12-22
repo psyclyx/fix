@@ -154,6 +154,7 @@ fn fetchTreeImpl(self: *VM, arg: Value, fetch_tree_defaults: bool) !Value {
     const attrs = try vm_force.forceValue(self, arg);
     if (attrs.isPath()) {
         const path = self.intern.get(attrs.asInternId());
+        try purity.enforceReadPath(self, path);
         if (try adoptStorePath(self, path, null, fetch.sourceLastModified(self, path), null, null)) |adopted| return adopted;
         const out = try ingestFetchedTree(self, path, "source", .none);
         defer out.deinit(self.allocator);
@@ -184,6 +185,7 @@ fn fetchTreeImpl(self: *VM, arg: Value, fetch_tree_defaults: bool) !Value {
     if (std.mem.eql(u8, type_value, "path")) {
         const path = try dupPathAttr(self, attrs_id, "path");
         defer self.allocator.free(path);
+        try purity.enforceReadPath(self, path);
         // A locked pin wins (deterministic across hosts); a bare local path
         // reports the tree's own mtime, as Nix's path fetcher does.
         const last_modified = (try optionalIntAttr(self, attrs_id, "lastModified")) orelse fetch.sourceLastModified(self, path);
