@@ -7,6 +7,10 @@
   mercurial,
   openssh,
   gnutar,
+  gzip,
+  bzip2,
+  xz,
+  zstd,
   installShellFiles,
   makeBinaryWrapper,
 }:
@@ -66,7 +70,8 @@ stdenv.mkDerivation (finalAttrs: {
 
   # Mercurial, archive extraction, and ssh-ng daemon transport remain
   # subprocess adapters. Git source transport and local-worktree plumbing
-  # are both provided by ziggit, a Zig package.
+  # are both provided by ziggit, a Zig package. gnutar shells out to
+  # compression filters on PATH, so ship the standard ones alongside it.
   postFixup = ''
     wrapProgram $out/bin/fix \
       --prefix PATH : ${
@@ -74,6 +79,10 @@ stdenv.mkDerivation (finalAttrs: {
           mercurial
           openssh
           gnutar
+          gzip
+          bzip2
+          xz
+          zstd
         ]
       }
   '';

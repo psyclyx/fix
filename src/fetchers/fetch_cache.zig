@@ -1237,8 +1237,6 @@ pub const FetchCache = struct {
             .exited => |code| if (code == 0) return result,
             else => {},
         }
-        self.allocator.free(result.stdout);
-        self.allocator.free(result.stderr);
         return error.FetchCommandFailed;
     }
 };
@@ -1855,4 +1853,15 @@ test "tarballs strip only a lone top-level directory and report the newest mtime
             try testing.expect(names[0] and names[1]);
         }
     }
+}
+
+test "runCommand does not double-free output on non-zero exit" {
+    const testing = std.testing;
+    var fc = try FetchCache.init(testing.allocator, .{});
+    defer fc.deinit();
+    fc.setIo(testing.io);
+    try testing.expectError(
+        error.FetchCommandFailed,
+        fc.runCommand(&.{ "/bin/sh", "-c", "printf out; printf err >&2; exit 1" }, null),
+    );
 }
