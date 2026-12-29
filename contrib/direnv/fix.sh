@@ -48,8 +48,9 @@ _fix_dev_env() {
   }
 
   # Cache invalidates when the fix binary changes or the arguments change.
-  local key
-  key="$(printf '%s %s %s' "$fixbin" "$(stat -c '%Y' "$fixbin" 2>/dev/null || echo 0)" "$*" | sha1sum | cut -c1-32)"
+  local mtime key
+  mtime="$(stat -c '%Y' "$fixbin" 2>/dev/null || stat -f '%m' "$fixbin" 2>/dev/null || echo 0)"
+  key="$(printf '%s %s %s' "$fixbin" "$mtime" "$*" | sha1sum | cut -c1-32)"
   local cache=".direnv/${tag}-${key}.env"
   mkdir -p .direnv
 
@@ -69,8 +70,10 @@ _fix_dev_env() {
   fi
 
   local orig_path="$PATH"
-  # shellcheck disable=SC1090
-  eval "$(cat "$cache")"
+  # Rewrite `declare -x` (from older `fix print-dev-env`) to `export`: inside a
+  # bash function, `declare -x` creates a local variable that disappears when
+  # `_fix_dev_env` returns.
+  eval "$(sed 's/^declare -x /export /' "$cache")"
   # The dev PATH is authoritative (like `nix develop`); append yours so your
   # own tools still resolve after the dev-shell tools.
   export PATH="${PATH}:${orig_path}"
