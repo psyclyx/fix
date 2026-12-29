@@ -1046,8 +1046,16 @@ pub const Scheduler = struct {
             self.worker_count;
         const helpers: u32 = if (live_workers > 1) live_workers - 1 else 0;
         if (helpers != 0) {
-            _ = self.controls.stopped_helpers.fetchAdd(1, .acq_rel);
-            while (self.controls.stopped_helpers.load(.acquire) < helpers) std.atomic.spinLoopHint();
+            const prev = self.controls.stopped_helpers.fetchAdd(1, .acq_rel);
+            if (prev + 1 >= helpers) {
+                sync.Futex.wake(&self.controls.stopped_helpers, std.math.maxInt(u32));
+            } else {
+                while (true) {
+                    const cur = self.controls.stopped_helpers.load(.acquire);
+                    if (cur >= helpers) break;
+                    sync.Futex.wait(&self.controls.stopped_helpers, cur);
+                }
+            }
         }
         // Once every helper crossed the barrier, nobody can submit another
         // fiber-scoped external job. Wait for callbacks already holding stack
@@ -1056,7 +1064,11 @@ pub const Scheduler = struct {
     }
 
     fn awaitExternalJobs(self: *Scheduler) void {
-        while (self.controls.external_jobs.load(.acquire) != 0) std.atomic.spinLoopHint();
+        while (true) {
+            const cur = self.controls.external_jobs.load(.acquire);
+            if (cur == 0) break;
+            sync.Futex.wait(&self.controls.external_jobs, cur);
+        }
     }
 
     pub fn externalJobBegin(self: *Scheduler) void {
@@ -1066,6 +1078,7 @@ pub const Scheduler = struct {
     pub fn externalJobEnd(self: *Scheduler) void {
         const previous = self.controls.external_jobs.fetchSub(1, .acq_rel);
         std.debug.assert(previous != 0);
+        if (previous == 1) sync.Futex.wake(&self.controls.external_jobs, std.math.maxInt(u32));
     }
 
     /// Signal helpers to exit and wait for them. Idempotent.
@@ -1075,7 +1088,12 @@ pub const Scheduler = struct {
         // checkpoint instead of running a possibly-huge body to completion
         // — otherwise shutdown blocks on a helper finishing dead work the
         // result never needed (see force.zig SpeculativeBail).
+        // Set `no_fanout` alongside `suppress_background` so fibers that
+        // were previously promoted by `demand_rescue` also bail immediately
+        // instead of bypassing `backgroundSuppressed()` in
+        // `enforceSpeculationBudget`.
         self.setSuppressBackground(true);
+        _ = self.swapNoFanout(true);
         // Publish `shutdown_flag` and snapshot `active_workers` under
         // `spawn_mu` so no elastic spawn can race teardown and every spawned
         // helper observes the exact final helper count in `awaitHelpersQuiescent`.
@@ -2345,4 +2363,51 @@ test "the scan census follows the build flag on every supported arch" {
     if (!timebase.supported) return error.SkipZigTest;
     try std.testing.expect(scan_census_on);
     try std.testing.expect(rdtscScan() != 0);
+}
+
+test "shutdown sets noFanout alongside backgroundSuppressed" {
+    var sched = try Scheduler.init(std.testing.allocator, 2);
+    defer sched.deinit();
+
+    var dummy: u8 = 0;
+    const Noop = struct {
+        fn run(_: u8, s: *Scheduler, _: *u8) void {
+            s.awaitHelpersQuiescent();
+        }
+    };
+    try sched.start(Noop.run, &dummy);
+    try std.testing.expect(!sched.backgroundSuppressed());
+    try std.testing.expect(!sched.noFanout());
+
+    sched.shutdown();
+    try std.testing.expect(sched.backgroundSuppressed());
+    try std.testing.expect(sched.noFanout());
+}
+
+test "awaitHelpersQuiescent waits on stopped helpers and external jobs via futex" {
+    var sched = try Scheduler.init(std.testing.allocator, 3);
+    defer sched.deinit();
+
+    sched.externalJobBegin();
+    const Ctx = struct {
+        sched: *Scheduler,
+        done: std.atomic.Value(u32) = .init(0),
+    };
+    var ctx: Ctx = .{ .sched = &sched };
+    const Helper = struct {
+        fn run(c: *Ctx) void {
+            c.sched.awaitHelpersQuiescent();
+            _ = c.done.fetchAdd(1, .acq_rel);
+        }
+    };
+    const t1 = try std.Thread.spawn(.{}, Helper.run, .{&ctx});
+    const t2 = try std.Thread.spawn(.{}, Helper.run, .{&ctx});
+
+    while (sched.controls.stopped_helpers.load(.acquire) < 2) std.Thread.yield() catch {};
+    try std.testing.expectEqual(@as(u32, 0), ctx.done.load(.acquire));
+
+    sched.externalJobEnd();
+    t1.join();
+    t2.join();
+    try std.testing.expectEqual(@as(u32, 2), ctx.done.load(.acquire));
 }

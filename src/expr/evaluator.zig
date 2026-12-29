@@ -2736,6 +2736,12 @@ pub const Engine = struct {
     /// are forced (`fix instantiate`/`build`). The daemon connects lazily on
     /// first use; plain eval leaves this off and never touches the store.
     pub fn enableStoreWrites(self: *Engine) void {
+        // Store writes are observable (derivations, fetched trees, path
+        // ingests). Disable speculative forcing so helpers cannot trigger
+        // undemanded side effects, while keeping demand-driven fan-out.
+        var config = self.execution.scheduler.configuration();
+        config.disable_speculation = true;
+        self.execution.scheduler.configure(config);
         self.store.realization.enableStoreWrites();
     }
 
@@ -2743,6 +2749,7 @@ pub const Engine = struct {
     /// derivation actually demanded by evaluation, while the CLI still renders
     /// the evaluated value rather than returning a `.drv` path.
     pub fn enableReadWriteEvaluation(self: *Engine) void {
+        self.enableStoreWrites();
         self.store.realization.enableEagerEvaluationWrites();
     }
 
@@ -4352,6 +4359,19 @@ test "speculative nested import failure stays scoped and cached" {
         }
     }
     try std.testing.expect(found_import_origin);
+}
+
+test "enableStoreWrites disables speculative forcing while keeping fanout" {
+    var ev = try Engine.init(std.testing.allocator, .{ .worker_count = 4 });
+    defer ev.deinit();
+
+    try std.testing.expect(!ev.execution.scheduler.configuration().disable_speculation);
+    try std.testing.expect(!ev.execution.scheduler.configuration().disable_fanout);
+
+    ev.enableStoreWrites();
+
+    try std.testing.expect(ev.execution.scheduler.configuration().disable_speculation);
+    try std.testing.expect(!ev.execution.scheduler.configuration().disable_fanout);
 }
 
 test {
