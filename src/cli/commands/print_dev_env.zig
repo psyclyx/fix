@@ -59,7 +59,7 @@ const get_env_script =
     \\    "declare -x NIX_ENFORCE_PURITY="*|"declare -x TMP="*|"declare -x TMPDIR="*|"declare -x TEMP="*|"declare -x TEMPDIR="*) continue ;;
     \\    "declare -x TERM="*|"declare -x TZ="*|"declare -x UID="*|"declare -x SHELL="*|"declare -x out="*|"declare -x outputs="*) continue ;;
     \\  esac
-    \\  printf '%s\n' "$__fix_line"
+    \\  printf '%s\n' "${__fix_line/#declare -x /export }"
     \\done > "$out"
 ;
 
